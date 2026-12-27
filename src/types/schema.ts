@@ -1,0 +1,287 @@
+export type ColumnType =
+  | 'string'
+  | 'integer'
+  | 'decimal'
+  | 'boolean'
+  | 'date'
+  | 'duration'
+  | 'currency'
+  | 'time_period';
+
+export type ErrorHandlingStrategy = 'keep' | 'null' | 'zero';
+
+export type ColumnErrorHandling = ErrorHandlingStrategy | 'global';
+
+export type DateOutputFormat =
+  | 'YYYY-MM-DD'
+  | 'YYYY-MM-DD HH:mm:ss'
+  | 'DD/MM/YYYY'
+  | 'MM/DD/YYYY'
+  | 'DD-MM-YYYY'
+  | 'ISO'
+  | 'custom';
+
+export type DurationOutputFormat =
+  | 'HH:mm:ss'
+  | 'HH:mm'
+  | 'mm:ss'
+  | 'seconds'
+  | 'minutes'
+  | 'hours'
+  | 'human';
+
+export type ExportFormat = 'xlsx' | 'csv';
+
+export type AppTab = 'organizer' | 'combiner';
+
+export interface ColumnConfig {
+  id: string;
+  index: number; // -1 for auto-appended computed column (e.g. Time_Period)
+  name: string;
+  type: ColumnType;
+  inferredType: ColumnType;
+  decimalPlaces: number;
+  dateFormat: DateOutputFormat;
+  customDateFormat: string;
+  durationFormat: DurationOutputFormat;
+  errorHandling: ColumnErrorHandling;
+  currencySymbol?: string;
+  dateOrderHint?: 'DMY' | 'MDY';
+  expectedMonthKey?: string | null;
+  isComputed?: boolean;
+}
+
+export interface TimeRuleContext {
+  dtColIndex: number | null;
+  dtDateOrderHint: 'DMY' | 'MDY';
+  dateColIndex: number | null;
+  dateDateOrderHint: 'DMY' | 'MDY';
+  hourColIndex: number | null;
+  talktimeColIndex: number | null;
+  statusColIndex: number | null;
+  wrapupColIndex: number | null;
+  timePeriodColId: string | null;
+  expectedMonthKey?: string | null;
+}
+
+export interface CellConversionResult {
+  display: string;
+  exportValue: string | number | boolean | null;
+  status: 'ok' | 'empty' | 'error';
+  original: string;
+  errorReason?: string;
+  appliedStrategy?: ErrorHandlingStrategy;
+  autoFixedFrom?: string;
+}
+
+export interface SheetSummary {
+  name: string;
+  rowCount: number;
+  colCount: number;
+}
+
+export interface DatasetMeta {
+  fileName: string;
+  fileSize: number;
+  fileExt: 'xlsx' | 'xls' | 'csv';
+  sheetNames: string[];
+  sheetSummaries: SheetSummary[];
+  activeSheet: string;
+  headers: string[];
+  rowCount: number;
+  isCountingRows?: boolean;
+  hasBom: boolean;
+  delimiter?: string;
+}
+
+export interface ParseProgress {
+  phase: string;
+  rowsLoaded: number;
+  percent?: number;
+}
+
+export type CombinerFileStatus = 'queued' | 'reading' | 'done' | 'error';
+
+export type StandardFormatColumnStatus =
+  | 'match'
+  | 'type_mismatch'
+  | 'missing';
+
+export interface FileFormatColumnCheck {
+  expectedName: string;
+  expectedKey: string;
+  expectedTypeLabel: string; // e.g. 'datetime64', 'int', 'date', 'str', 'int/str', 'duration'
+  matchedHeader: string | null;
+  detectedTypeLabel: string;
+  status: StandardFormatColumnStatus;
+  detail?: string;
+}
+
+export interface FileFormatReport {
+  isMatch: boolean;
+  matchedCount: number;
+  totalExpected: number; // 15
+  missingColumns: string[];
+  typeMismatches: string[];
+  extraColumns: string[];
+  columnChecks: FileFormatColumnCheck[];
+}
+
+export interface CombinerFileItem {
+  id: string;
+  file: File;
+  fileExt: 'xlsx' | 'xls' | 'csv';
+  status: CombinerFileStatus;
+  progress: number;
+  rowCount?: number;
+  headers?: string[];
+  formatReport?: FileFormatReport;
+  error?: string;
+}
+
+export interface CombinerPreviewCell {
+  display: string;
+  status: 'ok' | 'empty' | 'error';
+  errorReason?: string;
+  autoFixedFrom?: string;
+}
+
+export interface CombinerPreviewRow {
+  globalIndex: number;
+  fileId: string;
+  fileName: string;
+  fileOrder: number;
+  rowIndex: number;
+  cells: CombinerPreviewCell[];
+  hasError: boolean;
+}
+
+export const CUSTOMER_MAPPING_HEADERS = [
+  'MSISDN',
+  'Dialed',
+  'Ans',
+  '30S Count',
+  '30+ S Count',
+  '45+ S Count',
+  '80+ S Count',
+  'Midnight (0AM-4AM)',
+  'Early Morning (5AM-8AM)',
+  'Morning (9AM-11AM)',
+  'Noon (12PM-2PM)',
+  'Afternoon (3PM-5PM)',
+  'Evening (6PM-8PM)',
+  'Night (9PM-11PM)',
+  'not_required_now',
+  'Disconnected_Call',
+  'DND_Status',
+  'Time_Period',
+  'Ans_Ratio',
+  'not_required_now_ratio',
+  'Disconnected_Call_ratio',
+  'Final Call Status',
+] as const;
+
+export interface CustomerMappingRow {
+  msisdn: string;
+  dialed: number;
+  ans: number;
+  s30: number;
+  s30Plus: number;
+  s45Plus: number;
+  s80Plus: number;
+  midnight: number;
+  earlyMorning: number;
+  morning: number;
+  noon: number;
+  afternoon: number;
+  evening: number;
+  night: number;
+  notRequiredNow: number;
+  disconnectedCall: number;
+  dndStatus: string;
+  timePeriod: string;
+  ansRatio: number;
+  notRequiredNowRatio: number;
+  disconnectedCallRatio: number;
+  finalCallStatus: string;
+}
+
+export interface CustomerMappingSummaryStats {
+  totalCustomers: number;
+  totalDialed: number;
+  totalAnswered: number;
+  dndCount: number;
+}
+
+export interface CombinedErrorRow {
+  key: string; // `${fileId}:${rowIndex}`
+  fileId: string;
+  fileName: string;
+  fileOrder: number; // 1-based current order
+  rowIndex: number; // 0-based data row index within file
+  data: string[]; // aligned to unified headers (with overrides applied)
+  mismatchType: 'date' | 'hour' | 'both' | 'type';
+  dtDate: string | null;
+  dateColValue: string | null;
+  dtHour: number | null;
+  hourColValue: number | null;
+  errorCols: number[]; // indices in unified columns
+  reasons: string[];
+}
+
+export type RowOverrideMap = Record<string, Record<number, string>>;
+
+export type WrapupMapping = Record<string, string>;
+
+export interface UniqueWrapupItem {
+  value: string;
+  count: number;
+}
+
+export const COLUMN_TYPE_LABELS: Record<ColumnType, string> = {
+  string: 'Text',
+  integer: 'Integer',
+  decimal: 'Decimal',
+  boolean: 'Boolean',
+  date: 'Date',
+  duration: 'Duration',
+  currency: 'Currency',
+  time_period: 'Time Period',
+};
+
+export const COLUMN_TYPE_SHORT_LABELS: Record<ColumnType, string> = {
+  string: 'Text',
+  integer: 'Int',
+  decimal: 'Decimal',
+  boolean: 'Bool',
+  date: 'Date',
+  duration: 'Duration',
+  currency: 'Currency',
+  time_period: 'Period',
+};
+
+export const ERROR_HANDLING_LABELS: Record<ErrorHandlingStrategy, string> = {
+  keep: 'Keep original',
+  null: 'Set to null',
+  zero: 'Set to 0',
+};
+
+export const DATE_FORMAT_OPTIONS: Array<{ value: DateOutputFormat; label: string }> = [
+  { value: 'YYYY-MM-DD', label: 'YYYY-MM-DD' },
+  { value: 'YYYY-MM-DD HH:mm:ss', label: 'YYYY-MM-DD HH:mm:ss' },
+  { value: 'DD/MM/YYYY', label: 'DD/MM/YYYY' },
+  { value: 'MM/DD/YYYY', label: 'MM/DD/YYYY' },
+  { value: 'DD-MM-YYYY', label: 'DD-MM-YYYY' },
+  { value: 'ISO', label: 'ISO 8601' },
+  { value: 'custom', label: 'Custom…' },
+];
+
+export const DURATION_FORMAT_OPTIONS: Array<{ value: DurationOutputFormat; label: string }> = [
+  { value: 'HH:mm:ss', label: 'HH:mm:ss' },
+  { value: 'HH:mm', label: 'HH:mm' },
+  { value: 'mm:ss', label: 'mm:ss' },
+  { value: 'seconds', label: 'Seconds (number)' },
+  { value: 'minutes', label: 'Minutes (number)' },
+  { value: 'hours', label: 'Hours (number)' },
+  { value: 'human', label: '1h 23m 45s' },
+];

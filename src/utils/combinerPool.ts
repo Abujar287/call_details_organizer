@@ -1,0 +1,1501 @@
+import Papa from 'papaparse';
+import {
+  ColumnConfig,
+  CombinedErrorRow,
+  CombinerFileItem,
+  ErrorHandlingStrategy,
+  FileFormatReport,
+  RowOverrideMap,
+  UniqueWrapupItem,
+  WrapupMapping,
+} from '../types/schema';
+import { createColumnsFromSamples, normalizeHeaderKey } from './typeEngine';
+
+export interface CachedCombinerMeta {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  ext: 'csv' | 'xlsx' | 'xls';
+  headers: string[];
+  delimiter: string;
+  headerEndByte: number;
+  msisdnColIndex: number;
+  checkpoints: number[];
+  checkpointPhysicalRows: number[];
+  rowCount: number;
+  sampleRows: string[][];
+  formatReport: FileFormatReport;
+}
+
+export interface InspectBatchProgress {
+  completedFiles: number;
+  totalFiles: number;
+  rowsLoaded: number;
+  percent: number;
+}
+
+export interface InspectFileUpdate {
+  id: string;
+  status: 'queued' | 'reading' | 'done' | 'error';
+  progress: number;
+  rowCount?: number;
+  headers?: string[];
+  formatReport?: FileFormatReport;
+  error?: string;
+}
+
+const combinerIndexCache = new Map<string, CachedCombinerMeta>();
+
+let activeRunToken = 0;
+let isPoolBusy = false;
+let warmWorkers: Worker[] = [];
+
+function getConcurrencyLimit(taskCount: number, maxCap = 10): number {
+  const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+    ? navigator.hardwareConcurrency
+    : 4;
+  const target = Math.min(Math.max(2, cores - 1), maxCap);
+  return Math.max(1, Math.min(target, taskCount));
+}
+
+function createPoolWorker(): Worker {
+  return new Worker(new URL('../workers/dataWorker.ts', import.meta.url), {
+    type: 'module',
+  });
+}
+
+function terminatePoolWorkers(workers: Worker[]) {
+  for (const w of workers) {
+    try {
+      w.onmessage = null;
+      w.onerror = null;
+      w.terminate();
+    } catch {
+      // Ignore termination errors
+    }
+  }
+}
+
+export function clearCombinerPoolCache(id?: string) {
+  if (id) {
+    combinerIndexCache.delete(id);
+  } else {
+    combinerIndexCache.clear();
+  }
+}
+
+export function destroyCombinerPool() {
+  activeRunToken++;
+  isPoolBusy = false;
+  if (warmWorkers.length > 0) {
+    terminatePoolWorkers(warmWorkers);
+    warmWorkers = [];
+  }
+}
+
+export function getCachedCombinerMeta(id: string): CachedCombinerMeta | undefined {
+  return combinerIndexCache.get(id);
+}
+
+function beginPoolToken(): number {
+  if (isPoolBusy) {
+    destroyCombinerPool();
+  }
+  isPoolBusy = true;
+  return ++activeRunToken;
+}
+
+function getWarmWorkers(count: number): Worker[] {
+  while (warmWorkers.length < count) {
+    warmWorkers.push(createPoolWorker());
+  }
+  return warmWorkers.slice(0, count);
+}
+
+function releasePoolWorkers(token: number, workers: Worker[]) {
+  for (const w of workers) {
+    w.onmessage = null;
+    w.onerror = null;
+  }
+  if (token === activeRunToken) {
+    isPoolBusy = false;
+  }
+}
+
+async function readCsvHeaderEndByteQuick(file: File): Promise<number> {
+  const probeSize = Math.min(file.size, 262_144);
+  if (probeSize <= 0) return 0;
+  const bytes = new Uint8Array(await file.slice(0, probeSize).arrayBuffer());
+  let bomLen = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    bomLen = 3;
+  } else if (
+    bytes.length >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+  ) {
+    bomLen = 2;
+  }
+  let inQuotes = false;
+  for (let i = bomLen; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 34) inQuotes = !inQuotes;
+    else if (b === 10 && !inQuotes) return i + 1;
+  }
+  return bytes.length;
+}
+
+function extractFileOverrides(
+  overrides: RowOverrideMap | undefined,
+  fileId: string
+): Record<number, Record<number, string>> | undefined {
+  if (!overrides) return undefined;
+  const prefix = `${fileId}:`;
+  let out: Record<number, Record<number, string>> | undefined;
+  for (const key in overrides) {
+    if (key.startsWith(prefix)) {
+      const idx = Number(key.slice(prefix.length));
+      if (Number.isInteger(idx)) {
+        if (!out) out = {};
+        out[idx] = overrides[key];
+      }
+    }
+  }
+  return out;
+}
+
+function escapeCsvCell(val: string): string {
+  if (val.includes('"') || val.includes(',') || val.includes('\n') || val.includes('\r')) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
+async function readCsvHeadQuick(file: File): Promise<{ headers: string[]; sampleRows: string[][] }> {
+  const slice = await file.slice(0, Math.min(file.size, 262_144)).arrayBuffer();
+  const bytes = new Uint8Array(slice);
+  let bomLen = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    bomLen = 3;
+  } else if (
+    bytes.length >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+  ) {
+    bomLen = 2;
+  }
+  const text = new TextDecoder('utf-8').decode(bytes.subarray(bomLen));
+  const parsed = Papa.parse<string[]>(text, {
+    header: false,
+    skipEmptyLines: true,
+    dynamicTyping: false,
+  });
+  if (file.size > 262_144 && parsed.data.length > 1) {
+    parsed.data.pop();
+  }
+  const headers = (parsed.data[0] ?? []).map(
+    (h, i) => (h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`
+  );
+  return {
+    headers,
+    sampleRows: parsed.data.slice(1, 121),
+  };
+}
+
+async function buildUnifiedHeaderPlan(
+  files: CombinerFileItem[],
+  applyRules: boolean
+): Promise<{
+  unifiedHeaders: string[];
+  baseColumns: ColumnConfig[];
+}> {
+  const unifiedHeaders: string[] = [];
+  const unifiedKeyMap = new Map<string, number>();
+  let firstSamples: string[][] = [];
+
+  for (let i = 0; i < files.length; i++) {
+    const item = files[i];
+    const cached = combinerIndexCache.get(item.id);
+    let headers: string[] | undefined =
+      cached && cached.fileSize === item.file.size && cached.fileName === item.file.name
+        ? cached.headers
+        : item.headers;
+
+    if (!headers || headers.length === 0) {
+      if (item.fileExt === 'csv') {
+        const quick = await readCsvHeadQuick(item.file);
+        headers = quick.headers;
+        if (i === 0) firstSamples = quick.sampleRows;
+      } else {
+        headers = [];
+      }
+    } else if (i === 0 && cached) {
+      firstSamples = cached.sampleRows;
+    }
+
+    for (const h of headers) {
+      const k = normalizeHeaderKey(h) || h.toLowerCase();
+      if (!unifiedKeyMap.has(k)) {
+        unifiedKeyMap.set(k, unifiedHeaders.length);
+        unifiedHeaders.push(h);
+      }
+    }
+  }
+
+  const baseColumns: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
+    : unifiedHeaders.map((name, index) => ({
+        id: `col-${index}`,
+        index,
+        name,
+        type: 'string',
+        inferredType: 'string',
+        decimalPlaces: 2,
+        dateFormat: 'YYYY-MM-DD',
+        customDateFormat: 'YYYY-MM-DD',
+        durationFormat: 'HH:mm:ss',
+        errorHandling: 'global',
+      }));
+
+  return { unifiedHeaders, baseColumns };
+}
+
+/**
+ * Parallel batch file inspection (row count + 15-col format check + CSV checkpoints)
+ * across a worker pool, with accurate byte-weighted aggregate progress %.
+ */
+export async function runPooledInspect(
+  items: { id: string; file: File }[],
+  callbacks: {
+    onFileProgress: (update: InspectFileUpdate) => void;
+    onBatchProgress: (progress: InspectBatchProgress) => void;
+    onComplete: (summary: {
+      totalFiles: number;
+      successCount: number;
+      errorCount: number;
+      totalRows: number;
+      cachedMetas: CachedCombinerMeta[];
+    }) => void;
+    onError: (message: string) => void;
+  }
+): Promise<void> {
+  if (items.length === 0) return;
+
+  const token = beginPoolToken();
+  const poolSize = getConcurrencyLimit(items.length, 10);
+  const workers = getWarmWorkers(poolSize);
+
+  const totalBytes = Math.max(1, items.reduce((s, it) => s + it.file.size, 0));
+  const fileBytesDone = new Float64Array(items.length);
+  const fileRowsCount = new Float64Array(items.length);
+  const idToIndex = new Map<string, number>();
+  items.forEach((it, idx) => idToIndex.set(it.id, idx));
+
+  const taskMeta = new Map<
+    number,
+    {
+      index: number;
+      resolve: (res: { ok: boolean; cachedIndex?: CachedCombinerMeta; error?: string }) => void;
+    }
+  >();
+
+  let nextTaskId = 1;
+  let completedFiles = 0;
+  let successCount = 0;
+  let errorCount = 0;
+  let totalRows = 0;
+  let maxPct = 0;
+  let lastEmit = 0;
+  const cachedMetas: CachedCombinerMeta[] = [];
+
+  const emitBatch = (force = false) => {
+    if (token !== activeRunToken) return;
+    const now = performance.now();
+    if (!force && now - lastEmit < 80) return;
+    lastEmit = now;
+
+    let bytesSum = 0;
+    let rowsSum = 0;
+    for (let i = 0; i < items.length; i++) {
+      bytesSum += fileBytesDone[i];
+      rowsSum += fileRowsCount[i];
+    }
+    const rawPct = Math.round((bytesSum / totalBytes) * 100);
+    const pct = completedFiles >= items.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
+    maxPct = pct;
+
+    callbacks.onBatchProgress({
+      completedFiles,
+      totalFiles: items.length,
+      rowsLoaded: rowsSum,
+      percent: pct,
+    });
+  };
+
+  for (const worker of workers) {
+    worker.onmessage = (e: MessageEvent) => {
+      if (token !== activeRunToken) return;
+      const msg = e.data;
+      if (msg.type === 'FILE_INSPECT_PROGRESS') {
+        const idx = idToIndex.get(msg.id);
+        if (idx !== undefined) {
+          const item = items[idx];
+          const frac = Math.max(0, Math.min(1, (msg.progress ?? 0) / 100));
+          const estBytes = msg.status === 'done' || msg.status === 'error'
+            ? item.file.size
+            : Math.round(frac * item.file.size);
+          if (estBytes > fileBytesDone[idx]) fileBytesDone[idx] = estBytes;
+          if (msg.rowCount !== undefined) fileRowsCount[idx] = msg.rowCount;
+          emitBatch(false);
+        }
+        callbacks.onFileProgress({
+          id: msg.id,
+          status: msg.status,
+          progress: msg.progress,
+          rowCount: msg.rowCount,
+          headers: msg.headers,
+          formatReport: msg.formatReport,
+          error: msg.error,
+        });
+      } else if (msg.type === 'POOL_TASK_DONE') {
+        const entry = taskMeta.get(msg.taskId);
+        if (entry) {
+          taskMeta.delete(msg.taskId);
+          entry.resolve({
+            ok: Boolean(msg.ok),
+            cachedIndex: msg.cachedIndex,
+            error: msg.error,
+          });
+        }
+      }
+    };
+
+    worker.onerror = (err) => {
+      if (token !== activeRunToken) return;
+      callbacks.onError(err.message || 'Worker error while inspecting files.');
+    };
+  }
+
+  emitBatch(true);
+
+  let cursor = 0;
+  const runWorkerLoop = async (worker: Worker) => {
+    while (token === activeRunToken && cursor < items.length) {
+      const idx = cursor++;
+      const item = items[idx];
+      const taskId = nextTaskId++;
+
+      const res = await new Promise<{
+        ok: boolean;
+        cachedIndex?: CachedCombinerMeta;
+        error?: string;
+      }>((resolve) => {
+        taskMeta.set(taskId, { index: idx, resolve });
+        worker.postMessage({
+          type: 'POOL_INSPECT_FILE',
+          taskId,
+          id: item.id,
+          file: item.file,
+        });
+      });
+
+      if (token !== activeRunToken) return;
+      completedFiles++;
+      fileBytesDone[idx] = item.file.size;
+
+      if (res.ok && res.cachedIndex) {
+        successCount++;
+        totalRows += res.cachedIndex.rowCount;
+        fileRowsCount[idx] = res.cachedIndex.rowCount;
+        combinerIndexCache.set(item.id, res.cachedIndex);
+        cachedMetas.push(res.cachedIndex);
+      } else {
+        errorCount++;
+        callbacks.onFileProgress({
+          id: item.id,
+          status: 'error',
+          progress: 100,
+          error: res.error || 'Unable to read file',
+        });
+      }
+      emitBatch(true);
+    }
+  };
+
+  try {
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    if (token !== activeRunToken) return;
+    callbacks.onComplete({
+      totalFiles: items.length,
+      successCount,
+      errorCount,
+      totalRows,
+      cachedMetas,
+    });
+  } catch (err) {
+    if (token !== activeRunToken) return;
+    callbacks.onError(err instanceof Error ? err.message : 'Inspection failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}
+
+/**
+ * Multi-core Customer Mapping aggregation across up to 40+ large files (~32M rows).
+ * Each worker computes partial MSISDN buckets in parallel and transfers packed Uint32Arrays
+ * back zero-copy; merged store is then transferred once to primaryWorker for sorting/paging/export.
+ */
+export async function runPooledCustomerMapping(params: {
+  files: CombinerFileItem[];
+  applyRules: boolean;
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+  primaryWorker: Worker;
+  onProgress: (prog: {
+    phase: string;
+    rowsProcessed: number;
+    uniqueCustomers: number;
+    percent: number;
+    filesDone: number;
+    totalFiles: number;
+  }) => void;
+  onError: (message: string) => void;
+}): Promise<void> {
+  const { files, applyRules, overrides, wrapupMap, primaryWorker, onProgress, onError } = params;
+  if (files.length === 0) return;
+
+  const token = beginPoolToken();
+  let workers: Worker[] = [];
+
+  try {
+    onProgress({
+      phase: 'Preparing parallel slices…',
+      rowsProcessed: 0,
+      uniqueCustomers: 0,
+      percent: 2,
+      filesDone: 0,
+      totalFiles: files.length,
+    });
+
+    const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(files, applyRules);
+    if (token !== activeRunToken) return;
+
+    const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? navigator.hardwareConcurrency
+      : 4;
+    const maxWorkers = Math.min(Math.max(2, cores - 1), 10);
+
+    let totalCsvBytes = 0;
+    for (let i = 0; i < files.length; i++) {
+      if (files[i].fileExt === 'csv') totalCsvBytes += files[i].file.size;
+    }
+
+    // Balance slice granularity: split large single/multi CSVs across 2x-3x workers for zero straggler tail
+    const MIN_SPLIT_SIZE = 12 * 1024 * 1024; // 12 MB
+    const MAX_SLICE_BYTES = 48 * 1024 * 1024; // 48 MB
+    const targetSliceBytes = Math.max(
+      MIN_SPLIT_SIZE,
+      Math.min(MAX_SLICE_BYTES, Math.ceil(totalCsvBytes / Math.max(1, maxWorkers * 2)))
+    );
+
+    interface MapSliceTask {
+      taskIdx: number;
+      fileIdx: number;
+      item: CombinerFileItem;
+      cachedMeta?: CachedCombinerMeta;
+      fileOverrides?: Record<number, Record<number, string>>;
+      byteRangeStart?: number;
+      byteRangeEnd?: number;
+      rangeBytes: number;
+    }
+
+    const tasks: MapSliceTask[] = [];
+    const fileTotalSlices = new Int32Array(files.length);
+    const fileDoneSlices = new Int32Array(files.length);
+
+    for (let fIdx = 0; fIdx < files.length; fIdx++) {
+      const item = files[fIdx];
+      const cachedMeta = combinerIndexCache.get(item.id);
+      const fileOverrides = extractFileOverrides(overrides, item.id);
+      const hasFileOv = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
+
+      if (item.fileExt === 'csv' && !hasFileOv && item.file.size > targetSliceBytes * 1.15) {
+        const headerEnd =
+          cachedMeta && cachedMeta.fileSize === item.file.size && cachedMeta.fileName === item.file.name
+            ? cachedMeta.headerEndByte
+            : await readCsvHeaderEndByteQuick(item.file);
+        if (token !== activeRunToken) return;
+
+        const dataBytes = Math.max(0, item.file.size - headerEnd);
+        const sliceCount = Math.max(1, Math.min(32, Math.ceil(dataBytes / targetSliceBytes)));
+        if (sliceCount > 1 && dataBytes > 0) {
+          const step = Math.ceil(dataBytes / sliceCount);
+          let created = 0;
+          for (let s = 0; s < sliceCount; s++) {
+            const start = headerEnd + s * step;
+            const end = s === sliceCount - 1 ? item.file.size : Math.min(item.file.size, headerEnd + (s + 1) * step);
+            if (start >= end) continue;
+            created++;
+            tasks.push({
+              taskIdx: tasks.length,
+              fileIdx: fIdx,
+              item,
+              cachedMeta,
+              fileOverrides,
+              byteRangeStart: start,
+              byteRangeEnd: end,
+              rangeBytes: end - start,
+            });
+          }
+          fileTotalSlices[fIdx] = Math.max(1, created);
+          continue;
+        }
+      }
+
+      fileTotalSlices[fIdx] = 1;
+      tasks.push({
+        taskIdx: tasks.length,
+        fileIdx: fIdx,
+        item,
+        cachedMeta,
+        fileOverrides,
+        rangeBytes: Math.max(1, item.file.size),
+      });
+    }
+
+    const poolSize = getConcurrencyLimit(tasks.length, 10);
+    workers = getWarmWorkers(poolSize);
+
+    // Initialize off-main-thread streaming accumulator on primaryWorker
+    primaryWorker.postMessage({ type: 'BEGIN_CUSTOMER_MAPPING_MERGE' });
+
+    const totalTaskBytes = Math.max(1, tasks.reduce((s, t) => s + t.rangeBytes, 0));
+    const taskBytesDone = new Float64Array(tasks.length);
+    const taskRowsDone = new Float64Array(tasks.length);
+    let maxUniqueHint = 0;
+
+    interface TaskResult {
+      ok: boolean;
+      error?: string;
+      rowsProcessed?: number;
+      count?: number;
+      msisdnNumsBuf?: ArrayBuffer;
+      overflowIndices?: number[];
+      overflowStrs?: string[];
+      packedBuf?: ArrayBuffer;
+    }
+
+    const pending = new Map<
+      number,
+      { taskIdx: number; resolve: (res: TaskResult) => void }
+    >();
+    let nextTaskId = 1;
+    let filesDone = 0;
+    let slicesDone = 0;
+    let maxPct = 2;
+    let lastEmit = 0;
+
+    const emitProgress = (label: string, force = false) => {
+      if (token !== activeRunToken) return;
+      const now = performance.now();
+      if (!force && now - lastEmit < 80) return;
+      lastEmit = now;
+
+      let bytesSum = 0;
+      let rowsSum = 0;
+      for (let i = 0; i < tasks.length; i++) {
+        bytesSum += taskBytesDone[i];
+        rowsSum += taskRowsDone[i];
+      }
+      const rawPct = 3 + Math.round((bytesSum / totalTaskBytes) * 91);
+      const pct = Math.min(95, Math.max(maxPct, rawPct));
+      maxPct = pct;
+
+      onProgress({
+        phase: label,
+        rowsProcessed: rowsSum,
+        uniqueCustomers: maxUniqueHint,
+        percent: pct,
+        filesDone,
+        totalFiles: files.length,
+      });
+    };
+
+    for (const worker of workers) {
+      worker.onmessage = (e: MessageEvent) => {
+        if (token !== activeRunToken) return;
+        const msg = e.data;
+        if (msg.type === 'POOL_TASK_PROGRESS') {
+          const entry = pending.get(msg.taskId);
+          if (entry) {
+            const tIdx = entry.taskIdx;
+            const maxBytes = tasks[tIdx].rangeBytes;
+            const bd = Math.min(maxBytes, msg.bytesDone ?? 0);
+            if (bd > taskBytesDone[tIdx]) taskBytesDone[tIdx] = bd;
+            if ((msg.rowsCount ?? 0) > taskRowsDone[tIdx]) {
+              taskRowsDone[tIdx] = msg.rowsCount;
+            }
+            if ((msg.extraCount ?? 0) > maxUniqueHint) {
+              maxUniqueHint = msg.extraCount;
+            }
+            emitProgress(
+              files.length === 1
+                ? `Scanning ${files[0].file.name} (${slicesDone}/${tasks.length} slices · ${poolSize} threads)…`
+                : `Analyzing (${filesDone}/${files.length} files · ${poolSize} threads)…`
+            );
+          }
+        } else if (msg.type === 'POOL_TASK_DONE') {
+          const entry = pending.get(msg.taskId);
+          if (entry) {
+            pending.delete(msg.taskId);
+            entry.resolve(msg as TaskResult);
+          }
+        }
+      };
+      worker.onerror = (err) => {
+        if (token !== activeRunToken) return;
+        onError(err.message || 'Worker error during Customer Mapping.');
+      };
+    }
+
+    let cursor = 0;
+    let firstError: string | null = null;
+
+    const runWorkerLoop = async (worker: Worker) => {
+      while (token === activeRunToken && !firstError && cursor < tasks.length) {
+        const taskIdx = cursor++;
+        const task = tasks[taskIdx];
+        const taskId = nextTaskId++;
+
+        const res = await new Promise<TaskResult>((resolve) => {
+          pending.set(taskId, { taskIdx, resolve });
+          worker.postMessage({
+            type: 'POOL_CUSTOMER_MAP_FILE',
+            taskId,
+            fileId: task.item.id,
+            file: task.item.file,
+            cachedMeta: task.cachedMeta,
+            unifiedHeaders,
+            baseColumns,
+            applyRules,
+            fileOverrides: task.fileOverrides,
+            wrapupMap,
+            byteRangeStart: task.byteRangeStart,
+            byteRangeEnd: task.byteRangeEnd,
+          });
+        });
+
+        if (token !== activeRunToken) return;
+        if (!res.ok) {
+          firstError = res.error || `Failed on ${task.item.file.name}`;
+          return;
+        }
+
+        taskBytesDone[taskIdx] = task.rangeBytes;
+        taskRowsDone[taskIdx] = res.rowsProcessed ?? taskRowsDone[taskIdx];
+
+        const localCount = res.count ?? 0;
+        if (localCount > maxUniqueHint) maxUniqueHint = localCount;
+
+        // Immediately forward zero-copy Float64 + Uint32 buffers to primaryWorker background reducer
+        if (localCount > 0 && res.msisdnNumsBuf && res.packedBuf) {
+          primaryWorker.postMessage(
+            {
+              type: 'MERGE_CUSTOMER_MAP_CHUNK',
+              count: localCount,
+              msisdnNumsBuf: res.msisdnNumsBuf,
+              overflowIndices: res.overflowIndices ?? [],
+              overflowStrs: res.overflowStrs ?? [],
+              packedBuf: res.packedBuf,
+            },
+            [res.msisdnNumsBuf, res.packedBuf]
+          );
+        }
+
+        slicesDone++;
+        fileDoneSlices[task.fileIdx]++;
+        if (fileDoneSlices[task.fileIdx] >= fileTotalSlices[task.fileIdx]) {
+          filesDone++;
+        }
+
+        emitProgress(
+          files.length === 1
+            ? `Scanning ${files[0].file.name} (${slicesDone}/${tasks.length} slices · ${poolSize} threads)…`
+            : `Processed ${filesDone}/${files.length} files (${slicesDone}/${tasks.length} slices · ${poolSize} threads)`,
+          true
+        );
+      }
+    };
+
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    if (token !== activeRunToken) return;
+
+    if (firstError) {
+      onError(firstError);
+      return;
+    }
+
+    let totalRowsSum = 0;
+    for (let i = 0; i < tasks.length; i++) totalRowsSum += taskRowsDone[i];
+
+    onProgress({
+      phase: 'Finalizing & sorting customer summary…',
+      rowsProcessed: totalRowsSum,
+      uniqueCustomers: maxUniqueHint,
+      percent: 96,
+      filesDone: files.length,
+      totalFiles: files.length,
+    });
+
+    primaryWorker.postMessage({ type: 'FINALIZE_CUSTOMER_MAPPING_STORE' });
+  } catch (err) {
+    if (token !== activeRunToken) return;
+    onError(err instanceof Error ? err.message : 'Customer mapping failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}
+
+/**
+ * Multi-core Errors Only validation scanner across all combined files.
+ */
+export async function runPooledScanErrors(params: {
+  files: CombinerFileItem[];
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+  maxDisplayErrors?: number;
+  onProgress: (prog: {
+    phase: string;
+    rowsScanned: number;
+    errorsFound: number;
+    percent: number;
+    filesDone: number;
+    totalFiles: number;
+  }) => void;
+  onComplete: (result: {
+    headers: string[];
+    columns: ColumnConfig[];
+    errorRows: CombinedErrorRow[];
+    totalErrors: number;
+    totalRowsScanned: number;
+    capped: boolean;
+  }) => void;
+  onError: (message: string) => void;
+}): Promise<void> {
+  const {
+    files,
+    applyRules,
+    globalStrategy,
+    overrides,
+    wrapupMap,
+    maxDisplayErrors = 5_000,
+    onProgress,
+    onComplete,
+    onError,
+  } = params;
+
+  if (files.length === 0) {
+    onComplete({
+      headers: [],
+      columns: [],
+      errorRows: [],
+      totalErrors: 0,
+      totalRowsScanned: 0,
+      capped: false,
+    });
+    return;
+  }
+
+  const token = beginPoolToken();
+  let workers: Worker[] = [];
+  onProgress({
+    phase: 'Starting multi-core validation…',
+    rowsScanned: 0,
+    errorsFound: 0,
+    percent: 2,
+    filesDone: 0,
+    totalFiles: files.length,
+  });
+
+  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(files, applyRules);
+  if (token !== activeRunToken) {
+    releasePoolWorkers(token, workers);
+    return;
+  }
+
+  const poolSize = getConcurrencyLimit(files.length, 10);
+  workers = getWarmWorkers(poolSize);
+
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  const fileBytesDone = new Float64Array(files.length);
+  const fileRowsDone = new Float64Array(files.length);
+  const fileErrsDone = new Float64Array(files.length);
+
+  interface ScanTaskResult {
+    ok: boolean;
+    error?: string;
+    fileOrder: number;
+    errorRows: CombinedErrorRow[];
+    totalErrors: number;
+    totalRowsScanned: number;
+  }
+
+  const pending = new Map<
+    number,
+    { fileIdx: number; resolve: (res: ScanTaskResult) => void }
+  >();
+  let nextTaskId = 1;
+  let filesDone = 0;
+  let maxPct = 2;
+  let lastEmit = 0;
+
+  const emitProgress = (label: string, force = false) => {
+    if (token !== activeRunToken) return;
+    const now = performance.now();
+    if (!force && now - lastEmit < 80) return;
+    lastEmit = now;
+
+    let bytesSum = 0;
+    let rowsSum = 0;
+    let errSum = 0;
+    for (let i = 0; i < files.length; i++) {
+      bytesSum += fileBytesDone[i];
+      rowsSum += fileRowsDone[i];
+      errSum += fileErrsDone[i];
+    }
+    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
+    maxPct = pct;
+
+    onProgress({
+      phase: label,
+      rowsScanned: rowsSum,
+      errorsFound: errSum,
+      percent: pct,
+      filesDone,
+      totalFiles: files.length,
+    });
+  };
+
+  for (const worker of workers) {
+    worker.onmessage = (e: MessageEvent) => {
+      if (token !== activeRunToken) return;
+      const msg = e.data;
+      if (msg.type === 'POOL_TASK_PROGRESS') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          const fIdx = entry.fileIdx;
+          const fileSize = files[fIdx].file.size;
+          const bd = Math.min(fileSize, msg.bytesDone ?? 0);
+          if (bd > fileBytesDone[fIdx]) fileBytesDone[fIdx] = bd;
+          if ((msg.rowsCount ?? 0) > fileRowsDone[fIdx]) fileRowsDone[fIdx] = msg.rowsCount;
+          if ((msg.extraCount ?? 0) > fileErrsDone[fIdx]) fileErrsDone[fIdx] = msg.extraCount;
+          emitProgress(`Validating (${filesDone}/${files.length} files · ${poolSize} threads)…`);
+        }
+      } else if (msg.type === 'POOL_TASK_DONE') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          pending.delete(msg.taskId);
+          entry.resolve(msg as ScanTaskResult);
+        }
+      }
+    };
+    worker.onerror = (err) => {
+      if (token !== activeRunToken) return;
+      onError(err.message || 'Worker error while scanning errors.');
+    };
+  }
+
+  let cursor = 0;
+  let firstError: string | null = null;
+  const perFileResults: ScanTaskResult[] = new Array(files.length);
+
+  const runWorkerLoop = async (worker: Worker) => {
+    while (token === activeRunToken && !firstError && cursor < files.length) {
+      const fIdx = cursor++;
+      const item = files[fIdx];
+      const taskId = nextTaskId++;
+
+      const res = await new Promise<ScanTaskResult>((resolve) => {
+        pending.set(taskId, { fileIdx: fIdx, resolve });
+        worker.postMessage({
+          type: 'POOL_SCAN_ERRORS_FILE',
+          taskId,
+          fileId: item.id,
+          fileOrder: fIdx + 1,
+          file: item.file,
+          cachedMeta: combinerIndexCache.get(item.id),
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          globalStrategy,
+          fileOverrides: extractFileOverrides(overrides, item.id),
+          wrapupMap,
+          maxDisplayErrors,
+        });
+      });
+
+      if (token !== activeRunToken) return;
+      if (!res.ok) {
+        firstError = res.error || `Error scan failed on ${item.file.name}`;
+        return;
+      }
+
+      fileBytesDone[fIdx] = item.file.size;
+      fileRowsDone[fIdx] = res.totalRowsScanned;
+      fileErrsDone[fIdx] = res.totalErrors;
+      perFileResults[fIdx] = res;
+      filesDone++;
+      emitProgress(`Validated ${filesDone}/${files.length} files (${item.file.name})`, true);
+    }
+  };
+
+  try {
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    if (token !== activeRunToken) return;
+    if (firstError) {
+      onError(firstError);
+      return;
+    }
+
+    const errorRows: CombinedErrorRow[] = [];
+    let totalErrors = 0;
+    let totalRowsScanned = 0;
+    let capped = false;
+
+    for (let i = 0; i < files.length; i++) {
+      const r = perFileResults[i];
+      if (!r) continue;
+      totalRowsScanned += r.totalRowsScanned;
+      totalErrors += r.totalErrors;
+      for (let j = 0; j < r.errorRows.length; j++) {
+        if (errorRows.length < maxDisplayErrors) {
+          errorRows.push(r.errorRows[j]);
+        } else {
+          capped = true;
+          break;
+        }
+      }
+      if (totalErrors > errorRows.length) capped = true;
+    }
+
+    onComplete({
+      headers: unifiedHeaders,
+      columns: baseColumns,
+      errorRows,
+      totalErrors,
+      totalRowsScanned,
+      capped,
+    });
+  } catch (err) {
+    if (token !== activeRunToken) return;
+    onError(err instanceof Error ? err.message : 'Validation failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}
+
+/**
+ * Multi-core unique Wrap-up Description scan across all combined files.
+ */
+export async function runPooledWrapups(params: {
+  files: CombinerFileItem[];
+  applyRules: boolean;
+  overrides?: RowOverrideMap;
+  onProgress: (prog: { phase: string; rowsLoaded: number; percent: number }) => void;
+  onComplete: (result: {
+    scope: 'combiner';
+    columnName: string;
+    totalRows: number;
+    items: UniqueWrapupItem[];
+  }) => void;
+  onError: (message: string) => void;
+}): Promise<void> {
+  const { files, applyRules, overrides, onProgress, onComplete, onError } = params;
+  if (files.length === 0) {
+    onComplete({
+      scope: 'combiner',
+      columnName: 'Wrap-up Description',
+      totalRows: 0,
+      items: [],
+    });
+    return;
+  }
+
+  const token = beginPoolToken();
+  let workers: Worker[] = [];
+  onProgress({ phase: 'Scanning unique Wrap-ups…', rowsLoaded: 0, percent: 3 });
+
+  const { unifiedHeaders } = await buildUnifiedHeaderPlan(files, applyRules);
+  if (token !== activeRunToken) {
+    releasePoolWorkers(token, workers);
+    return;
+  }
+
+  let unifiedWrapIdx = -1;
+  let unifiedTalkIdx = -1;
+  let unifiedMsisdnIdx = -1;
+  let wrapColName = 'Wrap-up Description';
+
+  for (let i = 0; i < unifiedHeaders.length; i++) {
+    const k = normalizeHeaderKey(unifiedHeaders[i]);
+    if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+      unifiedWrapIdx = i;
+      wrapColName = unifiedHeaders[i];
+    } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
+      unifiedTalkIdx = i;
+    } else if (unifiedMsisdnIdx === -1 && (k === 'msisdn' || k === 'customernumber' || k === 'phonenumber' || k === 'mobileno' || k === 'mobile')) {
+      unifiedMsisdnIdx = i;
+    }
+  }
+
+  if (unifiedWrapIdx === -1) {
+    releasePoolWorkers(token, workers);
+    onComplete({
+      scope: 'combiner',
+      columnName: wrapColName,
+      totalRows: 0,
+      items: [],
+    });
+    return;
+  }
+
+  const poolSize = getConcurrencyLimit(files.length, 10);
+  workers = getWarmWorkers(poolSize);
+
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  const fileBytesDone = new Float64Array(files.length);
+  const fileRowsDone = new Float64Array(files.length);
+
+  interface WrapTaskResult {
+    ok: boolean;
+    error?: string;
+    totalRows: number;
+    entries: [string, number][];
+  }
+
+  const pending = new Map<
+    number,
+    { fileIdx: number; resolve: (res: WrapTaskResult) => void }
+  >();
+  let nextTaskId = 1;
+  let filesDone = 0;
+  let maxPct = 3;
+  let lastEmit = 0;
+
+  const emitProgress = (force = false) => {
+    if (token !== activeRunToken) return;
+    const now = performance.now();
+    if (!force && now - lastEmit < 80) return;
+    lastEmit = now;
+
+    let bytesSum = 0;
+    let rowsSum = 0;
+    for (let i = 0; i < files.length; i++) {
+      bytesSum += fileBytesDone[i];
+      rowsSum += fileRowsDone[i];
+    }
+    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
+    maxPct = pct;
+
+    onProgress({
+      phase: `Scanning unique Wrap-ups (${filesDone}/${files.length} files · ${poolSize} threads)…`,
+      rowsLoaded: rowsSum,
+      percent: pct,
+    });
+  };
+
+  for (const worker of workers) {
+    worker.onmessage = (e: MessageEvent) => {
+      if (token !== activeRunToken) return;
+      const msg = e.data;
+      if (msg.type === 'POOL_TASK_PROGRESS') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          const fIdx = entry.fileIdx;
+          const fileSize = files[fIdx].file.size;
+          const bd = Math.min(fileSize, msg.bytesDone ?? 0);
+          if (bd > fileBytesDone[fIdx]) fileBytesDone[fIdx] = bd;
+          if ((msg.rowsCount ?? 0) > fileRowsDone[fIdx]) fileRowsDone[fIdx] = msg.rowsCount;
+          emitProgress(false);
+        }
+      } else if (msg.type === 'POOL_TASK_DONE') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          pending.delete(msg.taskId);
+          entry.resolve(msg as WrapTaskResult);
+        }
+      }
+    };
+    worker.onerror = (err) => {
+      if (token !== activeRunToken) return;
+      onError(err.message || 'Worker error scanning Wrap-up values.');
+    };
+  }
+
+  let cursor = 0;
+  let firstError: string | null = null;
+  const counts = new Map<string, number>();
+  let totalRows = 0;
+  const MAX_KEYS = 10_000;
+
+  const runWorkerLoop = async (worker: Worker) => {
+    while (token === activeRunToken && !firstError && cursor < files.length) {
+      const fIdx = cursor++;
+      const item = files[fIdx];
+      const taskId = nextTaskId++;
+
+      const res = await new Promise<WrapTaskResult>((resolve) => {
+        pending.set(taskId, { fileIdx: fIdx, resolve });
+        worker.postMessage({
+          type: 'POOL_WRAPUP_FILE',
+          taskId,
+          fileId: item.id,
+          file: item.file,
+          cachedMeta: combinerIndexCache.get(item.id),
+          unifiedHeaders,
+          unifiedWrapIdx,
+          unifiedTalkIdx,
+          unifiedMsisdnIdx,
+          applyRules,
+          fileOverrides: extractFileOverrides(overrides, item.id),
+        });
+      });
+
+      if (token !== activeRunToken) return;
+      if (!res.ok) {
+        firstError = res.error || `Wrap-up scan failed on ${item.file.name}`;
+        return;
+      }
+
+      fileBytesDone[fIdx] = item.file.size;
+      fileRowsDone[fIdx] = res.totalRows;
+      totalRows += res.totalRows;
+      for (const [val, cnt] of res.entries) {
+        const existing = counts.get(val);
+        if (existing !== undefined) counts.set(val, existing + cnt);
+        else if (counts.size < MAX_KEYS) counts.set(val, cnt);
+      }
+      filesDone++;
+      emitProgress(true);
+    }
+  };
+
+  try {
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    if (token !== activeRunToken) return;
+    if (firstError) {
+      onError(firstError);
+      return;
+    }
+
+    const items: UniqueWrapupItem[] = [];
+    counts.forEach((count, value) => items.push({ value, count }));
+    items.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+
+    onComplete({
+      scope: 'combiner',
+      columnName: wrapColName,
+      totalRows,
+      items: items.slice(0, 5000),
+    });
+  } catch (err) {
+    if (token !== activeRunToken) return;
+    onError(err instanceof Error ? err.message : 'Wrap-up scan failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}
+
+/**
+ * Multi-core pipelined ordered CSV combine across 40+ large files.
+ * Uses bounded sliding-window concurrency so formatted UTF-8 chunks are written
+ * strictly in top-to-bottom order without unbounded memory spikes.
+ */
+export async function runPooledCombineCsv(params: {
+  files: CombinerFileItem[];
+  fileName: string;
+  includeBom: boolean;
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  overrides?: RowOverrideMap;
+  fileHandle?: FileSystemFileHandle;
+  wrapupMap?: WrapupMapping;
+  onProgress: (prog: {
+    phase: string;
+    rowsCombined: number;
+    fileIndex: number;
+    totalFiles: number;
+    percent: number;
+  }) => void;
+  onComplete: (result: {
+    streamedToDisk: boolean;
+    blob?: Blob;
+    fileName: string;
+    rowsCombined: number;
+  }) => void;
+  onError: (message: string) => void;
+}): Promise<void> {
+  const {
+    files,
+    fileName,
+    includeBom,
+    applyRules,
+    globalStrategy,
+    overrides,
+    fileHandle,
+    wrapupMap,
+    onProgress,
+    onComplete,
+    onError,
+  } = params;
+
+  if (files.length === 0) {
+    onError('Please add at least one file to combine.');
+    return;
+  }
+
+  const finalName = fileName.toLowerCase().endsWith('.csv') ? fileName : `${fileName}.csv`;
+  const token = beginPoolToken();
+  let workers: Worker[] = [];
+
+  onProgress({
+    phase: 'Aligning column headers…',
+    rowsCombined: 0,
+    fileIndex: 0,
+    totalFiles: files.length,
+    percent: 3,
+  });
+
+  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(files, applyRules);
+  if (token !== activeRunToken) {
+    releasePoolWorkers(token, workers);
+    return;
+  }
+  if (unifiedHeaders.length === 0) {
+    releasePoolWorkers(token, workers);
+    onError('No columns found in the selected files.');
+    return;
+  }
+
+  let writable: FileSystemWritableFileStream | null = null;
+  const csvParts: BlobPart[] = [];
+  const encoder = new TextEncoder();
+
+  if (fileHandle) {
+    writable = await fileHandle.createWritable();
+  }
+  const headerBytes = encoder.encode(
+    baseColumns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n'
+  );
+  if (writable) {
+    if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+    await writable.write(headerBytes);
+  } else {
+    if (includeBom) csvParts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+    csvParts.push(headerBytes);
+  }
+
+  const poolSize = getConcurrencyLimit(files.length, 6);
+  workers = getWarmWorkers(poolSize);
+
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  const fileBytesDone = new Float64Array(files.length);
+  const fileRowsDone = new Float64Array(files.length);
+
+  interface FormatResult {
+    ok: boolean;
+    error?: string;
+    rowsCombined: number;
+    chunkBuffers?: ArrayBuffer[];
+  }
+
+  const pending = new Map<
+    number,
+    { fileIdx: number; resolve: (res: FormatResult) => void }
+  >();
+  const completedBuffers = new Map<number, FormatResult>();
+
+  let nextTaskId = 1;
+  let nextToWrite = 0;
+  let totalRowsWritten = 0;
+  let maxPct = 4;
+  let lastEmit = 0;
+  let writeChain = Promise.resolve();
+
+  const emitProgress = (label: string, force = false) => {
+    if (token !== activeRunToken) return;
+    const now = performance.now();
+    if (!force && now - lastEmit < 80) return;
+    lastEmit = now;
+
+    let bytesSum = 0;
+    let rowsSum = 0;
+    for (let i = 0; i < files.length; i++) {
+      bytesSum += fileBytesDone[i];
+      rowsSum += fileRowsDone[i];
+    }
+    const rawPct = 4 + Math.round((bytesSum / totalBytes) * 94);
+    const pct = nextToWrite >= files.length ? 99 : Math.min(98, Math.max(maxPct, rawPct));
+    maxPct = pct;
+
+    onProgress({
+      phase: label,
+      rowsCombined: Math.max(totalRowsWritten, rowsSum),
+      fileIndex: nextToWrite,
+      totalFiles: files.length,
+      percent: pct,
+    });
+  };
+
+  const flushOrderedResults = () => {
+    writeChain = writeChain.then(async () => {
+      while (token === activeRunToken && completedBuffers.has(nextToWrite)) {
+        const res = completedBuffers.get(nextToWrite)!;
+        completedBuffers.delete(nextToWrite);
+        const bufs = res.chunkBuffers ?? [];
+        for (let i = 0; i < bufs.length; i++) {
+          const u8 = new Uint8Array(bufs[i]);
+          if (writable) {
+            await writable.write(u8);
+          } else {
+            csvParts.push(u8);
+          }
+        }
+        totalRowsWritten += res.rowsCombined;
+        nextToWrite++;
+        emitProgress(
+          `${writable ? 'Streaming' : 'Combining'} (${nextToWrite}/${files.length} files · ${poolSize} threads)…`,
+          true
+        );
+      }
+    });
+    return writeChain;
+  };
+
+  for (const worker of workers) {
+    worker.onmessage = (e: MessageEvent) => {
+      if (token !== activeRunToken) return;
+      const msg = e.data;
+      if (msg.type === 'POOL_TASK_PROGRESS') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          const fIdx = entry.fileIdx;
+          const fileSize = files[fIdx].file.size;
+          const bd = Math.min(fileSize, msg.bytesDone ?? 0);
+          if (bd > fileBytesDone[fIdx]) fileBytesDone[fIdx] = bd;
+          if ((msg.rowsCount ?? 0) > fileRowsDone[fIdx]) fileRowsDone[fIdx] = msg.rowsCount;
+          emitProgress(
+            `${writable ? 'Streaming' : 'Combining'} (${nextToWrite}/${files.length} files · ${poolSize} threads)…`
+          );
+        }
+      } else if (msg.type === 'POOL_TASK_DONE') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          pending.delete(msg.taskId);
+          entry.resolve(msg as FormatResult);
+        }
+      }
+    };
+    worker.onerror = (err) => {
+      if (token !== activeRunToken) return;
+      onError(err.message || 'Worker error during CSV combine.');
+    };
+  }
+
+  let cursor = 0;
+  let firstError: string | null = null;
+  const maxAheadWindow = poolSize + 2;
+
+  const runWorkerLoop = async (worker: Worker) => {
+    while (token === activeRunToken && !firstError && cursor < files.length) {
+      // Backpressure: prevent workers from getting too far ahead of ordered writer
+      while (
+        token === activeRunToken &&
+        !firstError &&
+        cursor - nextToWrite >= maxAheadWindow
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (token !== activeRunToken || firstError || cursor >= files.length) break;
+
+      const fIdx = cursor++;
+      const item = files[fIdx];
+      const taskId = nextTaskId++;
+
+      const res = await new Promise<FormatResult>((resolve) => {
+        pending.set(taskId, { fileIdx: fIdx, resolve });
+        worker.postMessage({
+          type: 'POOL_FORMAT_CSV_FILE',
+          taskId,
+          fileId: item.id,
+          file: item.file,
+          cachedMeta: combinerIndexCache.get(item.id),
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          globalStrategy,
+          fileOverrides: extractFileOverrides(overrides, item.id),
+          wrapupMap,
+        });
+      });
+
+      if (token !== activeRunToken) return;
+      if (!res.ok) {
+        firstError = res.error || `Failed formatting ${item.file.name}`;
+        return;
+      }
+
+      fileBytesDone[fIdx] = item.file.size;
+      fileRowsDone[fIdx] = res.rowsCombined;
+      completedBuffers.set(fIdx, res);
+      await flushOrderedResults();
+    }
+  };
+
+  try {
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    await writeChain;
+    if (token !== activeRunToken) {
+      if (writable) await writable.abort().catch(() => {});
+      return;
+    }
+    if (firstError) {
+      if (writable) await writable.abort().catch(() => {});
+      onError(firstError);
+      return;
+    }
+
+    onProgress({
+      phase: writable ? 'Finalizing saved file…' : 'Preparing CSV download…',
+      rowsCombined: totalRowsWritten,
+      fileIndex: files.length,
+      totalFiles: files.length,
+      percent: 99,
+    });
+
+    if (writable) {
+      await writable.close();
+      onComplete({
+        streamedToDisk: true,
+        fileName: finalName,
+        rowsCombined: totalRowsWritten,
+      });
+    } else {
+      const blob = new Blob(csvParts, { type: 'text/csv;charset=utf-8;' });
+      onComplete({
+        streamedToDisk: false,
+        blob,
+        fileName: finalName,
+        rowsCombined: totalRowsWritten,
+      });
+    }
+  } catch (err) {
+    if (writable) await writable.abort().catch(() => {});
+    if (token !== activeRunToken) return;
+    onError(err instanceof Error ? err.message : 'Combine export failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}

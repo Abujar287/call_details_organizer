@@ -1,0 +1,6 @@
+{
+  "name": "SheetType",
+  "description": "Client-side Excel and CSV schema inspector, data type converter, live validator, and type-safe exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

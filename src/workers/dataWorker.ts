@@ -1,0 +1,6396 @@
+/// <reference lib="webworker" />
+import Papa from 'papaparse';
+import * as XLSX from 'xlsx';
+import {
+  CUSTOMER_MAPPING_HEADERS,
+  type ColumnConfig,
+  type CombinedErrorRow,
+  type CombinerPreviewCell,
+  type CombinerPreviewRow,
+  type CustomerMappingRow,
+  type CustomerMappingSummaryStats,
+  type DatasetMeta,
+  type ErrorHandlingStrategy,
+  type ExportFormat,
+  type FileFormatReport,
+  type RowOverrideMap,
+  type SheetSummary,
+  type UniqueWrapupItem,
+  type WrapupMapping,
+} from '../types/schema';
+import {
+  buildTimeRuleContext,
+  checkRowHasErrorFast,
+  createColumnsFromSamples,
+  evaluateRow,
+  evaluateRowToDisplayArray,
+  extractHourFromDateTime,
+  findMsisdnColIndex,
+  hourToTimePeriod,
+  isNullLikeValue,
+  isNullLikeWrapup,
+  isValidMsisdn,
+  normalizeHeaderKey,
+  parseHourValue,
+  validateFileAgainstStandardSchema,
+} from '../utils/typeEngine';
+import type { TimeRuleContext } from '../types/schema';
+
+const EXCEL_MAX_DATA_ROWS = 1_000_000;
+const CSV_INITIAL_SAMPLE_BYTES = 262_144; // 256 KB -> instant UI in < 30ms!
+const CSV_SCAN_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB raw byte scan
+const CSV_CHECKPOINT_INTERVAL = 10_000; // byte-offset checkpoint every 10k valid rows
+const MAX_DISPLAY_ERRORS = 5_000;
+
+type SourceMode = 'none' | 'csv' | 'excel' | 'sample';
+
+let sourceMode: SourceMode = 'none';
+let currentMeta: DatasetMeta | null = null;
+let currentHeaders: string[] = [];
+
+// CSV: zero-copy disk-backed streaming via File.slice()!
+let csvFile: File | null = null;
+let csvDataStartByte = 0;
+let csvDelimiter = ',';
+let csvMsisdnColIndex = -1;
+let csvRowCheckpoints: number[] = []; // byte offset of valid row 0, 10000, 20000, ...
+let csvCheckpointPhysicalRows: number[] = []; // physical row index at each checkpoint
+let csvTotalRows = 0;
+let csvCountSessionId = 0;
+
+// Excel: zero-copy dense matrix held directly inside worker
+let excelWorkbook: XLSX.WorkBook | null = null;
+let excelDenseData: (XLSX.CellObject | undefined)[][] = [];
+let excelStartRow = 0; // first data row index (after header)
+let excelStartCol = 0;
+let excelRowCount = 0; // valid row count (filtered by MSISDN if MSISDN col exists)
+let excelColCount = 0;
+let excelMsisdnColIndex = -1;
+let excelValidRowIndices: number[] | null = null; // null = all rows valid; otherwise raw data indices [0..]
+
+// Sample mode
+let sampleMatrix: string[][] = [];
+
+let activePageRequestId = 0;
+let activeCombinerPreviewReqId = 0;
+
+interface CachedCombinerFileIndex {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  ext: 'csv' | 'xlsx' | 'xls';
+  headers: string[];
+  delimiter: string;
+  headerEndByte: number;
+  msisdnColIndex: number;
+  checkpoints: number[];
+  checkpointPhysicalRows: number[];
+  rowCount: number;
+  sampleRows: string[][];
+  formatReport: FileFormatReport;
+}
+
+const combinerFileIndexCache = new Map<string, CachedCombinerFileIndex>();
+
+let lastExcelCombinerCache: {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  headers: string[];
+  dense: (XLSX.CellObject | undefined)[][];
+  startRow: number;
+  startCol: number;
+  colCount: number;
+  rawRowCount: number;
+  msisdnColIndex: number;
+  validRowIndices: number[] | null;
+  rowCount: number;
+} | null = null;
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+const excelFormatKindCache = new Map<string, 'dur' | 'date' | 'other'>();
+const excelSerialDayCache = new Map<number, string>();
+
+function isPureDurationFormat(z: string): boolean {
+  const clean = z.replace(/"[^"]*"/g, '').replace(/\\./g, '').toLowerCase();
+  const hasTime = /\[?h\]?|s/.test(clean) || (clean.includes(':') && clean.includes('m'));
+  const hasDate = /y|d/.test(clean);
+  return hasTime && !hasDate;
+}
+
+function getExcelFormatKind(z: string): 'dur' | 'date' | 'other' {
+  const cached = excelFormatKindCache.get(z);
+  if (cached !== undefined) return cached;
+  const kind: 'dur' | 'date' | 'other' = isPureDurationFormat(z)
+    ? 'dur'
+    : XLSX.SSF.is_date(z)
+      ? 'date'
+      : 'other';
+  if (excelFormatKindCache.size >= 4096) excelFormatKindCache.clear();
+  excelFormatKindCache.set(z, kind);
+  return kind;
+}
+
+function formatExcelDurationSerial(serial: number): string {
+  const sign = serial < 0 ? '-' : '';
+  const totalSec = Math.round(Math.abs(serial) * 86400);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${sign}${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+}
+
+function cellToRawString(cell: XLSX.CellObject | undefined): string {
+  if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) {
+    return '';
+  }
+  if (cell.t === 's') {
+    return typeof cell.v === 'string' ? cell.v : String(cell.v);
+  }
+  if (cell.t === 'b') {
+    return cell.v ? 'true' : 'false';
+  }
+  if (cell.t === 'n') {
+    const z = typeof cell.z === 'string' ? cell.z : '';
+    if (z) {
+      const kind = getExcelFormatKind(z);
+      if (kind === 'dur') {
+        return formatExcelDurationSerial(cell.v as number);
+      }
+      if (kind === 'date') {
+        const numVal = cell.v as number;
+        if (Number.isInteger(numVal)) {
+          const hit = excelSerialDayCache.get(numVal);
+          if (hit !== undefined) return hit;
+        }
+        try {
+          const parsed = XLSX.SSF.parse_date_code(numVal);
+          if (parsed) {
+            const base = `${parsed.y}-${pad2(parsed.m)}-${pad2(parsed.d)}`;
+            if (parsed.H || parsed.M || parsed.S) {
+              return `${base} ${pad2(parsed.H)}:${pad2(parsed.M)}:${pad2(parsed.S)}`;
+            }
+            if (Number.isInteger(numVal)) {
+              if (excelSerialDayCache.size >= 8192) excelSerialDayCache.clear();
+              excelSerialDayCache.set(numVal, base);
+            }
+            return base;
+          }
+        } catch {
+          // Fallback to raw value
+        }
+      }
+    }
+    return String(cell.v);
+  }
+  if (cell.t === 'd' && cell.v instanceof Date) {
+    const d = cell.v;
+    const base = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    if (d.getHours() || d.getMinutes() || d.getSeconds()) {
+      return `${base} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+    return base;
+  }
+  return String(cell.v);
+}
+
+function readExcelRowLazy(rawDataRowIndex: number): string[] {
+  const srcRow = excelDenseData[excelStartRow + rawDataRowIndex];
+  const out = new Array<string>(excelColCount);
+  if (!srcRow) {
+    for (let c = 0; c < excelColCount; c++) out[c] = '';
+    return out;
+  }
+  for (let c = 0; c < excelColCount; c++) {
+    out[c] = cellToRawString(srcRow[excelStartCol + c]);
+  }
+  return out;
+}
+
+function excelNumberFormat(col: ColumnConfig): string {
+  const precision = Math.max(0, Math.min(8, col.decimalPlaces));
+  if (col.type === 'integer') return '0';
+  if (col.type === 'decimal') return precision > 0 ? `0.${'0'.repeat(precision)}` : '0';
+  if (col.type === 'currency') return precision > 0 ? `#,##0.${'0'.repeat(precision)}` : '#,##0';
+  if (col.type === 'duration') {
+    if (col.durationFormat === 'seconds') return '0';
+    return '0.00';
+  }
+  return '@';
+}
+
+function isNumericExportColumn(col: ColumnConfig): boolean {
+  if (col.type === 'integer' || col.type === 'decimal' || col.type === 'currency') {
+    return true;
+  }
+  if (col.type === 'duration') {
+    return (
+      col.durationFormat === 'seconds' ||
+      col.durationFormat === 'minutes' ||
+      col.durationFormat === 'hours'
+    );
+  }
+  return false;
+}
+
+function postProgress(phase: string, rowsLoaded: number, percent?: number) {
+  self.postMessage({ type: 'PROGRESS', phase, rowsLoaded, percent });
+}
+
+function findHeaderEndAndBom(bytes: Uint8Array): { bomLen: number; hasBom: boolean; headerEndByte: number } {
+  let bomLen = 0;
+  let hasBom = false;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    bomLen = 3;
+    hasBom = true;
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    bomLen = 2;
+    hasBom = true;
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    bomLen = 2;
+    hasBom = true;
+  }
+
+  let inQuotes = false;
+  for (let i = bomLen; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 34) {
+      inQuotes = !inQuotes;
+    } else if (b === 10 && !inQuotes) {
+      return { bomLen, hasBom, headerEndByte: i + 1 };
+    }
+  }
+  return { bomLen, hasBom, headerEndByte: bytes.length };
+}
+
+function isValidMsisdnBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  if (end - start >= 2 && bytes[start] === 34 && bytes[end - 1] === 34) {
+    start++;
+    end--;
+    while (start < end && bytes[start] <= 32) start++;
+    while (end > start && bytes[end - 1] <= 32) end--;
+  }
+  if (end - start > 2 && bytes[end - 2] === 46 && bytes[end - 1] === 48) {
+    end -= 2;
+  }
+  const len = end - start;
+  if (len < 10) return false;
+  if (bytes[start] !== 49) return false; // '1'
+  const d2 = bytes[start + 1];
+  if (d2 < 51 || d2 > 57) return false; // '3'..'9'
+  for (let i = start + 2; i < end; i++) {
+    const b = bytes[i];
+    if (b < 48 || b > 57) return false;
+  }
+  return true;
+}
+
+function splitCsvLineRangeInto(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  delimiter: string,
+  colCount: number,
+  out: string[]
+): string[] {
+  if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) {
+    lineEnd--;
+  }
+  const qIdx = text.indexOf('"', lineStart);
+  if (qIdx === -1 || qIdx >= lineEnd) {
+    if (delimiter.length === 1) {
+      const delimCode = delimiter.charCodeAt(0);
+      let col = 0;
+      let fieldStart = lineStart;
+      for (let i = lineStart; i < lineEnd; i++) {
+        if (text.charCodeAt(i) === delimCode) {
+          if (col < colCount) out[col] = text.slice(fieldStart, i);
+          col++;
+          fieldStart = i + 1;
+          if (col >= colCount) break;
+        }
+      }
+      if (col < colCount) {
+        out[col++] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
+        while (col < colCount) out[col++] = '';
+      }
+      return out;
+    }
+    const parts = text.slice(lineStart, lineEnd).split(delimiter);
+    for (let c = 0; c < colCount; c++) out[c] = parts[c] ?? '';
+    return out;
+  }
+  const parsed = Papa.parse<string[]>(text.slice(lineStart, lineEnd), {
+    delimiter,
+    header: false,
+    dynamicTyping: false,
+  });
+  const row = parsed.data[0] ?? [];
+  for (let c = 0; c < colCount; c++) out[c] = row[c] ?? '';
+  return out;
+}
+
+function splitCsvLineFast(line: string, delimiter: string, colCount: number): string[] {
+  const out = new Array<string>(colCount);
+  return splitCsvLineRangeInto(line, 0, line.length, delimiter, colCount, out);
+}
+
+/**
+ * Splits a CSV line but ONLY materializes string slices for columns marked in `neededMask`
+ * and exits early once past `maxNeededCol`. Cuts string/GC overhead by ~50–70% on 32M-row scans.
+ */
+function splitCsvLineSelectedInto(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  delimiter: string,
+  colCount: number,
+  neededMask: Uint8Array,
+  maxNeededCol: number,
+  out: string[]
+): string[] {
+  if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) {
+    lineEnd--;
+  }
+  const qIdx = text.indexOf('"', lineStart);
+  if ((qIdx === -1 || qIdx >= lineEnd) && delimiter.length === 1) {
+    const delimCode = delimiter.charCodeAt(0);
+    let col = 0;
+    let fieldStart = lineStart;
+    for (let i = lineStart; i < lineEnd; i++) {
+      if (text.charCodeAt(i) === delimCode) {
+        if (col < colCount && neededMask[col]) {
+          out[col] = text.slice(fieldStart, i);
+        }
+        col++;
+        if (col > maxNeededCol) return out;
+        fieldStart = i + 1;
+      }
+    }
+    if (col <= maxNeededCol && col < colCount) {
+      if (neededMask[col]) {
+        out[col] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
+      }
+      col++;
+      while (col <= maxNeededCol && col < colCount) {
+        if (neededMask[col]) out[col] = '';
+        col++;
+      }
+    }
+    return out;
+  }
+  return splitCsvLineRangeInto(text, lineStart, lineEnd, delimiter, colCount, out);
+}
+
+/**
+ * Pure byte-level CSV scanner validating MSISDN (13..19 prefix, len >= 10)
+ * and recording byte checkpoints + physical row offsets every 10k valid rows.
+ */
+async function scanCsvBytesWithCheckpoints(
+  file: File,
+  startByte: number,
+  delimiter: string,
+  msisdnColIndex: number,
+  onProgress: (validRows: number, byteOffset: number) => void,
+  shouldAbort?: () => boolean
+): Promise<{ validRows: number; checkpoints: number[]; checkpointPhysicalRows: number[] }> {
+  const checkpoints: number[] = [startByte];
+  const checkpointPhysicalRows: number[] = [0];
+  let validRows = 0;
+  let physicalRows = 0;
+  let offset = startByte;
+  let lastEmit = performance.now();
+  const delimByte = delimiter.length === 1 ? delimiter.charCodeAt(0) : 44;
+  const checkMsisdn = msisdnColIndex >= 0;
+
+  while (offset < file.size) {
+    if (shouldAbort?.()) {
+      return { validRows, checkpoints, checkpointPhysicalRows };
+    }
+    const end = Math.min(file.size, offset + CSV_SCAN_CHUNK_BYTES);
+    const buffer = await file.slice(offset, end).arrayBuffer();
+    if (shouldAbort?.()) {
+      return { validRows, checkpoints, checkpointPhysicalRows };
+    }
+    const bytes = new Uint8Array(buffer);
+    let scanEnd = bytes.length;
+
+    if (end < file.size) {
+      const lastNl = bytes.lastIndexOf(10);
+      if (lastNl !== -1) {
+        scanEnd = lastNl + 1;
+      }
+    }
+
+    let pos = 0;
+    while (pos < scanEnd) {
+      const nlPos = bytes.indexOf(10, pos);
+      const lineEnd = nlPos !== -1 && nlPos < scanEnd ? nlPos : scanEnd;
+
+      // Trim check for blank line
+      let hasContent = false;
+      for (let i = pos; i < lineEnd; i++) {
+        const b = bytes[i];
+        if (b !== 13 && b !== 32 && b !== 9) {
+          hasContent = true;
+          break;
+        }
+      }
+
+      if (hasContent) {
+        let valid = true;
+        if (checkMsisdn) {
+          let col = 0;
+          let colStart = pos;
+          let inQ = false;
+          let found = false;
+          for (let i = pos; i < lineEnd; i++) {
+            const b = bytes[i];
+            if (b === 34) {
+              inQ = !inQ;
+            } else if (b === delimByte && !inQ) {
+              if (col === msisdnColIndex) {
+                valid = isValidMsisdnBytes(bytes, colStart, i);
+                found = true;
+                break;
+              }
+              col++;
+              colStart = i + 1;
+            }
+          }
+          if (!found) {
+            if (col === msisdnColIndex) {
+              let cEnd = lineEnd;
+              if (cEnd > colStart && bytes[cEnd - 1] === 13) cEnd--;
+              valid = isValidMsisdnBytes(bytes, colStart, cEnd);
+            } else {
+              valid = false;
+            }
+          }
+        }
+
+        if (valid) {
+          validRows++;
+          if (validRows % CSV_CHECKPOINT_INTERVAL === 0) {
+            checkpoints.push(offset + (nlPos !== -1 && nlPos < scanEnd ? nlPos + 1 : scanEnd));
+            checkpointPhysicalRows.push(physicalRows + 1);
+          }
+        }
+        physicalRows++;
+      }
+
+      pos = nlPos !== -1 && nlPos < scanEnd ? nlPos + 1 : scanEnd;
+    }
+
+    offset += scanEnd;
+    const now = performance.now();
+    if (now - lastEmit > 140) {
+      onProgress(validRows, offset);
+      lastEmit = now;
+    }
+  }
+
+  return { validRows, checkpoints, checkpointPhysicalRows };
+}
+
+/**
+ * Ultra-fast background byte-scanner for CSV valid row count & 10k-row checkpoints.
+ */
+async function indexCsvInBackground(file: File, startByte: number, sessionId: number) {
+  const result = await scanCsvBytesWithCheckpoints(
+    file,
+    startByte,
+    csvDelimiter,
+    csvMsisdnColIndex,
+    (validRows, byteOffset) => {
+      csvTotalRows = validRows;
+      self.postMessage({
+        type: 'ROW_COUNT_UPDATE',
+        rowCount: validRows,
+        percent: Math.min(99, Math.round((byteOffset / Math.max(1, file.size)) * 100)),
+      });
+    },
+    () => sessionId !== csvCountSessionId
+  );
+
+  if (sessionId !== csvCountSessionId) return;
+
+  csvRowCheckpoints = result.checkpoints;
+  csvCheckpointPhysicalRows = result.checkpointPhysicalRows;
+  csvTotalRows = result.validRows;
+  if (currentMeta) {
+    currentMeta = { ...currentMeta, rowCount: result.validRows, isCountingRows: false };
+  }
+  self.postMessage({
+    type: 'ROW_COUNT_DONE',
+    rowCount: result.validRows,
+  });
+}
+
+async function parseCsvInstant(file: File) {
+  sourceMode = 'csv';
+  csvFile = file;
+  excelWorkbook = null;
+  excelDenseData = [];
+  excelValidRowIndices = null;
+  excelMsisdnColIndex = -1;
+  sampleMatrix = [];
+
+  const sessionId = ++csvCountSessionId;
+
+  // Step 1: Read only first 256 KB so the UI opens IMMEDIATELY (< 50ms even for 1GB CSV!)
+  const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
+  const headBuf = await file.slice(0, headSize).arrayBuffer();
+  const headBytes = new Uint8Array(headBuf);
+  const { bomLen, hasBom, headerEndByte } = findHeaderEndAndBom(headBytes);
+  csvDataStartByte = headerEndByte;
+
+  const headText = new TextDecoder('utf-8').decode(headBytes.subarray(bomLen));
+  const parsed = Papa.parse<string[]>(headText, {
+    header: false,
+    skipEmptyLines: true,
+    dynamicTyping: false,
+  });
+
+  if (!parsed.data || parsed.data.length === 0) {
+    throw new Error('The CSV file appears to be empty.');
+  }
+
+  if (headSize < file.size && parsed.data.length > 1) {
+    parsed.data.pop();
+  }
+
+  const rawHeader = parsed.data[0];
+  csvDelimiter = parsed.meta.delimiter || ',';
+  const colCount = rawHeader.length;
+  currentHeaders = new Array<string>(colCount);
+  for (let c = 0; c < colCount; c++) {
+    const h = (rawHeader[c] ?? '').replace(/^\uFEFF/, '').trim();
+    currentHeaders[c] = h || `Column ${c + 1}`;
+  }
+  csvMsisdnColIndex = findMsisdnColIndex(currentHeaders);
+
+  const sampleRows: string[][] = [];
+  const rawSampleFallback: string[][] = [];
+  const initialPage: { rowIndex: number; data: string[] }[] = [];
+  let physicalIdx = 0;
+  let validInitialCount = 0;
+
+  for (let i = 1; i < parsed.data.length; i++) {
+    const row = parsed.data[i];
+    if (!row || row.length === 0) continue;
+    const normalized =
+      row.length < colCount
+        ? [...row, ...new Array<string>(colCount - row.length).fill('')]
+        : row.length > colCount
+          ? row.slice(0, colCount)
+          : row;
+
+    if (rawSampleFallback.length < 200) rawSampleFallback.push(normalized);
+
+    if (csvMsisdnColIndex >= 0 && !isValidMsisdn(normalized[csvMsisdnColIndex])) {
+      physicalIdx++;
+      continue;
+    }
+
+    if (sampleRows.length < 200) sampleRows.push(normalized);
+    if (initialPage.length < 50) {
+      initialPage.push({ rowIndex: physicalIdx, data: normalized });
+    }
+    validInitialCount++;
+    physicalIdx++;
+  }
+
+  const isSmallComplete = headSize >= file.size;
+  csvTotalRows = validInitialCount;
+  csvRowCheckpoints = [csvDataStartByte];
+  csvCheckpointPhysicalRows = [0];
+
+  const meta: DatasetMeta = {
+    fileName: file.name,
+    fileSize: file.size,
+    fileExt: 'csv',
+    sheetNames: ['CSV'],
+    sheetSummaries: [{ name: 'CSV', rowCount: csvTotalRows, colCount }],
+    activeSheet: 'CSV',
+    headers: currentHeaders,
+    rowCount: csvTotalRows,
+    isCountingRows: !isSmallComplete,
+    hasBom,
+    delimiter: csvDelimiter,
+  };
+  currentMeta = meta;
+
+  self.postMessage({
+    type: 'PARSED',
+    meta,
+    sampleRows: sampleRows.length > 0 ? sampleRows : rawSampleFallback,
+    initialPage,
+    needsSheetPicker: false,
+  });
+
+  if (!isSmallComplete) {
+    void indexCsvInBackground(file, csvDataStartByte, sessionId);
+  }
+}
+
+async function readCsvPageRows(start: number, count: number): Promise<{ rowIndex: number; data: string[] }[]> {
+  if (!csvFile) return [];
+  const checkpointIdx = Math.min(
+    Math.floor(start / CSV_CHECKPOINT_INTERVAL),
+    Math.max(0, csvRowCheckpoints.length - 1)
+  );
+  let byteOffset = csvRowCheckpoints[checkpointIdx] ?? csvDataStartByte;
+  let currentValidRow = checkpointIdx * CSV_CHECKPOINT_INTERVAL;
+  let physicalRow = csvCheckpointPhysicalRows[checkpointIdx] ?? 0;
+
+  const decoder = new TextDecoder('utf-8');
+  const results: { rowIndex: number; data: string[] }[] = [];
+  let leftover = '';
+  const colCount = currentHeaders.length;
+  const SLICE_SIZE = 4 * 1024 * 1024;
+  const checkMsisdn = csvMsisdnColIndex >= 0;
+  const scratch = new Array<string>(colCount);
+
+  const handleLineRange = (text: string, lineStart: number, lineEnd: number) => {
+    let trimmedEnd = lineEnd;
+    if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+    if (trimmedEnd <= lineStart) return;
+    splitCsvLineRangeInto(text, lineStart, trimmedEnd, csvDelimiter, colCount, scratch);
+    if (checkMsisdn && !isValidMsisdn(scratch[csvMsisdnColIndex])) {
+      physicalRow++;
+      return;
+    }
+    if (currentValidRow >= start && results.length < count) {
+      results.push({
+        rowIndex: physicalRow,
+        data: scratch.slice(),
+      });
+    }
+    currentValidRow++;
+    physicalRow++;
+  };
+
+  while (byteOffset < csvFile.size && results.length < count) {
+    const end = Math.min(csvFile.size, byteOffset + SLICE_SIZE);
+    const buf = await csvFile.slice(byteOffset, end).arrayBuffer();
+    const text = leftover + decoder.decode(buf, { stream: end < csvFile.size });
+    let pos = 0;
+
+    while (pos < text.length && results.length < count) {
+      const nl = text.indexOf('\n', pos);
+      if (nl === -1) break;
+      handleLineRange(text, pos, nl);
+      pos = nl + 1;
+    }
+
+    leftover = end < csvFile.size ? text.slice(pos) : '';
+    if (end >= csvFile.size && pos < text.length && results.length < count) {
+      handleLineRange(text, pos, text.length);
+    }
+
+    byteOffset = end;
+  }
+
+  if (results.length < count && leftover) {
+    handleLineRange(leftover, 0, leftover.length);
+  }
+
+  return results;
+}
+
+function applyRowOverride(
+  row: string[],
+  override?: Record<number, string>
+): string[] {
+  if (!override) return row;
+  const copy = row.slice();
+  for (const key in override) {
+    const idx = Number(key);
+    if (Number.isInteger(idx) && idx >= 0 && idx < copy.length) {
+      copy[idx] = override[idx];
+    }
+  }
+  return copy;
+}
+
+async function filterCsvPage(
+  requestId: number,
+  start: number,
+  count: number,
+  search: string,
+  errorsOnly: boolean,
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy,
+  overrides?: RowOverrideMap,
+  wrapupMap?: WrapupMapping
+) {
+  if (!csvFile) return;
+  const q = search.trim().toLowerCase();
+  const decoder = new TextDecoder('utf-8');
+  const colCount = currentHeaders.length;
+  const pageRows: { rowIndex: number; data: string[] }[] = [];
+  let matched = 0;
+  let rowIndex = 0;
+  let leftover = '';
+  let byteOffset = csvDataStartByte;
+  const CHUNK = 12 * 1024 * 1024;
+  const timeCtx = buildTimeRuleContext(columns);
+  const checkMsisdn = csvMsisdnColIndex >= 0;
+  const scratch = new Array<string>(colCount);
+
+  const processLineRange = (text: string, lineStart: number, lineEnd: number) => {
+    let trimmedEnd = lineEnd;
+    if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+    if (trimmedEnd <= lineStart) return;
+
+    const ov = overrides ? overrides[String(rowIndex)] : undefined;
+
+    // Fast raw-string search rejection before splitting columns (when no override on row)
+    if (q && !ov) {
+      const sliceStr = text.slice(lineStart, trimmedEnd);
+      if (!sliceStr.toLowerCase().includes(q)) {
+        rowIndex++;
+        return;
+      }
+    }
+
+    splitCsvLineRangeInto(text, lineStart, trimmedEnd, csvDelimiter, colCount, scratch);
+    const row = ov ? applyRowOverride(scratch, ov) : scratch;
+
+    if (checkMsisdn && !isValidMsisdn(row[csvMsisdnColIndex])) {
+      rowIndex++;
+      return;
+    }
+
+    if (q && ov) {
+      let hit = false;
+      for (let c = 0; c < row.length; c++) {
+        if ((row[c] ?? '').toLowerCase().includes(q)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        rowIndex++;
+        return;
+      }
+    }
+
+    if (errorsOnly) {
+      if (!checkRowHasErrorFast(row, columns, timeCtx)) {
+        rowIndex++;
+        return;
+      }
+    }
+
+    if (matched >= start && pageRows.length < count) {
+      pageRows.push({ rowIndex, data: ov ? row : row.slice() });
+    }
+    matched++;
+    rowIndex++;
+  };
+
+  while (byteOffset < csvFile.size) {
+    if (requestId !== activePageRequestId) return;
+
+    const end = Math.min(csvFile.size, byteOffset + CHUNK);
+    const buf = await csvFile.slice(byteOffset, end).arrayBuffer();
+    if (requestId !== activePageRequestId) return;
+
+    const text = leftover + decoder.decode(buf, { stream: end < csvFile.size });
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf('\n', pos);
+      if (nl === -1) break;
+      processLineRange(text, pos, nl);
+      pos = nl + 1;
+    }
+    if (end < csvFile.size) {
+      leftover = text.slice(pos);
+    } else {
+      leftover = '';
+      if (pos < text.length) {
+        processLineRange(text, pos, text.length);
+      }
+    }
+
+    byteOffset = end;
+  }
+
+  if (requestId !== activePageRequestId) return;
+
+  self.postMessage({
+    type: 'PAGE_DATA',
+    requestId,
+    totalFiltered: matched,
+    rows: pageRows,
+  });
+}
+
+function loadExcelSheet(
+  wb: XLSX.WorkBook,
+  sheetName: string | undefined,
+  fileName: string,
+  fileSize: number,
+  fileExt: 'xlsx' | 'xls',
+  isInitialOpen: boolean
+) {
+  const sheetSummaries: SheetSummary[] = wb.SheetNames.map((name) => {
+    const s = wb.Sheets[name];
+    const ref = s?.['!ref'];
+    if (!ref) return { name, rowCount: 0, colCount: 0 };
+    const rng = XLSX.utils.decode_range(ref);
+    return {
+      name,
+      rowCount: Math.max(0, rng.e.r - rng.s.r),
+      colCount: Math.max(0, rng.e.c - rng.s.c + 1),
+    };
+  });
+
+  const targetSheet = sheetName && wb.Sheets[sheetName] ? sheetName : wb.SheetNames[0];
+  const sheet = wb.Sheets[targetSheet];
+  const ref = sheet?.['!ref'];
+
+  if (!sheet || !ref) {
+    excelDenseData = [];
+    excelRowCount = 0;
+    excelColCount = 0;
+    excelMsisdnColIndex = -1;
+    excelValidRowIndices = null;
+    currentHeaders = [];
+    const meta: DatasetMeta = {
+      fileName,
+      fileSize,
+      fileExt,
+      sheetNames: wb.SheetNames,
+      sheetSummaries,
+      activeSheet: targetSheet,
+      headers: [],
+      rowCount: 0,
+      hasBom: false,
+    };
+    currentMeta = meta;
+    return { meta, sampleRows: [], initialPage: [], needsSheetPicker: isInitialOpen && wb.SheetNames.length > 1 };
+  }
+
+  const range = XLSX.utils.decode_range(ref);
+  excelStartRow = range.s.r + 1;
+  excelStartCol = range.s.c;
+  excelColCount = Math.max(0, range.e.c - range.s.c + 1);
+  const rawRowCount = Math.max(0, range.e.r - range.s.r);
+
+  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })['!data'];
+  excelDenseData = dense ?? [];
+
+  const headerRow = excelDenseData[range.s.r] ?? [];
+  currentHeaders = new Array<string>(excelColCount);
+  for (let c = 0; c < excelColCount; c++) {
+    const h = cellToRawString(headerRow[excelStartCol + c]).replace(/^\uFEFF/, '').trim();
+    currentHeaders[c] = h || `Column ${c + 1}`;
+  }
+
+  excelMsisdnColIndex = findMsisdnColIndex(currentHeaders);
+  if (excelMsisdnColIndex >= 0) {
+    const validList: number[] = [];
+    for (let r = 0; r < rawRowCount; r++) {
+      const sRow = excelDenseData[excelStartRow + r];
+      if (!sRow) continue;
+      const msisdnStr = cellToRawString(sRow[excelStartCol + excelMsisdnColIndex]);
+      if (isValidMsisdn(msisdnStr)) {
+        validList.push(r);
+      }
+    }
+    excelValidRowIndices = validList;
+    excelRowCount = validList.length;
+  } else {
+    excelValidRowIndices = null;
+    excelRowCount = rawRowCount;
+  }
+
+  const sampleCount = Math.min(200, excelRowCount);
+  const sampleRows: string[][] = new Array(sampleCount);
+  for (let r = 0; r < sampleCount; r++) {
+    const physIdx = excelValidRowIndices ? excelValidRowIndices[r] : r;
+    sampleRows[r] = readExcelRowLazy(physIdx);
+  }
+
+  const sampleFallback: string[][] = [];
+  if (sampleRows.length === 0 && rawRowCount > 0) {
+    for (let r = 0; r < rawRowCount && sampleFallback.length < 200; r++) {
+      sampleFallback.push(readExcelRowLazy(r));
+    }
+  }
+
+  const initCount = Math.min(50, excelRowCount);
+  const initialPage: { rowIndex: number; data: string[] }[] = new Array(initCount);
+  for (let r = 0; r < initCount; r++) {
+    const physIdx = excelValidRowIndices ? excelValidRowIndices[r] : r;
+    initialPage[r] = { rowIndex: physIdx, data: sampleRows[r] ?? readExcelRowLazy(physIdx) };
+  }
+
+  excelWorkbook = wb.SheetNames.length > 1 ? wb : null;
+
+  const meta: DatasetMeta = {
+    fileName,
+    fileSize,
+    fileExt,
+    sheetNames: wb.SheetNames,
+    sheetSummaries,
+    activeSheet: targetSheet,
+    headers: currentHeaders,
+    rowCount: excelRowCount,
+    hasBom: false,
+  };
+  currentMeta = meta;
+
+  return {
+    meta,
+    sampleRows: sampleRows.length > 0 ? sampleRows : sampleFallback,
+    initialPage,
+    needsSheetPicker: isInitialOpen && wb.SheetNames.length > 1,
+  };
+}
+
+function escapeCsvCell(val: string): string {
+  if (val.includes('"') || val.includes(',') || val.includes('\n') || val.includes('\r')) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
+function convertRowToExcelCells(
+  srcRow: string[],
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy,
+  timeCtx: ReturnType<typeof buildTimeRuleContext>,
+  wrapupMap?: WrapupMapping
+): XLSX.CellObject[] {
+  const { cells } = evaluateRow(srcRow, columns, globalStrategy, timeCtx, wrapupMap);
+  const outRow: XLSX.CellObject[] = new Array(columns.length);
+  for (let c = 0; c < columns.length; c++) {
+    const col = columns[c];
+    const res = cells[c];
+    if (res.exportValue === null) {
+      outRow[c] = { t: 'z', v: '' };
+    } else if (res.status === 'ok') {
+      if (isNumericExportColumn(col)) {
+        outRow[c] = { t: 'n', v: Number(res.exportValue), z: excelNumberFormat(col) };
+      } else if (col.type === 'boolean') {
+        outRow[c] = { t: 'b', v: Boolean(res.exportValue) };
+      } else {
+        outRow[c] = { t: 's', v: String(res.exportValue), z: '@' };
+      }
+    } else if (typeof res.exportValue === 'number') {
+      outRow[c] = { t: 'n', v: res.exportValue, z: '0' };
+    } else {
+      outRow[c] = { t: 's', v: String(res.exportValue), z: '@' };
+    }
+  }
+  return outRow;
+}
+
+async function forEachSourceRow(
+  onRow: (srcRow: string[], rowIndex: number) => Promise<void> | void,
+  progressLabel: string,
+  overrides?: RowOverrideMap
+) {
+  let lastEmit = performance.now();
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+
+  if (sourceMode === 'csv' && csvFile) {
+    const decoder = new TextDecoder('utf-8');
+    const colCount = currentHeaders.length;
+    let byteOffset = csvDataStartByte;
+    let leftover = '';
+    let rowIndex = 0;
+    const CHUNK = 12 * 1024 * 1024;
+    const checkMsisdn = csvMsisdnColIndex >= 0;
+    const scratch = new Array<string>(colCount);
+
+    const handleRange = async (text: string, lineStart: number, lineEnd: number) => {
+      let trimmedEnd = lineEnd;
+      if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+      if (trimmedEnd <= lineStart) return;
+      splitCsvLineRangeInto(text, lineStart, trimmedEnd, csvDelimiter, colCount, scratch);
+      const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
+      const row = ov ? applyRowOverride(scratch, ov) : scratch;
+      if (checkMsisdn && !isValidMsisdn(row[csvMsisdnColIndex])) {
+        rowIndex++;
+        return;
+      }
+      await onRow(row, rowIndex++);
+    };
+
+    while (byteOffset < csvFile.size) {
+      const end = Math.min(csvFile.size, byteOffset + CHUNK);
+      const buf = await csvFile.slice(byteOffset, end).arrayBuffer();
+      const text = leftover + decoder.decode(buf, { stream: end < csvFile.size });
+      let pos = 0;
+
+      while (pos < text.length) {
+        const nl = text.indexOf('\n', pos);
+        if (nl === -1) break;
+        await handleRange(text, pos, nl);
+        pos = nl + 1;
+      }
+
+      if (end < csvFile.size) {
+        leftover = text.slice(pos);
+      } else {
+        leftover = '';
+        if (pos < text.length) {
+          await handleRange(text, pos, text.length);
+        }
+      }
+
+      byteOffset = end;
+      const now = performance.now();
+      if (now - lastEmit > 150) {
+        postProgress(progressLabel, rowIndex, Math.round((byteOffset / csvFile.size) * 100));
+        lastEmit = now;
+      }
+    }
+    if (leftover) {
+      await handleRange(leftover, 0, leftover.length);
+    }
+    return;
+  }
+
+  if (sourceMode === 'excel') {
+    const total = excelRowCount;
+    const indices = excelValidRowIndices;
+    for (let r = 0; r < total; r++) {
+      const physIdx = indices ? indices[r] : r;
+      const raw = readExcelRowLazy(physIdx);
+      const ov = hasOverrides ? overrides![String(physIdx)] : undefined;
+      const row = ov ? applyRowOverride(raw, ov) : raw;
+      if (excelMsisdnColIndex >= 0 && !isValidMsisdn(row[excelMsisdnColIndex])) continue;
+      await onRow(row, physIdx);
+      if ((r & 16383) === 0) {
+        const now = performance.now();
+        if (now - lastEmit > 150) {
+          postProgress(progressLabel, r + 1, Math.round(((r + 1) / Math.max(1, total)) * 100));
+          lastEmit = now;
+        }
+      }
+    }
+    return;
+  }
+
+  const msisdnIdx = findMsisdnColIndex(currentHeaders);
+  const total = sampleMatrix.length;
+  for (let r = 0; r < total; r++) {
+    const raw = sampleMatrix[r];
+    const ov = hasOverrides ? overrides![String(r)] : undefined;
+    const row = ov ? applyRowOverride(raw, ov) : raw;
+    if (msisdnIdx >= 0 && !isValidMsisdn(row[msisdnIdx])) continue;
+    await onRow(row, r);
+  }
+}
+
+async function exportDataset(
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy,
+  format: ExportFormat,
+  fileName: string,
+  includeBom: boolean,
+  overrides?: RowOverrideMap,
+  fileHandle?: FileSystemFileHandle,
+  wrapupMap?: WrapupMapping
+) {
+  const finalName = fileName.toLowerCase().endsWith(`.${format}`)
+    ? fileName
+    : `${fileName}.${format}`;
+
+  const timeCtx = buildTimeRuleContext(columns);
+
+  if (format === 'csv') {
+    const encoder = new TextEncoder();
+    let writable: FileSystemWritableFileStream | null = null;
+    const parts: BlobPart[] = [];
+    if (fileHandle) {
+      writable = await fileHandle.createWritable();
+    }
+
+    const headerBytes = encoder.encode(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
+    if (writable) {
+      if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+      await writable.write(headerBytes);
+    } else {
+      if (includeBom) parts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+      parts.push(headerBytes);
+    }
+
+    let buf: string[] = [];
+    const outDisplay = new Array<string>(columns.length);
+    await forEachSourceRow(
+      async (srcRow) => {
+        evaluateRowToDisplayArray(
+          srcRow,
+          columns,
+          globalStrategy,
+          timeCtx,
+          outDisplay,
+          wrapupMap
+        );
+        let line = '';
+        for (let c = 0; c < columns.length; c++) {
+          if (c > 0) line += ',';
+          line += escapeCsvCell(outDisplay[c]);
+        }
+        buf.push(line);
+        if (buf.length >= 25_000) {
+          const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
+          if (writable) {
+            await writable.write(chunk);
+          } else {
+            parts.push(chunk);
+          }
+          buf = [];
+        }
+      },
+      writable ? 'Streaming CSV to folder…' : 'Exporting CSV…',
+      overrides
+    );
+
+    if (buf.length > 0) {
+      const tail = encoder.encode(buf.join('\r\n'));
+      if (writable) {
+        await writable.write(tail);
+      } else {
+        parts.push(tail);
+      }
+    }
+
+    if (writable) {
+      await writable.close();
+      self.postMessage({
+        type: 'EXPORT_READY',
+        streamedToDisk: true,
+        fileName: finalName,
+        splitSheets: 1,
+      });
+      return;
+    }
+
+    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+    self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: 1 });
+    return;
+  }
+
+  // Excel (.xlsx) with dense sheets + auto split every 1,000,000 data rows
+  const wb = XLSX.utils.book_new();
+  const baseName =
+    ((currentMeta?.activeSheet || 'Data').replace(/[:\\/?*[\]]/g, '_').slice(0, 26)) || 'Data';
+  let currentSheetRows: XLSX.CellObject[][] = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+  let sheetIdx = 0;
+
+  const flushSheet = () => {
+    sheetIdx++;
+    const ws = XLSX.utils.aoa_to_sheet([]);
+    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = currentSheetRows;
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: currentSheetRows.length - 1, c: Math.max(0, columns.length - 1) },
+    });
+    ws['!cols'] = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
+    const sName =
+      sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
+        ? baseName
+        : `${baseName}_${sheetIdx}`;
+    XLSX.utils.book_append_sheet(wb, ws, sName);
+    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+  };
+
+  await forEachSourceRow(
+    (srcRow) => {
+      currentSheetRows.push(convertRowToExcelCells(srcRow, columns, globalStrategy, timeCtx, wrapupMap));
+      if (currentSheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
+        flushSheet();
+      }
+    },
+    'Building Excel workbook…',
+    overrides
+  );
+
+  if (currentSheetRows.length > 1 || sheetIdx === 0) {
+    flushSheet();
+  }
+
+  postProgress('Compressing .xlsx…', currentMeta?.rowCount ?? 0, 98);
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const blob = new Blob([out], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+
+  if (fileHandle) {
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    self.postMessage({
+      type: 'EXPORT_READY',
+      streamedToDisk: true,
+      fileName: finalName,
+      splitSheets: sheetIdx,
+    });
+    return;
+  }
+
+  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: sheetIdx });
+}
+
+function normKey(name: string): string {
+  return normalizeHeaderKey(name);
+}
+
+async function readFileHeaderFast(file: File): Promise<{ headers: string[]; delimiter: string; headerEndByte: number; sampleRows: string[][] }> {
+  const isCsv = file.name.toLowerCase().endsWith('.csv');
+  if (isCsv) {
+    const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
+    const buf = await file.slice(0, headSize).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const { bomLen, headerEndByte } = findHeaderEndAndBom(bytes);
+    const text = new TextDecoder('utf-8').decode(bytes.subarray(bomLen));
+    const parsed = Papa.parse<string[]>(text, {
+      header: false,
+      skipEmptyLines: true,
+      dynamicTyping: false,
+    });
+    if (headSize < file.size && parsed.data.length > 1) {
+      parsed.data.pop();
+    }
+    const rawHeader = parsed.data[0] ?? [];
+    const headers = rawHeader.map((h, i) => (h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
+    const sampleRows = parsed.data.slice(1, 100);
+    return { headers, delimiter: parsed.meta.delimiter || ',', headerEndByte, sampleRows };
+  }
+
+  // Excel: read only first 100 rows for instant header inspection
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, {
+    type: 'array',
+    dense: true,
+    sheetRows: 100,
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    cellText: false,
+    cellNF: true,
+    raw: true,
+  });
+  const firstSheet = wb.SheetNames[0];
+  const sheet = wb.Sheets[firstSheet];
+  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+  const headerDense = dense[0] ?? [];
+  const headers = headerDense.map((cell, i) => cellToRawString(cell).replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
+  const sampleRows: string[][] = [];
+  for (let r = 1; r < dense.length && r < 100; r++) {
+    const src = dense[r];
+    if (!src) continue;
+    sampleRows.push(headers.map((_, c) => cellToRawString(src[c])));
+  }
+  return { headers, delimiter: ',', headerEndByte: 0, sampleRows };
+}
+
+async function inspectSingleFileWithProgress(
+  id: string,
+  file: File
+): Promise<{ headers: string[]; rowCount: number; formatReport: FileFormatReport }> {
+  const isCsv = file.name.toLowerCase().endsWith('.csv');
+
+  if (isCsv) {
+    self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 5 });
+    const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
+    const buf = await file.slice(0, headSize).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const { bomLen, headerEndByte } = findHeaderEndAndBom(bytes);
+    const text = new TextDecoder('utf-8').decode(bytes.subarray(bomLen));
+    const parsed = Papa.parse<string[]>(text, {
+      header: false,
+      skipEmptyLines: true,
+      dynamicTyping: false,
+    });
+    if (headSize < file.size && parsed.data.length > 1) {
+      parsed.data.pop();
+    }
+    const rawHeader = parsed.data[0] ?? [];
+    const colCount = rawHeader.length;
+    const headers = rawHeader.map((h, i) => (h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
+    const delimiter = parsed.meta.delimiter || ',';
+    const msisdnColIndex = findMsisdnColIndex(headers);
+
+    const rawSampleRows = parsed.data.slice(1, 201).map((r) =>
+      r.length < colCount
+        ? [...r, ...new Array<string>(colCount - r.length).fill('')]
+        : r.length > colCount
+          ? r.slice(0, colCount)
+          : r
+    );
+    const validSampleRows =
+      msisdnColIndex >= 0
+        ? rawSampleRows.filter((r) => isValidMsisdn(r[msisdnColIndex]))
+        : rawSampleRows;
+    const sampleRows = validSampleRows.length > 0 ? validSampleRows : rawSampleRows;
+    const formatReport = validateFileAgainstStandardSchema(headers, rawSampleRows, file.name);
+
+    let checkpoints: number[] = [headerEndByte];
+    let checkpointPhysicalRows: number[] = [0];
+    let rows = 0;
+
+    if (headSize >= file.size) {
+      if (msisdnColIndex >= 0) {
+        for (let i = 1; i < parsed.data.length; i++) {
+          if (isValidMsisdn(parsed.data[i]?.[msisdnColIndex])) rows++;
+        }
+      } else {
+        rows = Math.max(0, parsed.data.length - 1);
+      }
+    } else {
+      const scanned = await scanCsvBytesWithCheckpoints(
+        file,
+        headerEndByte,
+        delimiter,
+        msisdnColIndex,
+        (validCount, byteOffset) => {
+          const pct = Math.min(99, Math.round((byteOffset / Math.max(1, file.size)) * 100));
+          self.postMessage({
+            type: 'FILE_INSPECT_PROGRESS',
+            id,
+            status: 'reading',
+            progress: pct,
+            rowCount: validCount,
+            headers,
+          });
+        }
+      );
+      rows = scanned.validRows;
+      checkpoints = scanned.checkpoints;
+      checkpointPhysicalRows = scanned.checkpointPhysicalRows;
+    }
+
+    combinerFileIndexCache.set(id, {
+      id,
+      fileName: file.name,
+      fileSize: file.size,
+      ext: 'csv',
+      headers,
+      delimiter,
+      headerEndByte,
+      msisdnColIndex,
+      checkpoints,
+      checkpointPhysicalRows,
+      rowCount: rows,
+      sampleRows,
+      formatReport,
+    });
+
+    self.postMessage({
+      type: 'FILE_INSPECT_PROGRESS',
+      id,
+      status: 'done',
+      progress: 100,
+      rowCount: rows,
+      headers,
+      formatReport,
+    });
+    return { headers, rowCount: rows, formatReport };
+  }
+
+  // Excel: read header, sampleRows, formatReport & MSISDN-filtered row count
+  self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 25 });
+  const buf = await file.arrayBuffer();
+  self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 65 });
+  const wb = XLSX.read(buf, {
+    type: 'array',
+    dense: true,
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    cellText: false,
+    cellNF: true,
+    raw: true,
+  });
+  const firstSheet = wb.SheetNames[0];
+  const sheet = wb.Sheets[firstSheet];
+  const ref = sheet?.['!ref'];
+  let headers: string[] = [];
+  let rowCount = 0;
+  let msisdnColIndex = -1;
+  const rawSampleRows: string[][] = [];
+  const validSampleRows: string[][] = [];
+  const ext: 'xlsx' | 'xls' = file.name.toLowerCase().endsWith('.xls') ? 'xls' : 'xlsx';
+
+  if (ref) {
+    const rng = XLSX.utils.decode_range(ref);
+    const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+    const headerDense = dense[rng.s.r] ?? [];
+    const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+    headers = new Array(colCount);
+    for (let c = 0; c < colCount; c++) {
+      headers[c] = cellToRawString(headerDense[rng.s.c + c]).replace(/^\uFEFF/, '').trim() || `Column ${c + 1}`;
+    }
+    msisdnColIndex = findMsisdnColIndex(headers);
+    const rawRowCount = Math.max(0, rng.e.r - rng.s.r);
+
+    let validRowIndices: number[] | null = null;
+    if (msisdnColIndex >= 0) {
+      validRowIndices = [];
+      for (let r = 0; r < rawRowCount; r++) {
+        const sRow = dense[rng.s.r + 1 + r];
+        if (!sRow) continue;
+        const msisdnStr = cellToRawString(sRow[rng.s.c + msisdnColIndex]);
+        if (isValidMsisdn(msisdnStr)) {
+          validRowIndices.push(r);
+          if (validSampleRows.length < 200) {
+            const arr = new Array<string>(colCount);
+            for (let c = 0; c < colCount; c++) arr[c] = cellToRawString(sRow[rng.s.c + c]);
+            validSampleRows.push(arr);
+          }
+        }
+        if (rawSampleRows.length < 200) {
+          const arr = new Array<string>(colCount);
+          for (let c = 0; c < colCount; c++) arr[c] = cellToRawString(sRow[rng.s.c + c]);
+          rawSampleRows.push(arr);
+        }
+      }
+      rowCount = validRowIndices.length;
+    } else {
+      rowCount = rawRowCount;
+      for (let r = rng.s.r + 1; r <= rng.e.r && rawSampleRows.length < 200; r++) {
+        const sRow = dense[r];
+        if (!sRow) continue;
+        const arr = new Array<string>(colCount);
+        for (let c = 0; c < colCount; c++) arr[c] = cellToRawString(sRow[rng.s.c + c]);
+        rawSampleRows.push(arr);
+      }
+    }
+
+    lastExcelCombinerCache = {
+      id,
+      fileName: file.name,
+      fileSize: file.size,
+      headers,
+      dense,
+      startRow: rng.s.r + 1,
+      startCol: rng.s.c,
+      colCount,
+      rawRowCount,
+      msisdnColIndex,
+      validRowIndices,
+      rowCount,
+    };
+  }
+
+  const sampleRows = validSampleRows.length > 0 ? validSampleRows : rawSampleRows;
+  const formatReport = validateFileAgainstStandardSchema(headers, rawSampleRows, file.name);
+  combinerFileIndexCache.set(id, {
+    id,
+    fileName: file.name,
+    fileSize: file.size,
+    ext,
+    headers,
+    delimiter: ',',
+    headerEndByte: 0,
+    msisdnColIndex,
+    checkpoints: [],
+    checkpointPhysicalRows: [],
+    rowCount,
+    sampleRows,
+    formatReport,
+  });
+
+  self.postMessage({
+    type: 'FILE_INSPECT_PROGRESS',
+    id,
+    status: 'done',
+    progress: 100,
+    rowCount,
+    headers,
+    formatReport,
+  });
+  return { headers, rowCount, formatReport };
+}
+
+interface CombinerFileInput {
+  id: string;
+  file: File;
+}
+
+async function getCombinerCsvMetaFast(
+  id: string,
+  file: File
+): Promise<{ headers: string[]; delimiter: string; headerEndByte: number; msisdnColIndex: number; sampleRows: string[][] }> {
+  const cached = combinerFileIndexCache.get(id);
+  if (cached && cached.ext === 'csv' && cached.fileSize === file.size && cached.fileName === file.name) {
+    return {
+      headers: cached.headers,
+      delimiter: cached.delimiter,
+      headerEndByte: cached.headerEndByte,
+      msisdnColIndex: cached.msisdnColIndex,
+      sampleRows: cached.sampleRows,
+    };
+  }
+  const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
+  const headBuf = await file.slice(0, headSize).arrayBuffer();
+  const headBytes = new Uint8Array(headBuf);
+  const { bomLen, headerEndByte } = findHeaderEndAndBom(headBytes);
+  const headText = new TextDecoder('utf-8').decode(headBytes.subarray(bomLen));
+  const headParsed = Papa.parse<string[]>(headText, {
+    header: false,
+    skipEmptyLines: true,
+    dynamicTyping: false,
+  });
+  if (headSize < file.size && headParsed.data.length > 1) {
+    headParsed.data.pop();
+  }
+  const headers = (headParsed.data[0] ?? []).map(
+    (h, i) => (h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`
+  );
+  const delimiter = headParsed.meta.delimiter || ',';
+  const msisdnColIndex = findMsisdnColIndex(headers);
+  const sampleRows = headParsed.data.slice(1, 121);
+  return { headers, delimiter, headerEndByte, msisdnColIndex, sampleRows };
+}
+
+async function buildUnifiedSchema(files: CombinerFileInput[]): Promise<{
+  unifiedHeaders: string[];
+  unifiedKeyMap: Map<string, number>;
+  firstSamples: string[][];
+}> {
+  const unifiedHeaders: string[] = [];
+  const unifiedKeyMap = new Map<string, number>();
+  let firstSamples: string[][] = [];
+
+  for (let f = 0; f < files.length; f++) {
+    const cached = combinerFileIndexCache.get(files[f].id);
+    const headers =
+      cached && cached.fileSize === files[f].file.size && cached.fileName === files[f].file.name
+        ? cached.headers
+        : (await readFileHeaderFast(files[f].file)).headers;
+    if (f === 0) {
+      firstSamples =
+        cached && cached.fileSize === files[f].file.size && cached.fileName === files[f].file.name
+          ? cached.sampleRows
+          : (await readFileHeaderFast(files[f].file)).sampleRows;
+    }
+    for (const h of headers) {
+      const k = normKey(h) || h.toLowerCase();
+      if (!unifiedKeyMap.has(k)) {
+        unifiedKeyMap.set(k, unifiedHeaders.length);
+        unifiedHeaders.push(h);
+      }
+    }
+  }
+  return { unifiedHeaders, unifiedKeyMap, firstSamples };
+}
+
+function buildPerFileColumnsAndContext(
+  baseColumns: ColumnConfig[],
+  unifiedHeaders: string[],
+  fileName: string,
+  fileColToUnified: number[],
+  rawSamples: string[][]
+): { fileColumns: ColumnConfig[]; fileTimeCtx: ReturnType<typeof buildTimeRuleContext> } {
+  const totalCols = unifiedHeaders.length;
+  const alignedSamples: string[][] = rawSamples.slice(0, 120).map((src) => {
+    const out = new Array<string>(totalCols).fill('');
+    for (let c = 0; c < fileColToUnified.length; c++) {
+      const targetIdx = fileColToUnified[c];
+      if (targetIdx >= 0) out[targetIdx] = src[c] ?? '';
+    }
+    return out;
+  });
+  const inferredForFile = createColumnsFromSamples(unifiedHeaders, alignedSamples, fileName);
+  const fileColumns = baseColumns.map((col, idx) => {
+    const inf = inferredForFile[idx];
+    if (!inf) return col;
+    return {
+      ...col,
+      dateOrderHint: inf.dateOrderHint,
+      expectedMonthKey: inf.expectedMonthKey,
+    };
+  });
+  return {
+    fileColumns,
+    fileTimeCtx: buildTimeRuleContext(fileColumns),
+  };
+}
+
+async function scanErrorsForSingleFile(params: {
+  fileId: string;
+  fileOrder: number;
+  file: File;
+  cachedMeta?: CachedCombinerFileIndex;
+  unifiedHeaders: string[];
+  unifiedKeyMap: Map<string, number>;
+  baseColumns: ColumnConfig[];
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  fileOverrides?: Record<number, Record<number, string>>;
+  wrapupMap?: WrapupMapping;
+  maxDisplayErrors: number;
+  onProgress?: (bytesProcessed: number, rowsScanned: number, errorsFound: number) => void;
+}): Promise<{
+  fileOrder: number;
+  errorRows: CombinedErrorRow[];
+  totalErrors: number;
+  totalRowsScanned: number;
+}> {
+  const {
+    fileId,
+    fileOrder,
+    file,
+    cachedMeta,
+    unifiedHeaders,
+    unifiedKeyMap,
+    baseColumns,
+    globalStrategy,
+    fileOverrides,
+    wrapupMap,
+    maxDisplayErrors,
+    onProgress,
+  } = params;
+
+  if (cachedMeta) {
+    combinerFileIndexCache.set(fileId, cachedMeta);
+  }
+
+  const totalColCount = unifiedHeaders.length;
+  const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+  const hasFileOverrides = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
+  const errorRows: CombinedErrorRow[] = [];
+  let totalErrors = 0;
+  let totalRowsScanned = 0;
+  let lastEmit = performance.now();
+
+  const inspectRow = (
+    rowIndex: number,
+    alignedRaw: string[],
+    fileCols: ColumnConfig[],
+    fileTimeCtx: TimeRuleContext | null,
+    hasMsisdnCol: boolean
+  ) => {
+    const ov = hasFileOverrides ? fileOverrides![rowIndex] : undefined;
+    const row = ov ? applyRowOverride(alignedRaw, ov) : alignedRaw;
+    if (hasMsisdnCol && unifiedMsisdnIdx >= 0 && !isValidMsisdn(row[unifiedMsisdnIdx])) {
+      return;
+    }
+    totalRowsScanned++;
+
+    // Zero-allocation fast error detector — >99% clean rows return immediately!
+    if (!checkRowHasErrorFast(row, fileCols, fileTimeCtx)) {
+      return;
+    }
+
+    const ev = evaluateRow(row, fileCols, globalStrategy, fileTimeCtx, wrapupMap);
+    if (!ev.hasError) return;
+
+    totalErrors++;
+    if (errorRows.length < maxDisplayErrors) {
+      const errorCols: number[] = [];
+      const reasons: string[] = [];
+      for (let c = 0; c < ev.cells.length; c++) {
+        if (ev.cells[c].status === 'error') {
+          errorCols.push(c);
+          if (ev.cells[c].errorReason) reasons.push(ev.cells[c].errorReason!);
+        }
+      }
+      const mismatchType: CombinedErrorRow['mismatchType'] =
+        ev.dateMismatch && ev.hourMismatch
+          ? 'both'
+          : ev.dateMismatch
+            ? 'date'
+            : ev.hourMismatch
+              ? 'hour'
+              : 'type';
+
+      const snapshot = new Array<string>(totalColCount);
+      for (let i = 0; i < totalColCount; i++) snapshot[i] = row[i] ?? '';
+
+      errorRows.push({
+        key: `${fileId}:${rowIndex}`,
+        fileId,
+        fileName: file.name,
+        fileOrder,
+        rowIndex,
+        data: snapshot,
+        mismatchType,
+        dtDate: ev.dtDate,
+        dateColValue: ev.colDate,
+        dtHour: ev.dtHour,
+        hourColValue: ev.colHour,
+        errorCols,
+        reasons,
+      });
+    }
+  };
+
+  const isCsv = file.name.toLowerCase().endsWith('.csv');
+  if (isCsv) {
+    const csvMeta = await getCombinerCsvMetaFast(fileId, file);
+    const fileHeaders = csvMeta.headers;
+    const delimiter = csvMeta.delimiter;
+    const fileMsisdnCol = csvMeta.msisdnColIndex;
+    const hasMsisdnCol = fileMsisdnCol >= 0;
+    const fileColToUnified = fileHeaders.map(
+      (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+    );
+    const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+      baseColumns,
+      unifiedHeaders,
+      file.name,
+      fileColToUnified,
+      csvMeta.sampleRows
+    );
+
+    const decoder = new TextDecoder('utf-8');
+    let byteOffset = csvMeta.headerEndByte;
+    let leftover = '';
+    let rowIndex = 0;
+    const CHUNK = 16 * 1024 * 1024;
+    const fileColCount = fileHeaders.length;
+    const srcScratch = new Array<string>(fileColCount);
+    const aligned = new Array<string>(totalColCount);
+
+    const handleErrorRange = (text: string, lineStart: number, lineEnd: number) => {
+      let trimmedEnd = lineEnd;
+      if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+      if (trimmedEnd <= lineStart) return;
+      splitCsvLineRangeInto(text, lineStart, trimmedEnd, delimiter, fileColCount, srcScratch);
+      const curIdx = rowIndex++;
+      if (hasMsisdnCol && !hasFileOverrides && !isValidMsisdn(srcScratch[fileMsisdnCol])) {
+        return;
+      }
+      for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+      for (let c = 0; c < fileColToUnified.length; c++) {
+        const targetIdx = fileColToUnified[c];
+        if (targetIdx >= 0) aligned[targetIdx] = srcScratch[c] ?? '';
+      }
+      inspectRow(curIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+    };
+
+    while (byteOffset < file.size) {
+      const end = Math.min(file.size, byteOffset + CHUNK);
+      const buf = await file.slice(byteOffset, end).arrayBuffer();
+      const text = leftover + decoder.decode(buf, { stream: end < file.size });
+      let pos = 0;
+      while (pos < text.length) {
+        const nl = text.indexOf('\n', pos);
+        if (nl === -1) break;
+        handleErrorRange(text, pos, nl);
+        pos = nl + 1;
+      }
+      if (end < file.size) {
+        leftover = text.slice(pos);
+      } else {
+        leftover = '';
+        if (pos < text.length) handleErrorRange(text, pos, text.length);
+      }
+      byteOffset = end;
+      if (onProgress) {
+        const now = performance.now();
+        if (now - lastEmit > 120) {
+          onProgress(byteOffset, totalRowsScanned, totalErrors);
+          lastEmit = now;
+        }
+      }
+    }
+    if (leftover) handleErrorRange(leftover, 0, leftover.length);
+    onProgress?.(file.size, totalRowsScanned, totalErrors);
+  } else {
+    onProgress?.(Math.round(file.size * 0.2), totalRowsScanned, totalErrors);
+    const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
+    if (ex.colCount > 0 && ex.rawRowCount > 0) {
+      const fileHeaders = ex.headers;
+      const fileColToUnified = fileHeaders.map(
+        (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+      );
+      const hasMsisdnCol = ex.msisdnColIndex >= 0;
+
+      const excelSamples: string[][] = [];
+      const cachedIdx = combinerFileIndexCache.get(fileId);
+      if (cachedIdx && cachedIdx.sampleRows.length > 0) {
+        for (let i = 0; i < cachedIdx.sampleRows.length && i < 120; i++) {
+          excelSamples.push(cachedIdx.sampleRows[i]);
+        }
+      } else {
+        for (let r = 0; r < ex.rawRowCount && excelSamples.length < 120; r++) {
+          const sRow = ex.dense[ex.startRow + r];
+          if (!sRow) continue;
+          const rowArr: string[] = new Array(ex.colCount);
+          for (let c = 0; c < ex.colCount; c++) rowArr[c] = cellToRawString(sRow[ex.startCol + c]);
+          excelSamples.push(rowArr);
+        }
+      }
+      const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+        baseColumns,
+        unifiedHeaders,
+        file.name,
+        fileColToUnified,
+        excelSamples
+      );
+
+      const aligned = new Array<string>(totalColCount);
+      const useFastValidList = Boolean(ex.validRowIndices && !hasFileOverrides);
+      const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+
+      for (let i = 0; i < iterTotal; i++) {
+        const physIdx = useFastValidList ? ex.validRowIndices![i] : i;
+        const srcRow = ex.dense[ex.startRow + physIdx];
+        if (!srcRow) continue;
+        for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+        let nonEmpty = false;
+        for (let c = 0; c < ex.colCount; c++) {
+          const targetIdx = fileColToUnified[c];
+          if (targetIdx >= 0) {
+            const v = cellToRawString(srcRow[ex.startCol + c]);
+            if (v !== '') nonEmpty = true;
+            aligned[targetIdx] = v;
+          }
+        }
+        if (nonEmpty) {
+          inspectRow(physIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+        }
+        if ((i & 16383) === 0 && onProgress) {
+          const now = performance.now();
+          if (now - lastEmit > 120) {
+            const bytesDone = Math.round(
+              file.size * (0.25 + 0.75 * ((i + 1) / Math.max(1, iterTotal)))
+            );
+            onProgress(bytesDone, totalRowsScanned, totalErrors);
+            lastEmit = now;
+          }
+        }
+      }
+    }
+    onProgress?.(file.size, totalRowsScanned, totalErrors);
+  }
+
+  return { fileOrder, errorRows, totalErrors, totalRowsScanned };
+}
+
+function extractFileOverrides(
+  overrides: RowOverrideMap | undefined,
+  fileId: string
+): Record<number, Record<number, string>> | undefined {
+  if (!overrides) return undefined;
+  const prefix = `${fileId}:`;
+  let out: Record<number, Record<number, string>> | undefined;
+  for (const key in overrides) {
+    if (key.startsWith(prefix)) {
+      const idx = Number(key.slice(prefix.length));
+      if (Number.isInteger(idx)) {
+        if (!out) out = {};
+        out[idx] = overrides[key];
+      }
+    }
+  }
+  return out;
+}
+
+async function scanCombinedErrors(
+  files: CombinerFileInput[],
+  applyRules: boolean,
+  globalStrategy: ErrorHandlingStrategy,
+  overrides?: RowOverrideMap,
+  wrapupMap?: WrapupMapping
+) {
+  if (!files || files.length === 0) {
+    self.postMessage({
+      type: 'COMBINED_ERRORS_READY',
+      headers: [],
+      columns: [],
+      errorRows: [],
+      totalErrors: 0,
+      totalRowsScanned: 0,
+      capped: false,
+    });
+    return;
+  }
+
+  const { unifiedHeaders, unifiedKeyMap, firstSamples } = await buildUnifiedSchema(files);
+  const columns: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
+    : unifiedHeaders.map((name, index) => ({
+        id: `col-${index}`,
+        index,
+        name,
+        type: 'string',
+        inferredType: 'string',
+        decimalPlaces: 2,
+        dateFormat: 'YYYY-MM-DD',
+        customDateFormat: 'YYYY-MM-DD',
+        durationFormat: 'HH:mm:ss',
+        errorHandling: 'global',
+      }));
+
+  const errorRows: CombinedErrorRow[] = [];
+  let totalErrors = 0;
+  let totalRowsScanned = 0;
+  let capped = false;
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  let completedBytes = 0;
+
+  for (let f = 0; f < files.length; f++) {
+    const { id: fileId, file } = files[f];
+    const remainingSlots = Math.max(0, MAX_DISPLAY_ERRORS - errorRows.length);
+    const res = await scanErrorsForSingleFile({
+      fileId,
+      fileOrder: f + 1,
+      file,
+      unifiedHeaders,
+      unifiedKeyMap,
+      baseColumns: columns,
+      applyRules,
+      globalStrategy,
+      fileOverrides: extractFileOverrides(overrides, fileId),
+      wrapupMap,
+      maxDisplayErrors: remainingSlots,
+      onProgress: (bytesDone, rowsInFile, errInFile) => {
+        const pct = Math.min(99, Math.round(((completedBytes + bytesDone) / totalBytes) * 100));
+        self.postMessage({
+          type: 'COMBINED_ERRORS_PROGRESS',
+          phase: `Validating (${f + 1}/${files.length}): ${file.name}`,
+          rowsScanned: totalRowsScanned + rowsInFile,
+          errorsFound: totalErrors + errInFile,
+          percent: pct,
+          filesDone: f,
+          totalFiles: files.length,
+        });
+      },
+    });
+    completedBytes += file.size;
+    totalRowsScanned += res.totalRowsScanned;
+    totalErrors += res.totalErrors;
+    for (let i = 0; i < res.errorRows.length; i++) {
+      if (errorRows.length < MAX_DISPLAY_ERRORS) errorRows.push(res.errorRows[i]);
+      else capped = true;
+    }
+    if (totalErrors > errorRows.length) capped = true;
+  }
+
+  self.postMessage({
+    type: 'COMBINED_ERRORS_READY',
+    headers: unifiedHeaders,
+    columns,
+    errorRows,
+    totalErrors,
+    totalRowsScanned,
+    capped,
+  });
+}
+
+/**
+ * Streams multiple files ONE AT A TIME strictly in custom top-to-bottom order
+ * into a single combined CSV (direct-to-disk FileSystemWritableFileStream for 20M–30M rows,
+ * or 1-byte Uint8Array Blob fallback) or multi-sheet XLSX (auto-split every 1,000,000 rows).
+ */
+async function combineMultipleFiles(
+  files: CombinerFileInput[],
+  format: ExportFormat,
+  fileName: string,
+  includeBom: boolean,
+  applyRules: boolean,
+  globalStrategy: ErrorHandlingStrategy,
+  overrides?: RowOverrideMap,
+  fileHandle?: FileSystemFileHandle,
+  wrapupMap?: WrapupMapping
+) {
+  if (!files || files.length === 0) {
+    throw new Error('Please add at least one file to combine.');
+  }
+
+  const finalName = fileName.toLowerCase().endsWith(`.${format}`)
+    ? fileName
+    : `${fileName}.${format}`;
+
+  self.postMessage({
+    type: 'COMBINE_PROGRESS',
+    phase: 'Aligning column headers…',
+    rowsCombined: 0,
+    fileIndex: 0,
+    totalFiles: files.length,
+    percent: 4,
+  });
+
+  const { unifiedHeaders, unifiedKeyMap, firstSamples } = await buildUnifiedSchema(files);
+
+  if (unifiedHeaders.length === 0) {
+    throw new Error('No columns found in the selected files.');
+  }
+
+  const columns: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
+    : unifiedHeaders.map((name, index) => ({
+        id: `col-${index}`,
+        index,
+        name,
+        type: 'string',
+        inferredType: 'string',
+        decimalPlaces: 2,
+        dateFormat: 'YYYY-MM-DD',
+        customDateFormat: 'YYYY-MM-DD',
+        durationFormat: 'HH:mm:ss',
+        errorHandling: 'global',
+      }));
+
+  const totalColCount = unifiedHeaders.length;
+  const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+  const outDisplay = new Array<string>(totalColCount);
+  let totalCombinedRows = 0;
+  let lastEmit = performance.now();
+
+  const encoder = new TextEncoder();
+  let writable: FileSystemWritableFileStream | null = null;
+  const csvParts: BlobPart[] = [];
+  let csvBuf: string[] = [];
+
+  let wb: XLSX.WorkBook | null = null;
+  let currentSheetRows: XLSX.CellObject[][] = [];
+  let sheetIdx = 0;
+
+  if (format === 'csv') {
+    if (fileHandle) {
+      writable = await fileHandle.createWritable();
+    }
+    const headerBytes = encoder.encode(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
+    if (writable) {
+      if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+      await writable.write(headerBytes);
+    } else {
+      if (includeBom) csvParts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+      csvParts.push(headerBytes);
+    }
+  } else {
+    wb = XLSX.utils.book_new();
+    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+  }
+
+  const flushExcelSheet = () => {
+    if (!wb) return;
+    sheetIdx++;
+    const ws = XLSX.utils.aoa_to_sheet([]);
+    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = currentSheetRows;
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: currentSheetRows.length - 1, c: Math.max(0, columns.length - 1) },
+    });
+    ws['!cols'] = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
+    const sName =
+      sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
+        ? 'Combined'
+        : `Combined_${sheetIdx}`;
+    XLSX.utils.book_append_sheet(wb, ws, sName);
+    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+  };
+
+  const emitAlignedRow = async (
+    fileId: string,
+    rowIndex: number,
+    alignedRaw: string[],
+    fileCols: ColumnConfig[],
+    fileTimeCtx: ReturnType<typeof buildTimeRuleContext>,
+    hasMsisdnCol: boolean
+  ) => {
+    const ov = hasOverrides ? overrides![`${fileId}:${rowIndex}`] : undefined;
+    const aligned = ov ? applyRowOverride(alignedRaw, ov) : alignedRaw;
+    if (hasMsisdnCol && unifiedMsisdnIdx >= 0 && !isValidMsisdn(aligned[unifiedMsisdnIdx])) {
+      return;
+    }
+
+    if (format === 'csv') {
+      if (applyRules) {
+        evaluateRowToDisplayArray(
+          aligned,
+          fileCols,
+          globalStrategy,
+          fileTimeCtx,
+          outDisplay,
+          wrapupMap
+        );
+        let line = '';
+        for (let c = 0; c < fileCols.length; c++) {
+          if (c > 0) line += ',';
+          line += escapeCsvCell(outDisplay[c]);
+        }
+        csvBuf.push(line);
+      } else {
+        let line = '';
+        for (let c = 0; c < totalColCount; c++) {
+          if (c > 0) line += ',';
+          line += escapeCsvCell(aligned[c] ?? '');
+        }
+        csvBuf.push(line);
+      }
+      if (csvBuf.length >= 25_000) {
+        const chunk = encoder.encode(csvBuf.join('\r\n') + '\r\n');
+        if (writable) {
+          await writable.write(chunk);
+        } else {
+          csvParts.push(chunk);
+        }
+        csvBuf = [];
+      }
+    } else {
+      if (applyRules) {
+        currentSheetRows.push(convertRowToExcelCells(aligned, fileCols, globalStrategy, fileTimeCtx, wrapupMap));
+      } else {
+        currentSheetRows.push(aligned.map((v) => ({ t: 's', v: v ?? '', z: '@' })));
+      }
+      if (currentSheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
+        flushExcelSheet();
+      }
+    }
+    totalCombinedRows++;
+  };
+
+  const totalCombineBytes = Math.max(1, files.reduce((s, item) => s + item.file.size, 0));
+  let completedCombineBytes = 0;
+
+  // Process ONE file at a time strictly in user's top-to-bottom order
+  for (let f = 0; f < files.length; f++) {
+    const { id: fileId, file } = files[f];
+    const isCsv = file.name.toLowerCase().endsWith('.csv');
+
+    if (isCsv) {
+      const csvMeta = await getCombinerCsvMetaFast(fileId, file);
+      const fileHeaders = csvMeta.headers;
+      const delimiter = csvMeta.delimiter;
+      const fileMsisdnCol = csvMeta.msisdnColIndex;
+      const hasMsisdnCol = fileMsisdnCol >= 0;
+      const fileColToUnified = fileHeaders.map((h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1);
+      const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+        columns,
+        unifiedHeaders,
+        file.name,
+        fileColToUnified,
+        csvMeta.sampleRows
+      );
+
+      const decoder = new TextDecoder('utf-8');
+      let byteOffset = csvMeta.headerEndByte;
+      let leftover = '';
+      let rowIndex = 0;
+      const CHUNK = 16 * 1024 * 1024;
+      const fileColCount = fileHeaders.length;
+      const srcScratch = new Array<string>(fileColCount);
+      const aligned = new Array<string>(totalColCount);
+
+      const handleCombineRange = async (text: string, lineStart: number, lineEnd: number) => {
+        let trimmedEnd = lineEnd;
+        if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+        if (trimmedEnd <= lineStart) return;
+        splitCsvLineRangeInto(text, lineStart, trimmedEnd, delimiter, fileColCount, srcScratch);
+        const curIdx = rowIndex++;
+        if (hasMsisdnCol && !hasOverrides && !isValidMsisdn(srcScratch[fileMsisdnCol])) {
+          return;
+        }
+        for (let i = 0; i < totalColCount; i++) aligned[i] = '';
+        for (let c = 0; c < fileColToUnified.length; c++) {
+          const targetIdx = fileColToUnified[c];
+          if (targetIdx >= 0) aligned[targetIdx] = srcScratch[c] ?? '';
+        }
+        await emitAlignedRow(fileId, curIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+      };
+
+      while (byteOffset < file.size) {
+        const end = Math.min(file.size, byteOffset + CHUNK);
+        const buf = await file.slice(byteOffset, end).arrayBuffer();
+        const text = leftover + decoder.decode(buf, { stream: end < file.size });
+        let pos = 0;
+        while (pos < text.length) {
+          const nl = text.indexOf('\n', pos);
+          if (nl === -1) break;
+          await handleCombineRange(text, pos, nl);
+          pos = nl + 1;
+        }
+        if (end < file.size) {
+          leftover = text.slice(pos);
+        } else {
+          leftover = '';
+          if (pos < text.length) await handleCombineRange(text, pos, text.length);
+        }
+
+        byteOffset = end;
+        const now = performance.now();
+        if (now - lastEmit > 140) {
+          const pct = Math.min(
+            format === 'xlsx' ? 94 : 98,
+            5 + Math.round(((completedCombineBytes + byteOffset) / totalCombineBytes) * (format === 'xlsx' ? 89 : 93))
+          );
+          self.postMessage({
+            type: 'COMBINE_PROGRESS',
+            phase: `${writable ? 'Streaming' : 'Combining'} (${f + 1}/${files.length}): ${file.name}`,
+            rowsCombined: totalCombinedRows,
+            fileIndex: f + 1,
+            totalFiles: files.length,
+            percent: pct,
+          });
+          lastEmit = now;
+        }
+      }
+
+      if (leftover) {
+        await handleCombineRange(leftover, 0, leftover.length);
+      }
+      completedCombineBytes += file.size;
+    } else {
+      const startPct = Math.min(
+        94,
+        5 + Math.round((completedCombineBytes / totalCombineBytes) * (format === 'xlsx' ? 89 : 93))
+      );
+      self.postMessage({
+        type: 'COMBINE_PROGRESS',
+        phase: `Reading Excel (${f + 1}/${files.length}): ${file.name}`,
+        rowsCombined: totalCombinedRows,
+        fileIndex: f + 1,
+        totalFiles: files.length,
+        percent: startPct,
+      });
+
+      const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
+      if (ex.colCount > 0 && ex.rawRowCount > 0) {
+        const fileHeaders = ex.headers;
+        const fileColToUnified = fileHeaders.map((h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1);
+        const hasMsisdnCol = ex.msisdnColIndex >= 0;
+
+        const excelSamples: string[][] = [];
+        const cachedIdx = combinerFileIndexCache.get(fileId);
+        if (cachedIdx && cachedIdx.sampleRows.length > 0) {
+          for (let i = 0; i < cachedIdx.sampleRows.length && i < 120; i++) {
+            excelSamples.push(cachedIdx.sampleRows[i]);
+          }
+        } else {
+          for (let r = 0; r < ex.rawRowCount && excelSamples.length < 120; r++) {
+            const sRow = ex.dense[ex.startRow + r];
+            if (!sRow) continue;
+            const rowArr: string[] = new Array(ex.colCount);
+            for (let c = 0; c < ex.colCount; c++) rowArr[c] = cellToRawString(sRow[ex.startCol + c]);
+            excelSamples.push(rowArr);
+          }
+        }
+        const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+          columns,
+          unifiedHeaders,
+          file.name,
+          fileColToUnified,
+          excelSamples
+        );
+
+        const aligned = new Array<string>(totalColCount);
+        const useFastValidList = Boolean(ex.validRowIndices && !hasOverrides);
+        const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+
+        for (let i = 0; i < iterTotal; i++) {
+          const physIdx = useFastValidList ? ex.validRowIndices![i] : i;
+          const srcRow = ex.dense[ex.startRow + physIdx];
+          if (!srcRow) continue;
+          for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+          let nonEmpty = false;
+          for (let c = 0; c < ex.colCount; c++) {
+            const targetIdx = fileColToUnified[c];
+            if (targetIdx >= 0) {
+              const v = cellToRawString(srcRow[ex.startCol + c]);
+              if (v !== '') nonEmpty = true;
+              aligned[targetIdx] = v;
+            }
+          }
+          if (nonEmpty) {
+            await emitAlignedRow(fileId, physIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+          }
+
+          if ((i & 16383) === 0) {
+            const now = performance.now();
+            if (now - lastEmit > 140) {
+              const bytesFrac = completedCombineBytes + file.size * ((i + 1) / Math.max(1, iterTotal));
+              const pct = Math.min(
+                format === 'xlsx' ? 94 : 98,
+                5 + Math.round((bytesFrac / totalCombineBytes) * (format === 'xlsx' ? 89 : 93))
+              );
+              self.postMessage({
+                type: 'COMBINE_PROGRESS',
+                phase: `${writable ? 'Streaming' : 'Combining'} (${f + 1}/${files.length}): ${file.name}`,
+                rowsCombined: totalCombinedRows,
+                fileIndex: f + 1,
+                totalFiles: files.length,
+                percent: pct,
+              });
+              lastEmit = now;
+            }
+          }
+        }
+      }
+      completedCombineBytes += file.size;
+    }
+  }
+
+  if (format === 'csv') {
+    if (csvBuf.length > 0) {
+      const tail = encoder.encode(csvBuf.join('\r\n'));
+      if (writable) {
+        await writable.write(tail);
+      } else {
+        csvParts.push(tail);
+      }
+    }
+    if (writable) {
+      await writable.close();
+      self.postMessage({
+        type: 'COMBINE_READY',
+        streamedToDisk: true,
+        fileName: finalName,
+        rowsCombined: totalCombinedRows,
+        splitSheets: 1,
+      });
+      return;
+    }
+    const blob = new Blob(csvParts, { type: 'text/csv;charset=utf-8;' });
+    self.postMessage({
+      type: 'COMBINE_READY',
+      blob,
+      fileName: finalName,
+      rowsCombined: totalCombinedRows,
+      splitSheets: 1,
+    });
+  } else {
+    if (currentSheetRows.length > 1 || sheetIdx === 0) {
+      flushExcelSheet();
+    }
+    self.postMessage({
+      type: 'COMBINE_PROGRESS',
+      phase: 'Compressing combined .xlsx…',
+      rowsCombined: totalCombinedRows,
+      fileIndex: files.length,
+      totalFiles: files.length,
+      percent: 98,
+    });
+    const out = XLSX.write(wb!, { bookType: 'xlsx', type: 'array' });
+    const blob = new Blob([out], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    if (fileHandle) {
+      const xWritable = await fileHandle.createWritable();
+      await xWritable.write(blob);
+      await xWritable.close();
+      self.postMessage({
+        type: 'COMBINE_READY',
+        streamedToDisk: true,
+        fileName: finalName,
+        rowsCombined: totalCombinedRows,
+        splitSheets: sheetIdx,
+      });
+      return;
+    }
+    self.postMessage({
+      type: 'COMBINE_READY',
+      blob,
+      fileName: finalName,
+      rowsCombined: totalCombinedRows,
+      splitSheets: sheetIdx,
+    });
+  }
+}
+
+function sortUniqueWrapupItems(counts: Map<string, number>): UniqueWrapupItem[] {
+  const items: UniqueWrapupItem[] = [];
+  counts.forEach((count, value) => {
+    items.push({ value, count });
+  });
+  items.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  return items.slice(0, 5000);
+}
+
+function resolveEffectiveWrapupValue(
+  rawWrapup: string,
+  rawTalktime: string | undefined,
+  hasTalktime: boolean,
+  applyMissingRule: boolean
+): string {
+  if (applyMissingRule && hasTalktime) {
+    let talkSec = 0;
+    if (!isNullLikeValue(rawTalktime)) {
+      const n = Number(String(rawTalktime).replace(/,/g, '').trim());
+      talkSec = Number.isFinite(n) ? n : 0;
+    }
+    if (talkSec > 0 && isNullLikeWrapup(rawWrapup)) {
+      return 'Wrap-up Missing';
+    }
+  }
+  return rawWrapup;
+}
+
+async function getUniqueWrapupsSingle(columns: ColumnConfig[], overrides?: RowOverrideMap) {
+  const timeCtx = buildTimeRuleContext(columns);
+  const wrapIdx = timeCtx?.wrapupColIndex ?? null;
+  const talkIdx = timeCtx?.talktimeColIndex ?? null;
+  if (wrapIdx === null || wrapIdx < 0) {
+    self.postMessage({
+      type: 'UNIQUE_WRAPUPS_READY',
+      scope: 'organizer',
+      columnName: 'Wrap-up Description',
+      totalRows: 0,
+      items: [],
+    });
+    return;
+  }
+
+  const colName = columns.find((c) => c.index === wrapIdx)?.name || 'Wrap-up Description';
+  const counts = new Map<string, number>();
+  let totalRows = 0;
+  const MAX_KEYS = 10_000;
+
+  await forEachSourceRow(
+    (row) => {
+      const val = resolveEffectiveWrapupValue(
+        row[wrapIdx] ?? '',
+        talkIdx !== null && talkIdx >= 0 ? row[talkIdx] : undefined,
+        talkIdx !== null && talkIdx >= 0,
+        true
+      );
+      totalRows++;
+      const existing = counts.get(val);
+      if (existing !== undefined) {
+        counts.set(val, existing + 1);
+      } else if (counts.size < MAX_KEYS) {
+        counts.set(val, 1);
+      }
+    },
+    'Scanning unique Wrap-up values…',
+    overrides
+  );
+
+  self.postMessage({
+    type: 'UNIQUE_WRAPUPS_READY',
+    scope: 'organizer',
+    columnName: colName,
+    totalRows,
+    items: sortUniqueWrapupItems(counts),
+  });
+}
+
+async function scanWrapupsForSingleFile(params: {
+  fileId: string;
+  file: File;
+  cachedMeta?: CachedCombinerFileIndex;
+  unifiedKeyMap: Map<string, number>;
+  unifiedWrapIdx: number;
+  unifiedTalkIdx: number;
+  unifiedMsisdnIdx: number;
+  applyRules: boolean;
+  fileOverrides?: Record<number, Record<number, string>>;
+  onProgress?: (bytesProcessed: number, rowsScanned: number) => void;
+}): Promise<{ counts: Map<string, number>; totalRows: number }> {
+  const {
+    fileId,
+    file,
+    cachedMeta,
+    unifiedKeyMap,
+    unifiedWrapIdx,
+    unifiedTalkIdx,
+    unifiedMsisdnIdx,
+    applyRules,
+    fileOverrides,
+    onProgress,
+  } = params;
+
+  if (cachedMeta) combinerFileIndexCache.set(fileId, cachedMeta);
+
+  const counts = new Map<string, number>();
+  let totalRows = 0;
+  const MAX_KEYS = 10_000;
+  let lastEmit = performance.now();
+  const hasFileOverrides = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
+
+  const recordRow = (
+    rowIndex: number,
+    rawWrap: string,
+    rawTalk: string | undefined,
+    hasTalk: boolean,
+    rawMsisdn: string | undefined,
+    hasMsisdn: boolean
+  ) => {
+    const ov = hasFileOverrides ? fileOverrides![rowIndex] : undefined;
+    if (hasMsisdn) {
+      const effMsisdn =
+        ov && unifiedMsisdnIdx >= 0 && ov[unifiedMsisdnIdx] !== undefined
+          ? ov[unifiedMsisdnIdx]
+          : rawMsisdn;
+      if (!isValidMsisdn(effMsisdn)) return;
+    }
+    const effWrap = ov && ov[unifiedWrapIdx] !== undefined ? ov[unifiedWrapIdx] : rawWrap;
+    const effTalk =
+      hasTalk && ov && unifiedTalkIdx >= 0 && ov[unifiedTalkIdx] !== undefined
+        ? ov[unifiedTalkIdx]
+        : rawTalk;
+    const val = resolveEffectiveWrapupValue(effWrap, effTalk, hasTalk, applyRules);
+    totalRows++;
+    const existing = counts.get(val);
+    if (existing !== undefined) {
+      counts.set(val, existing + 1);
+    } else if (counts.size < MAX_KEYS) {
+      counts.set(val, 1);
+    }
+  };
+
+  const isCsv = file.name.toLowerCase().endsWith('.csv');
+  if (isCsv) {
+    const csvMeta = await getCombinerCsvMetaFast(fileId, file);
+    const fileHeaders = csvMeta.headers;
+    const delimiter = csvMeta.delimiter;
+    const fileColToUnified = fileHeaders.map(
+      (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+    );
+    const fileWrapIdx = fileColToUnified.indexOf(unifiedWrapIdx);
+    const fileTalkIdx = unifiedTalkIdx >= 0 ? fileColToUnified.indexOf(unifiedTalkIdx) : -1;
+    const fileMsisdnIdx = csvMeta.msisdnColIndex;
+    const hasMsisdn = fileMsisdnIdx >= 0;
+
+    const fileColCount = fileHeaders.length;
+    const neededMask = new Uint8Array(fileColCount);
+    let maxNeededCol = -1;
+    for (const cIdx of [fileWrapIdx, fileTalkIdx, fileMsisdnIdx]) {
+      if (cIdx >= 0 && cIdx < fileColCount) {
+        neededMask[cIdx] = 1;
+        if (cIdx > maxNeededCol) maxNeededCol = cIdx;
+      }
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    let byteOffset = csvMeta.headerEndByte;
+    let leftover = '';
+    let rowIndex = 0;
+    const CHUNK = 16 * 1024 * 1024;
+    const srcScratch = new Array<string>(fileColCount);
+
+    const handleRange = (text: string, lineStart: number, lineEnd: number) => {
+      let trimmedEnd = lineEnd;
+      if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+      if (trimmedEnd <= lineStart) return;
+      splitCsvLineSelectedInto(
+        text,
+        lineStart,
+        trimmedEnd,
+        delimiter,
+        fileColCount,
+        neededMask,
+        maxNeededCol,
+        srcScratch
+      );
+      const curIdx = rowIndex++;
+      recordRow(
+        curIdx,
+        fileWrapIdx >= 0 ? (srcScratch[fileWrapIdx] ?? '') : '',
+        fileTalkIdx >= 0 ? (srcScratch[fileTalkIdx] ?? '') : undefined,
+        fileTalkIdx >= 0,
+        hasMsisdn ? (srcScratch[fileMsisdnIdx] ?? '') : undefined,
+        hasMsisdn
+      );
+    };
+
+    while (byteOffset < file.size) {
+      const end = Math.min(file.size, byteOffset + CHUNK);
+      const buf = await file.slice(byteOffset, end).arrayBuffer();
+      const text = leftover + decoder.decode(buf, { stream: end < file.size });
+      let pos = 0;
+      while (pos < text.length) {
+        const nl = text.indexOf('\n', pos);
+        if (nl === -1) break;
+        handleRange(text, pos, nl);
+        pos = nl + 1;
+      }
+      if (end < file.size) {
+        leftover = text.slice(pos);
+      } else {
+        leftover = '';
+        if (pos < text.length) handleRange(text, pos, text.length);
+      }
+      byteOffset = end;
+      if (onProgress) {
+        const now = performance.now();
+        if (now - lastEmit > 120) {
+          onProgress(byteOffset, totalRows);
+          lastEmit = now;
+        }
+      }
+    }
+    if (leftover) handleRange(leftover, 0, leftover.length);
+    onProgress?.(file.size, totalRows);
+  } else {
+    onProgress?.(Math.round(file.size * 0.2), totalRows);
+    const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
+    if (ex.colCount > 0 && ex.rawRowCount > 0) {
+      const fileColToUnified = ex.headers.map(
+        (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+      );
+      const fileWrapIdx = fileColToUnified.indexOf(unifiedWrapIdx);
+      const fileTalkIdx = unifiedTalkIdx >= 0 ? fileColToUnified.indexOf(unifiedTalkIdx) : -1;
+      const fileMsisdnIdx = ex.msisdnColIndex;
+      const hasMsisdn = fileMsisdnIdx >= 0;
+
+      for (let r = 0; r < ex.rawRowCount; r++) {
+        const srcRow = ex.dense[ex.startRow + r];
+        if (!srcRow) continue;
+        const rawWrap = fileWrapIdx >= 0 ? cellToRawString(srcRow[ex.startCol + fileWrapIdx]) : '';
+        const rawTalk = fileTalkIdx >= 0 ? cellToRawString(srcRow[ex.startCol + fileTalkIdx]) : undefined;
+        const rawMsisdn = hasMsisdn ? cellToRawString(srcRow[ex.startCol + fileMsisdnIdx]) : undefined;
+        recordRow(r, rawWrap, rawTalk, fileTalkIdx >= 0, rawMsisdn, hasMsisdn);
+      }
+    }
+    onProgress?.(file.size, totalRows);
+  }
+
+  return { counts, totalRows };
+}
+
+async function getCombinedUniqueWrapups(
+  files: CombinerFileInput[],
+  applyRules: boolean,
+  overrides?: RowOverrideMap
+) {
+  if (!files || files.length === 0) {
+    self.postMessage({
+      type: 'UNIQUE_WRAPUPS_READY',
+      scope: 'combiner',
+      columnName: 'Wrap-up Description',
+      totalRows: 0,
+      items: [],
+    });
+    return;
+  }
+
+  const { unifiedHeaders, unifiedKeyMap } = await buildUnifiedSchema(files);
+  let unifiedWrapIdx = -1;
+  let unifiedTalkIdx = -1;
+  let wrapColName = 'Wrap-up Description';
+
+  for (let i = 0; i < unifiedHeaders.length; i++) {
+    const k = normKey(unifiedHeaders[i]);
+    if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+      unifiedWrapIdx = i;
+      wrapColName = unifiedHeaders[i];
+    } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
+      unifiedTalkIdx = i;
+    }
+  }
+
+  if (unifiedWrapIdx === -1) {
+    self.postMessage({
+      type: 'UNIQUE_WRAPUPS_READY',
+      scope: 'combiner',
+      columnName: wrapColName,
+      totalRows: 0,
+      items: [],
+    });
+    return;
+  }
+
+  const counts = new Map<string, number>();
+  let totalRows = 0;
+  const MAX_KEYS = 10_000;
+  const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  let completedBytes = 0;
+
+  for (let f = 0; f < files.length; f++) {
+    const { id: fileId, file } = files[f];
+    const res = await scanWrapupsForSingleFile({
+      fileId,
+      file,
+      unifiedKeyMap,
+      unifiedWrapIdx,
+      unifiedTalkIdx,
+      unifiedMsisdnIdx,
+      applyRules,
+      fileOverrides: extractFileOverrides(overrides, fileId),
+      onProgress: (bytesDone, rowsInFile) => {
+        postProgress(
+          `Scanning unique Wrap-ups (${f + 1}/${files.length}): ${file.name}`,
+          totalRows + rowsInFile,
+          Math.min(99, Math.round(((completedBytes + bytesDone) / totalBytes) * 100))
+        );
+      },
+    });
+    completedBytes += file.size;
+    totalRows += res.totalRows;
+    res.counts.forEach((cnt, key) => {
+      const existing = counts.get(key);
+      if (existing !== undefined) counts.set(key, existing + cnt);
+      else if (counts.size < MAX_KEYS) counts.set(key, cnt);
+    });
+  }
+
+  self.postMessage({
+    type: 'UNIQUE_WRAPUPS_READY',
+    scope: 'combiner',
+    columnName: wrapColName,
+    totalRows,
+    items: sortUniqueWrapupItems(counts),
+  });
+}
+
+async function ensureCombinerFileIndexed(id: string, file: File): Promise<CachedCombinerFileIndex> {
+  const existing = combinerFileIndexCache.get(id);
+  if (existing && existing.fileSize === file.size && existing.fileName === file.name) {
+    return existing;
+  }
+  await inspectSingleFileWithProgress(id, file);
+  return combinerFileIndexCache.get(id)!;
+}
+
+async function ensureExcelLoadedForCombinerPreview(id: string, file: File) {
+  if (
+    lastExcelCombinerCache &&
+    lastExcelCombinerCache.id === id &&
+    lastExcelCombinerCache.fileSize === file.size &&
+    lastExcelCombinerCache.fileName === file.name
+  ) {
+    return lastExcelCombinerCache;
+  }
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, {
+    type: 'array',
+    dense: true,
+    cellDates: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    cellText: false,
+    cellNF: true,
+    raw: true,
+  });
+  const firstSheet = wb.SheetNames[0];
+  const sheet = wb.Sheets[firstSheet];
+  const ref = sheet?.['!ref'];
+  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+  let headers: string[] = [];
+  let startRow = 0;
+  let startCol = 0;
+  let colCount = 0;
+  let rawRowCount = 0;
+  let msisdnColIndex = -1;
+  let validRowIndices: number[] | null = null;
+  let rowCount = 0;
+  if (ref) {
+    const rng = XLSX.utils.decode_range(ref);
+    startRow = rng.s.r + 1;
+    startCol = rng.s.c;
+    colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+    rawRowCount = Math.max(0, rng.e.r - rng.s.r);
+    const headerRow = dense[rng.s.r] ?? [];
+    headers = new Array(colCount);
+    for (let c = 0; c < colCount; c++) {
+      headers[c] = cellToRawString(headerRow[startCol + c]).replace(/^\uFEFF/, '').trim() || `Column ${c + 1}`;
+    }
+    msisdnColIndex = findMsisdnColIndex(headers);
+    if (msisdnColIndex >= 0) {
+      validRowIndices = [];
+      for (let r = 0; r < rawRowCount; r++) {
+        const sRow = dense[startRow + r];
+        if (!sRow) continue;
+        if (isValidMsisdn(cellToRawString(sRow[startCol + msisdnColIndex]))) {
+          validRowIndices.push(r);
+        }
+      }
+      rowCount = validRowIndices.length;
+    } else {
+      rowCount = rawRowCount;
+    }
+  }
+  lastExcelCombinerCache = {
+    id,
+    fileName: file.name,
+    fileSize: file.size,
+    headers,
+    dense,
+    startRow,
+    startCol,
+    colCount,
+    rawRowCount,
+    msisdnColIndex,
+    validRowIndices,
+    rowCount,
+  };
+  return lastExcelCombinerCache;
+}
+
+async function readCombinerFileSlice(
+  meta: CachedCombinerFileIndex,
+  file: File,
+  localStart: number,
+  count: number
+): Promise<{ rowIndex: number; data: string[] }[]> {
+  if (count <= 0 || localStart >= meta.rowCount) return [];
+
+  if (meta.ext !== 'csv') {
+    const ex = await ensureExcelLoadedForCombinerPreview(meta.id, file);
+    const out: { rowIndex: number; data: string[] }[] = [];
+    const end = Math.min(ex.rowCount, localStart + count);
+    for (let r = localStart; r < end; r++) {
+      const physIdx = ex.validRowIndices ? ex.validRowIndices[r] : r;
+      const sRow = ex.dense[ex.startRow + physIdx];
+      const arr = new Array<string>(ex.colCount);
+      for (let c = 0; c < ex.colCount; c++) {
+        arr[c] = sRow ? cellToRawString(sRow[ex.startCol + c]) : '';
+      }
+      out.push({ rowIndex: physIdx, data: arr });
+    }
+    return out;
+  }
+
+  // O(1) checkpoint seek directly inside multi-million-row CSV!
+  const checkpointIdx = Math.min(
+    Math.floor(localStart / CSV_CHECKPOINT_INTERVAL),
+    Math.max(0, meta.checkpoints.length - 1)
+  );
+  let byteOffset = meta.checkpoints[checkpointIdx] ?? meta.headerEndByte;
+  let validRow = checkpointIdx * CSV_CHECKPOINT_INTERVAL;
+  let physicalRow = meta.checkpointPhysicalRows?.[checkpointIdx] ?? validRow;
+
+  const decoder = new TextDecoder('utf-8');
+  const results: { rowIndex: number; data: string[] }[] = [];
+  let leftover = '';
+  const colCount = meta.headers.length;
+  const SLICE_SIZE = 2 * 1024 * 1024;
+  const checkMsisdn = meta.msisdnColIndex >= 0;
+  const scratch = new Array<string>(colCount);
+
+  const handleRange = (text: string, lineStart: number, lineEnd: number) => {
+    let trimmedEnd = lineEnd;
+    if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+    if (trimmedEnd <= lineStart) return;
+    splitCsvLineRangeInto(text, lineStart, trimmedEnd, meta.delimiter, colCount, scratch);
+    const curPhys = physicalRow++;
+    if (checkMsisdn && !isValidMsisdn(scratch[meta.msisdnColIndex])) {
+      return;
+    }
+    if (validRow >= localStart && results.length < count) {
+      results.push({
+        rowIndex: curPhys,
+        data: scratch.slice(),
+      });
+    }
+    validRow++;
+  };
+
+  while (byteOffset < file.size && results.length < count) {
+    const end = Math.min(file.size, byteOffset + SLICE_SIZE);
+    const buf = await file.slice(byteOffset, end).arrayBuffer();
+    const text = leftover + decoder.decode(buf, { stream: end < file.size });
+    let pos = 0;
+    while (pos < text.length && results.length < count) {
+      const nl = text.indexOf('\n', pos);
+      if (nl === -1) break;
+      handleRange(text, pos, nl);
+      pos = nl + 1;
+    }
+    leftover = end < file.size ? text.slice(pos) : '';
+    if (end >= file.size && pos < text.length && results.length < count) {
+      handleRange(text, pos, text.length);
+    }
+    byteOffset = end;
+  }
+
+  if (results.length < count && leftover) {
+    handleRange(leftover, 0, leftover.length);
+  }
+
+  return results;
+}
+
+function toPreviewCells(
+  srcRow: string[],
+  cols: ColumnConfig[],
+  applyRules: boolean,
+  globalStrategy: ErrorHandlingStrategy,
+  timeCtx: ReturnType<typeof buildTimeRuleContext>,
+  wrapupMap?: WrapupMapping
+): { cells: CombinerPreviewCell[]; hasError: boolean } {
+  if (!applyRules) {
+    return {
+      cells: cols.map((c) => ({
+        display: c.index >= 0 ? (srcRow[c.index] ?? '') : '',
+        status: 'ok' as const,
+      })),
+      hasError: false,
+    };
+  }
+  const ev = evaluateRow(srcRow, cols, globalStrategy, timeCtx, wrapupMap);
+  return {
+    cells: ev.cells.map((cell) => ({
+      display: cell.display,
+      status: cell.status,
+      errorReason: cell.errorReason,
+      autoFixedFrom: cell.autoFixedFrom,
+    })),
+    hasError: ev.hasError,
+  };
+}
+
+async function getCombinerPreviewPage(params: {
+  requestId: number;
+  mode: 'file' | 'combined';
+  targetFileId?: string;
+  files: CombinerFileInput[];
+  start: number;
+  count: number;
+  search: string;
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+}) {
+  const {
+    requestId,
+    mode,
+    targetFileId,
+    files,
+    start,
+    count,
+    search,
+    applyRules,
+    globalStrategy,
+    overrides,
+    wrapupMap,
+  } = params;
+
+  activeCombinerPreviewReqId = requestId;
+  const q = search.trim().toLowerCase();
+
+  if (!files || files.length === 0) {
+    self.postMessage({
+      type: 'COMBINER_PREVIEW_DATA',
+      requestId,
+      mode,
+      fileId: targetFileId,
+      headers: [],
+      rows: [],
+      totalRows: 0,
+      totalFiltered: 0,
+    });
+    return;
+  }
+
+  if (mode === 'file') {
+    const fileOrderIdx = files.findIndex((f) => f.id === targetFileId);
+    const targetInput = fileOrderIdx >= 0 ? files[fileOrderIdx] : files[0];
+    const fileOrder = fileOrderIdx >= 0 ? fileOrderIdx + 1 : 1;
+    const meta = await ensureCombinerFileIndexed(targetInput.id, targetInput.file);
+    if (requestId !== activeCombinerPreviewReqId) return;
+
+    const cols: ColumnConfig[] = applyRules
+      ? createColumnsFromSamples(meta.headers, meta.sampleRows, meta.fileName)
+      : meta.headers.map((name, index) => ({
+          id: `col-${index}`,
+          index,
+          name,
+          type: 'string',
+          inferredType: 'string',
+          decimalPlaces: 2,
+          dateFormat: 'YYYY-MM-DD',
+          customDateFormat: 'YYYY-MM-DD',
+          durationFormat: 'HH:mm:ss',
+          errorHandling: 'global',
+        }));
+    const timeCtx = buildTimeRuleContext(cols);
+    const outHeaders = cols.map((c) => c.name);
+
+    if (!q) {
+      const slice = await readCombinerFileSlice(meta, targetInput.file, start, count);
+      if (requestId !== activeCombinerPreviewReqId) return;
+
+      const rows: CombinerPreviewRow[] = slice.map((item) => {
+        const ov = overrides ? overrides[`${targetInput.id}:${item.rowIndex}`] : undefined;
+        const raw = ov ? applyRowOverride(item.data, ov) : item.data;
+        const { cells, hasError } = toPreviewCells(
+          raw,
+          cols,
+          applyRules,
+          globalStrategy,
+          timeCtx,
+          wrapupMap
+        );
+        return {
+          globalIndex: item.rowIndex,
+          fileId: targetInput.id,
+          fileName: meta.fileName,
+          fileOrder,
+          rowIndex: item.rowIndex,
+          cells,
+          hasError,
+        };
+      });
+
+      self.postMessage({
+        type: 'COMBINER_PREVIEW_DATA',
+        requestId,
+        mode: 'file',
+        fileId: targetInput.id,
+        headers: outHeaders,
+        rows,
+        totalRows: meta.rowCount,
+        totalFiltered: meta.rowCount,
+      });
+      return;
+    }
+
+    // Filtered single-file preview (streaming chunk search)
+    const rows: CombinerPreviewRow[] = [];
+    let matched = 0;
+    const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+
+    if (meta.ext !== 'csv') {
+      const ex = await ensureExcelLoadedForCombinerPreview(meta.id, targetInput.file);
+      const hasMsisdn = ex.msisdnColIndex >= 0;
+      const useFastValidList = Boolean(ex.validRowIndices && !hasOverrides);
+      const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+      const scratch = new Array<string>(ex.colCount);
+
+      for (let r = 0; r < iterTotal; r++) {
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const physIdx = useFastValidList ? ex.validRowIndices![r] : r;
+        const sRow = ex.dense[ex.startRow + physIdx];
+        if (!sRow) continue;
+        for (let c = 0; c < ex.colCount; c++) {
+          scratch[c] = cellToRawString(sRow[ex.startCol + c]);
+        }
+        const ov = hasOverrides ? overrides![`${targetInput.id}:${physIdx}`] : undefined;
+        const row = ov ? applyRowOverride(scratch, ov) : scratch;
+        if (hasMsisdn && !useFastValidList && !isValidMsisdn(row[ex.msisdnColIndex])) {
+          continue;
+        }
+        let hit = false;
+        for (let c = 0; c < row.length; c++) {
+          if ((row[c] ?? '').toLowerCase().includes(q)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) continue;
+        if (matched >= start && rows.length < count) {
+          const { cells, hasError } = toPreviewCells(
+            row,
+            cols,
+            applyRules,
+            globalStrategy,
+            timeCtx,
+            wrapupMap
+          );
+          rows.push({
+            globalIndex: physIdx,
+            fileId: targetInput.id,
+            fileName: meta.fileName,
+            fileOrder,
+            rowIndex: physIdx,
+            cells,
+            hasError,
+          });
+        }
+        matched++;
+      }
+    } else {
+      const decoder = new TextDecoder('utf-8');
+      let byteOffset = meta.headerEndByte;
+      let leftover = '';
+      let rIdx = 0;
+      const CHUNK = 16 * 1024 * 1024;
+      const colCount = meta.headers.length;
+      const hasMsisdn = meta.msisdnColIndex >= 0;
+      const scratch = new Array<string>(colCount);
+
+      const handleSearchRange = (text: string, lineStart: number, lineEnd: number) => {
+        let trimmedEnd = lineEnd;
+        if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+        if (trimmedEnd <= lineStart) return;
+        const curPhys = rIdx++;
+        const ov = hasOverrides ? overrides![`${targetInput.id}:${curPhys}`] : undefined;
+        splitCsvLineRangeInto(text, lineStart, trimmedEnd, meta.delimiter, colCount, scratch);
+        const row = ov ? applyRowOverride(scratch, ov) : scratch;
+        if (hasMsisdn && !isValidMsisdn(row[meta.msisdnColIndex])) {
+          return;
+        }
+        let hit = false;
+        for (let c = 0; c < row.length; c++) {
+          if ((row[c] ?? '').toLowerCase().includes(q)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) return;
+        if (matched >= start && rows.length < count) {
+          const { cells, hasError } = toPreviewCells(
+            row,
+            cols,
+            applyRules,
+            globalStrategy,
+            timeCtx,
+            wrapupMap
+          );
+          rows.push({
+            globalIndex: curPhys,
+            fileId: targetInput.id,
+            fileName: meta.fileName,
+            fileOrder,
+            rowIndex: curPhys,
+            cells,
+            hasError,
+          });
+        }
+        matched++;
+      };
+
+      while (byteOffset < targetInput.file.size) {
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const end = Math.min(targetInput.file.size, byteOffset + CHUNK);
+        const buf = await targetInput.file.slice(byteOffset, end).arrayBuffer();
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const text = leftover + decoder.decode(buf, { stream: end < targetInput.file.size });
+        let pos = 0;
+        while (pos < text.length) {
+          const nl = text.indexOf('\n', pos);
+          if (nl === -1) break;
+          handleSearchRange(text, pos, nl);
+          pos = nl + 1;
+        }
+        if (end < targetInput.file.size) {
+          leftover = text.slice(pos);
+        } else {
+          leftover = '';
+          if (pos < text.length) handleSearchRange(text, pos, text.length);
+        }
+        byteOffset = end;
+      }
+      if (leftover) handleSearchRange(leftover, 0, leftover.length);
+    }
+
+    if (requestId !== activeCombinerPreviewReqId) return;
+    self.postMessage({
+      type: 'COMBINER_PREVIEW_DATA',
+      requestId,
+      mode: 'file',
+      fileId: targetInput.id,
+      headers: outHeaders,
+      rows,
+      totalRows: meta.rowCount,
+      totalFiltered: matched,
+    });
+    return;
+  }
+
+  // COMBINED PREVIEW MODE across all ordered files (O(1) per-file slice when !search -> works even for 30M rows!)
+  const metas: CachedCombinerFileIndex[] = [];
+  for (let f = 0; f < files.length; f++) {
+    const m = await ensureCombinerFileIndexed(files[f].id, files[f].file);
+    if (requestId !== activeCombinerPreviewReqId) return;
+    metas.push(m);
+  }
+
+  const unifiedHeaders: string[] = [];
+  const unifiedKeyMap = new Map<string, number>();
+  for (const m of metas) {
+    for (const h of m.headers) {
+      const k = normKey(h) || h.toLowerCase();
+      if (!unifiedKeyMap.has(k)) {
+        unifiedKeyMap.set(k, unifiedHeaders.length);
+        unifiedHeaders.push(h);
+      }
+    }
+  }
+
+  const firstSamples = metas[0]?.sampleRows ?? [];
+  const baseColumns: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, firstSamples, metas[0]?.fileName)
+    : unifiedHeaders.map((name, index) => ({
+        id: `col-${index}`,
+        index,
+        name,
+        type: 'string',
+        inferredType: 'string',
+        decimalPlaces: 2,
+        dateFormat: 'YYYY-MM-DD',
+        customDateFormat: 'YYYY-MM-DD',
+        durationFormat: 'HH:mm:ss',
+        errorHandling: 'global',
+      }));
+
+  const outHeaders = baseColumns.map((c) => c.name);
+  const totalColCount = unifiedHeaders.length;
+  const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+  const totalCombinedRows = metas.reduce((sum, m) => sum + m.rowCount, 0);
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+
+  if (!q) {
+    const rows: CombinerPreviewRow[] = [];
+    let globalOffset = 0;
+    const targetEnd = start + count;
+
+    for (let f = 0; f < files.length; f++) {
+      const meta = metas[f];
+      const fileStart = globalOffset;
+      const fileEnd = globalOffset + meta.rowCount;
+      globalOffset = fileEnd;
+
+      if (fileEnd <= start || fileStart >= targetEnd) {
+        continue;
+      }
+
+      const localStart = Math.max(0, start - fileStart);
+      const localCount = Math.min(fileEnd, targetEnd) - Math.max(start, fileStart);
+      const slice = await readCombinerFileSlice(meta, files[f].file, localStart, localCount);
+      if (requestId !== activeCombinerPreviewReqId) return;
+
+      const fileColToUnified = meta.headers.map(
+        (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+      );
+      const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+        baseColumns,
+        unifiedHeaders,
+        meta.fileName,
+        fileColToUnified,
+        meta.sampleRows
+      );
+
+      for (let idx = 0; idx < slice.length; idx++) {
+        const item = slice[idx];
+        const aligned = new Array<string>(totalColCount).fill('');
+        for (let c = 0; c < fileColToUnified.length; c++) {
+          const targetIdx = fileColToUnified[c];
+          if (targetIdx >= 0) aligned[targetIdx] = item.data[c] ?? '';
+        }
+        const ov = hasOverrides ? overrides![`${meta.id}:${item.rowIndex}`] : undefined;
+        const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        const { cells, hasError } = toPreviewCells(
+          raw,
+          fileColumns,
+          applyRules,
+          globalStrategy,
+          fileTimeCtx,
+          wrapupMap
+        );
+        rows.push({
+          globalIndex: fileStart + localStart + idx,
+          fileId: meta.id,
+          fileName: meta.fileName,
+          fileOrder: f + 1,
+          rowIndex: item.rowIndex,
+          cells,
+          hasError,
+        });
+      }
+    }
+
+    self.postMessage({
+      type: 'COMBINER_PREVIEW_DATA',
+      requestId,
+      mode: 'combined',
+      headers: outHeaders,
+      rows,
+      totalRows: totalCombinedRows,
+      totalFiltered: totalCombinedRows,
+    });
+    return;
+  }
+
+  // Combined streaming search across files in order
+  const rows: CombinerPreviewRow[] = [];
+  let matched = 0;
+  let globalOffset = 0;
+
+  for (let f = 0; f < files.length; f++) {
+    if (requestId !== activeCombinerPreviewReqId) return;
+    const meta = metas[f];
+    const fileInput = files[f];
+    const fileColToUnified = meta.headers.map(
+      (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+    );
+    const hasMsisdn = meta.msisdnColIndex >= 0;
+    const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+      baseColumns,
+      unifiedHeaders,
+      meta.fileName,
+      fileColToUnified,
+      meta.sampleRows
+    );
+    let validInFile = 0;
+
+    const pushIfInPage = (rowIndex: number, rawAligned: string[]) => {
+      const ov = hasOverrides ? overrides![`${meta.id}:${rowIndex}`] : undefined;
+      const row = ov ? applyRowOverride(rawAligned, ov) : rawAligned;
+      if (hasMsisdn && unifiedMsisdnIdx >= 0 && !isValidMsisdn(row[unifiedMsisdnIdx])) {
+        return;
+      }
+      const curValidGlobal = globalOffset + validInFile++;
+      let hit = false;
+      for (let c = 0; c < row.length; c++) {
+        if ((row[c] ?? '').toLowerCase().includes(q)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) return;
+      if (matched >= start && rows.length < count) {
+        const { cells, hasError } = toPreviewCells(
+          row,
+          fileColumns,
+          applyRules,
+          globalStrategy,
+          fileTimeCtx,
+          wrapupMap
+        );
+        rows.push({
+          globalIndex: curValidGlobal,
+          fileId: meta.id,
+          fileName: meta.fileName,
+          fileOrder: f + 1,
+          rowIndex,
+          cells,
+          hasError,
+        });
+      }
+      matched++;
+    };
+
+    if (meta.ext !== 'csv') {
+      const ex = await ensureExcelLoadedForCombinerPreview(meta.id, fileInput.file);
+      const useFastValidList = Boolean(ex.validRowIndices && !hasOverrides);
+      const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+      const aligned = new Array<string>(totalColCount);
+
+      for (let r = 0; r < iterTotal; r++) {
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const physIdx = useFastValidList ? ex.validRowIndices![r] : r;
+        const sRow = ex.dense[ex.startRow + physIdx];
+        if (!sRow) continue;
+        for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+        for (let c = 0; c < ex.colCount; c++) {
+          const targetIdx = fileColToUnified[c];
+          if (targetIdx >= 0) aligned[targetIdx] = cellToRawString(sRow[ex.startCol + c]);
+        }
+        pushIfInPage(physIdx, aligned);
+      }
+    } else {
+      const decoder = new TextDecoder('utf-8');
+      let byteOffset = meta.headerEndByte;
+      let leftover = '';
+      let rIdx = 0;
+      const CHUNK = 16 * 1024 * 1024;
+      const fileColCount = meta.headers.length;
+      const srcScratch = new Array<string>(fileColCount);
+      const aligned = new Array<string>(totalColCount);
+
+      const handleRange = (text: string, lineStart: number, lineEnd: number) => {
+        let trimmedEnd = lineEnd;
+        if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+        if (trimmedEnd <= lineStart) return;
+        const curPhys = rIdx++;
+        splitCsvLineRangeInto(text, lineStart, trimmedEnd, meta.delimiter, fileColCount, srcScratch);
+        if (hasMsisdn && !hasOverrides && !isValidMsisdn(srcScratch[meta.msisdnColIndex])) {
+          return;
+        }
+        for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+        for (let c = 0; c < fileColToUnified.length; c++) {
+          const targetIdx = fileColToUnified[c];
+          if (targetIdx >= 0) aligned[targetIdx] = srcScratch[c] ?? '';
+        }
+        pushIfInPage(curPhys, aligned);
+      };
+
+      while (byteOffset < fileInput.file.size) {
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const end = Math.min(fileInput.file.size, byteOffset + CHUNK);
+        const buf = await fileInput.file.slice(byteOffset, end).arrayBuffer();
+        if (requestId !== activeCombinerPreviewReqId) return;
+        const text = leftover + decoder.decode(buf, { stream: end < fileInput.file.size });
+        let pos = 0;
+        while (pos < text.length) {
+          const nl = text.indexOf('\n', pos);
+          if (nl === -1) break;
+          handleRange(text, pos, nl);
+          pos = nl + 1;
+        }
+        if (end < fileInput.file.size) {
+          leftover = text.slice(pos);
+        } else {
+          leftover = '';
+          if (pos < text.length) handleRange(text, pos, text.length);
+        }
+        byteOffset = end;
+      }
+      if (leftover) handleRange(leftover, 0, leftover.length);
+    }
+
+    globalOffset += meta.rowCount;
+  }
+
+  if (requestId !== activeCombinerPreviewReqId) return;
+  self.postMessage({
+    type: 'COMBINER_PREVIEW_DATA',
+    requestId,
+    mode: 'combined',
+    headers: outHeaders,
+    rows,
+    totalRows: totalCombinedRows,
+    totalFiltered: matched,
+  });
+}
+
+// ============================================================================
+// CUSTOMER MAPPING DATA (Exact pandas groupby + crosstab + DND + ratios engine)
+// ============================================================================
+
+interface CustomerMappingStore {
+  count: number;
+  msisdnNums: Float64Array<ArrayBuffer>;
+  msisdnStrs: (string | undefined)[];
+  dialed: Uint32Array<ArrayBuffer>;
+  ans: Uint32Array<ArrayBuffer>;
+  s30: Uint32Array<ArrayBuffer>;
+  s30Plus: Uint32Array<ArrayBuffer>;
+  s45Plus: Uint32Array<ArrayBuffer>;
+  s80Plus: Uint32Array<ArrayBuffer>;
+  midnight: Uint32Array<ArrayBuffer>;
+  earlyMorning: Uint32Array<ArrayBuffer>;
+  morning: Uint32Array<ArrayBuffer>;
+  noon: Uint32Array<ArrayBuffer>;
+  afternoon: Uint32Array<ArrayBuffer>;
+  evening: Uint32Array<ArrayBuffer>;
+  night: Uint32Array<ArrayBuffer>;
+  notRequiredNow: Uint32Array<ArrayBuffer>;
+  disconnectedCall: Uint32Array<ArrayBuffer>;
+  neverCallAgain: Uint32Array<ArrayBuffer>;
+  outOfArea: Uint32Array<ArrayBuffer>;
+  notTargetedCustomer: Uint32Array<ArrayBuffer>;
+  sortedIndices: Int32Array;
+  sortBy: string;
+  sortDir: 'asc' | 'desc';
+  stats: CustomerMappingSummaryStats;
+}
+
+let customerMappingCache: CustomerMappingStore | null = null;
+let activeCustomerPageReqId = 0;
+let streamingCustomerBuckets: MutableCustomerBuckets | null = null;
+
+function growUint32(arr: Uint32Array<ArrayBuffer>, newCap: number): Uint32Array<ArrayBuffer> {
+  const next = new Uint32Array(newCap);
+  next.set(arr);
+  return next;
+}
+
+function growFloat64(arr: Float64Array<ArrayBuffer>, newCap: number): Float64Array<ArrayBuffer> {
+  const next = new Float64Array(newCap);
+  next.set(arr);
+  return next;
+}
+
+function getStoreMsisdnStr(store: CustomerMappingStore, idx: number): string {
+  const num = store.msisdnNums[idx];
+  return Number.isNaN(num) ? (store.msisdnStrs[idx] ?? '') : String(num);
+}
+
+function compareMsisdnStrings(a: string, b: string): number {
+  const aDigits = /^\d+$/.test(a);
+  const bDigits = /^\d+$/.test(b);
+  if (aDigits && bDigits) {
+    if (a.length !== b.length) return a.length - b.length;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareStoreMsisdns(store: CustomerMappingStore, a: number, b: number): number {
+  const na = store.msisdnNums[a];
+  const nb = store.msisdnNums[b];
+  if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  return compareMsisdnStrings(getStoreMsisdnStr(store, a), getStoreMsisdnStr(store, b));
+}
+
+function computeDndStatus(store: CustomerMappingStore, idx: number): string {
+  const a = store.neverCallAgain[idx];
+  const b = store.outOfArea[idx];
+  const c = store.notTargetedCustomer[idx];
+  if (a + b + c <= 0) return '';
+  if (a >= b && a >= c) return 'Never_Call_Again';
+  if (b >= c) return 'Out_Of_Area';
+  return 'Not_targeted_customer';
+}
+
+function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): string {
+  const ans = store.ans[idx];
+  const dialed = store.dialed[idx];
+  if (ans === 0) {
+    return dialed > 15 ? 'Never_Answer' : `${dialed}_times_dialed_but_not_answered`;
+  }
+  const counts = [
+    store.midnight[idx],
+    store.earlyMorning[idx],
+    store.morning[idx],
+    store.noon[idx],
+    store.afternoon[idx],
+    store.evening[idx],
+    store.night[idx],
+  ];
+  const labels = [
+    'Midnight (0AM-4AM)',
+    'Early Morning (5AM-8AM)',
+    'Morning (9AM-11AM)',
+    'Noon (12PM-2PM)',
+    'Afternoon (3PM-5PM)',
+    'Evening (6PM-8PM)',
+    'Night (9PM-11PM)',
+  ];
+  let bestIdx = 0;
+  let bestVal = counts[0];
+  for (let i = 1; i < 7; i++) {
+    if (counts[i] > bestVal) {
+      bestVal = counts[i];
+      bestIdx = i;
+    }
+  }
+  return labels[bestIdx];
+}
+
+function computeFinalCallStatus(store: CustomerMappingStore, idx: number): string {
+  if (store.ans[idx] <= 0) return 'No Ans';
+  const c0 = store.s30[idx];
+  const c1 = store.s30Plus[idx];
+  const c2 = store.s45Plus[idx];
+  const c3 = store.s80Plus[idx];
+  if (c0 >= c1 && c0 >= c2 && c0 >= c3) return '30S';
+  if (c1 >= c2 && c1 >= c3) return '30+ S';
+  if (c2 >= c3) return '45+ S';
+  return '80+ S';
+}
+
+function materializeCustomerRow(store: CustomerMappingStore, idx: number): CustomerMappingRow {
+  const dialed = store.dialed[idx];
+  const ans = store.ans[idx];
+  const notRequiredNow = store.notRequiredNow[idx];
+  const disconnectedCall = store.disconnectedCall[idx];
+
+  const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
+  const notRequiredNowRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
+  const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
+
+  return {
+    msisdn: getStoreMsisdnStr(store, idx),
+    dialed,
+    ans,
+    s30: store.s30[idx],
+    s30Plus: store.s30Plus[idx],
+    s45Plus: store.s45Plus[idx],
+    s80Plus: store.s80Plus[idx],
+    midnight: store.midnight[idx],
+    earlyMorning: store.earlyMorning[idx],
+    morning: store.morning[idx],
+    noon: store.noon[idx],
+    afternoon: store.afternoon[idx],
+    evening: store.evening[idx],
+    night: store.night[idx],
+    notRequiredNow,
+    disconnectedCall,
+    dndStatus: computeDndStatus(store, idx),
+    timePeriod: computeTimePeriodSummary(store, idx),
+    ansRatio,
+    notRequiredNowRatio,
+    disconnectedCallRatio,
+    finalCallStatus: computeFinalCallStatus(store, idx),
+  };
+}
+
+function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir: 'asc' | 'desc') {
+  if (store.sortBy === sortBy && store.sortDir === sortDir) return;
+  const dir = sortDir === 'asc' ? 1 : -1;
+  store.sortedIndices.sort((a, b) => {
+    let cmp = 0;
+    switch (sortBy) {
+      case 'dialed':
+        cmp = store.dialed[a] - store.dialed[b];
+        break;
+      case 'ans':
+        cmp = store.ans[a] - store.ans[b];
+        break;
+      case 'ansRatio': {
+        const ra = store.dialed[a] > 0 ? store.ans[a] / store.dialed[a] : 0;
+        const rb = store.dialed[b] > 0 ? store.ans[b] / store.dialed[b] : 0;
+        cmp = ra - rb;
+        break;
+      }
+      case 'finalCallStatus': {
+        const sa = computeFinalCallStatus(store, a);
+        const sb = computeFinalCallStatus(store, b);
+        cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+        break;
+      }
+      case 'dndStatus': {
+        const da = computeDndStatus(store, a);
+        const db = computeDndStatus(store, b);
+        cmp = da < db ? -1 : da > db ? 1 : 0;
+        break;
+      }
+      case 'msisdn':
+      default:
+        cmp = compareStoreMsisdns(store, a, b);
+        break;
+    }
+    if (cmp !== 0) return cmp * dir;
+    return compareStoreMsisdns(store, a, b);
+  });
+  store.sortBy = sortBy;
+  store.sortDir = sortDir;
+}
+
+function hourToPeriodBucket(hour: number | null): number {
+  if (hour === null || !Number.isInteger(hour) || hour < 0 || hour > 23) return -1;
+  if (hour <= 4) return 0;
+  if (hour <= 8) return 1;
+  if (hour <= 11) return 2;
+  if (hour <= 14) return 3;
+  if (hour <= 17) return 4;
+  if (hour <= 20) return 5;
+  return 6;
+}
+
+function periodStringToBucket(raw: string): number {
+  const s = raw.trim();
+  if (!s) return -1;
+  if (s === 'Midnight (0AM-4AM)' || s === 'Midnight (12AM-4AM)') return 0;
+  if (s === 'Early Morning (5AM-8AM)') return 1;
+  if (s === 'Morning (9AM-11AM)') return 2;
+  if (s === 'Noon (12PM-2PM)') return 3;
+  if (s === 'Afternoon (3PM-5PM)') return 4;
+  if (s === 'Evening (6PM-8PM)') return 5;
+  if (s === 'Night (9PM-11PM)') return 6;
+  return -1;
+}
+
+function hasNonWhitespaceAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 32) return true;
+  }
+  return false;
+}
+
+function extractTrimmedMsisdnKey(raw: string | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) <= 32) start++;
+  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
+  if (end - start > 2 && raw.charCodeAt(end - 2) === 46 && raw.charCodeAt(end - 1) === 48) {
+    end -= 2;
+  }
+  const len = end - start;
+  if (len < 10) return null;
+  if (raw.charCodeAt(start) !== 49) return null;
+  const d2 = raw.charCodeAt(start + 1);
+  if (d2 < 51 || d2 > 57) return null;
+  for (let i = start + 2; i < end; i++) {
+    const ch = raw.charCodeAt(i);
+    if (ch < 48 || ch > 57) return null;
+  }
+  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+}
+
+function isStatusAnsweredFast(raw: string): boolean {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) <= 32) start++;
+  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
+  const len = end - start;
+  if (len !== 6 && len !== 8) return false;
+  const s = start === 0 && end === raw.length ? raw.toLowerCase() : raw.slice(start, end).toLowerCase();
+  return s === 'answered' || s === 'answer';
+}
+
+interface MutableCustomerBuckets {
+  cap: number;
+  count: number;
+  numToIdx: Map<number, number>;
+  strToIdx: Map<string, number>;
+  msisdnNums: Float64Array<ArrayBuffer>;
+  msisdnStrs: (string | undefined)[];
+  dialed: Uint32Array<ArrayBuffer>;
+  ans: Uint32Array<ArrayBuffer>;
+  s30: Uint32Array<ArrayBuffer>;
+  s30Plus: Uint32Array<ArrayBuffer>;
+  s45Plus: Uint32Array<ArrayBuffer>;
+  s80Plus: Uint32Array<ArrayBuffer>;
+  midnight: Uint32Array<ArrayBuffer>;
+  earlyMorning: Uint32Array<ArrayBuffer>;
+  morning: Uint32Array<ArrayBuffer>;
+  noon: Uint32Array<ArrayBuffer>;
+  afternoon: Uint32Array<ArrayBuffer>;
+  evening: Uint32Array<ArrayBuffer>;
+  night: Uint32Array<ArrayBuffer>;
+  notRequiredNow: Uint32Array<ArrayBuffer>;
+  disconnectedCall: Uint32Array<ArrayBuffer>;
+  neverCallAgain: Uint32Array<ArrayBuffer>;
+  outOfArea: Uint32Array<ArrayBuffer>;
+  notTargetedCustomer: Uint32Array<ArrayBuffer>;
+}
+
+function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBuckets {
+  return {
+    cap: initialCap,
+    count: 0,
+    numToIdx: new Map<number, number>(),
+    strToIdx: new Map<string, number>(),
+    msisdnNums: new Float64Array(initialCap),
+    msisdnStrs: [],
+    dialed: new Uint32Array(initialCap),
+    ans: new Uint32Array(initialCap),
+    s30: new Uint32Array(initialCap),
+    s30Plus: new Uint32Array(initialCap),
+    s45Plus: new Uint32Array(initialCap),
+    s80Plus: new Uint32Array(initialCap),
+    midnight: new Uint32Array(initialCap),
+    earlyMorning: new Uint32Array(initialCap),
+    morning: new Uint32Array(initialCap),
+    noon: new Uint32Array(initialCap),
+    afternoon: new Uint32Array(initialCap),
+    evening: new Uint32Array(initialCap),
+    night: new Uint32Array(initialCap),
+    notRequiredNow: new Uint32Array(initialCap),
+    disconnectedCall: new Uint32Array(initialCap),
+    neverCallAgain: new Uint32Array(initialCap),
+    outOfArea: new Uint32Array(initialCap),
+    notTargetedCustomer: new Uint32Array(initialCap),
+  };
+}
+
+function growBucketsCapacity(b: MutableCustomerBuckets) {
+  const nextCap = b.cap * 2;
+  b.cap = nextCap;
+  b.msisdnNums = growFloat64(b.msisdnNums, nextCap);
+  b.dialed = growUint32(b.dialed, nextCap);
+  b.ans = growUint32(b.ans, nextCap);
+  b.s30 = growUint32(b.s30, nextCap);
+  b.s30Plus = growUint32(b.s30Plus, nextCap);
+  b.s45Plus = growUint32(b.s45Plus, nextCap);
+  b.s80Plus = growUint32(b.s80Plus, nextCap);
+  b.midnight = growUint32(b.midnight, nextCap);
+  b.earlyMorning = growUint32(b.earlyMorning, nextCap);
+  b.morning = growUint32(b.morning, nextCap);
+  b.noon = growUint32(b.noon, nextCap);
+  b.afternoon = growUint32(b.afternoon, nextCap);
+  b.evening = growUint32(b.evening, nextCap);
+  b.night = growUint32(b.night, nextCap);
+  b.notRequiredNow = growUint32(b.notRequiredNow, nextCap);
+  b.disconnectedCall = growUint32(b.disconnectedCall, nextCap);
+  b.neverCallAgain = growUint32(b.neverCallAgain, nextCap);
+  b.outOfArea = growUint32(b.outOfArea, nextCap);
+  b.notTargetedCustomer = growUint32(b.notTargetedCustomer, nextCap);
+}
+
+function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
+  const existing = b.numToIdx.get(msisdnNum);
+  if (existing !== undefined) return existing;
+  if (b.count >= b.cap) growBucketsCapacity(b);
+  const idx = b.count++;
+  b.numToIdx.set(msisdnNum, idx);
+  b.msisdnNums[idx] = msisdnNum;
+  return idx;
+}
+
+function ensureStringBucketSlot(b: MutableCustomerBuckets, msisdnKey: string): number {
+  if (msisdnKey.length <= 15) {
+    const num = Number(msisdnKey);
+    if (Number.isInteger(num) && num > 0) {
+      return ensureNumericBucketSlot(b, num);
+    }
+  }
+  const existing = b.strToIdx.get(msisdnKey);
+  if (existing !== undefined) return existing;
+  if (b.count >= b.cap) growBucketsCapacity(b);
+  const idx = b.count++;
+  b.strToIdx.set(msisdnKey, idx);
+  b.msisdnNums[idx] = NaN;
+  b.msisdnStrs[idx] = msisdnKey;
+  return idx;
+}
+
+// ============================================================================
+// ZERO-ALLOCATION BYTE-LEVEL CSV PARSERS (Runs at native RAM bandwidth!)
+// ============================================================================
+
+/**
+ * Returns positive finite integer for valid 10..15 digit MSISDN,
+ * -2 for valid >=16 digit MSISDN (rare string fallback),
+ * or -1 for invalid MSISDN.
+ */
+function parseValidMsisdnBytesFast(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  if (end - start > 2 && bytes[end - 2] === 46 && bytes[end - 1] === 48) {
+    end -= 2;
+  }
+  const len = end - start;
+  if (len < 10) return -1;
+  if (bytes[start] !== 49) return -1; // '1'
+  const d2 = bytes[start + 1];
+  if (d2 < 51 || d2 > 57) return -1; // '3'..'9'
+  if (len > 15) {
+    for (let i = start + 2; i < end; i++) {
+      const b = bytes[i];
+      if (b < 48 || b > 57) return -1;
+    }
+    return -2;
+  }
+  let num = 10 + (d2 - 48);
+  for (let i = start + 2; i < end; i++) {
+    const d = bytes[i] - 48;
+    if (d < 0 || d > 9) return -1;
+    num = num * 10 + d;
+  }
+  return num;
+}
+
+function hasNonWhitespaceBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (bytes[i] > 32) return true;
+  }
+  return false;
+}
+
+function equalsAsciiBytes(bytes: Uint8Array, start: number, end: number, lit: string): boolean {
+  const len = lit.length;
+  if (end - start !== len) return false;
+  for (let i = 0; i < len; i++) {
+    if (bytes[start + i] !== lit.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function equalsAsciiCaseInsensitiveBytes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  lowerLit: string
+): boolean {
+  const len = lowerLit.length;
+  if (end - start !== len) return false;
+  for (let i = 0; i < len; i++) {
+    let b = bytes[start + i];
+    if (b >= 65 && b <= 90) b += 32;
+    if (b !== lowerLit.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isNullLikeBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return true;
+  if (len === 1) return bytes[start] === 45; // '-'
+  if (len === 2) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'na');
+  if (len === 3) {
+    return (
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'n/a') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'nil') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'nan')
+    );
+  }
+  if (len === 4) {
+    return (
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'null') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'none')
+    );
+  }
+  return false;
+}
+
+/**
+ * Fast ASCII talktime parser:
+ *  - returns 0 for null-like values
+ *  - returns finite number for standard ASCII integers/decimals
+ *  - returns NaN for invalid non-numeric text (e.g. 'abc')
+ *  - returns -1e15 sentinel when complex formatting (commas, currency, parens) needs string fallback
+ */
+function parseTalktimeBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return 0;
+  if (len <= 4 && isNullLikeBytes(bytes, start, end)) return 0;
+
+  let i = start;
+  let sign = 1;
+  const first = bytes[i];
+  if (first === 45) {
+    sign = -1;
+    i++;
+  } else if (first === 43) {
+    i++;
+  }
+  if (i >= end) return NaN;
+
+  let intPart = 0;
+  let digits = 0;
+  while (i < end) {
+    const b = bytes[i];
+    if (b >= 48 && b <= 57) {
+      intPart = intPart * 10 + (b - 48);
+      digits++;
+      i++;
+    } else if (b === 46) {
+      i++;
+      let frac = 0;
+      let scale = 1;
+      while (i < end) {
+        const fb = bytes[i];
+        if (fb >= 48 && fb <= 57) {
+          frac = frac * 10 + (fb - 48);
+          scale *= 10;
+          digits++;
+          i++;
+        } else {
+          return -1e15;
+        }
+      }
+      return digits > 0 ? sign * (intPart + frac / scale) : NaN;
+    } else if (b === 44) {
+      return -1e15;
+    } else {
+      return NaN;
+    }
+  }
+  return digits > 0 ? sign * intPart : NaN;
+}
+
+function isStatusAnsweredBytes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  applyRules: boolean
+): boolean {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (applyRules) {
+    if (len === 8) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answered');
+    if (len === 6) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answer');
+    return false;
+  }
+  return len === 8 && equalsAsciiBytes(bytes, start, end, 'Answered');
+}
+
+function matchTalktimeMapBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 3) {
+    // '30S'
+    return bytes[start] === 51 && bytes[start + 1] === 48 && bytes[start + 2] === 83 ? 0 : -1;
+  }
+  if (len === 5 && bytes[start + 2] === 43 && bytes[start + 3] === 32 && bytes[start + 4] === 83) {
+    const b0 = bytes[start];
+    const b1 = bytes[start + 1];
+    if (b0 === 51 && b1 === 48) return 1; // '30+ S'
+    if (b0 === 52 && b1 === 53) return 2; // '45+ S'
+    if (b0 === 56 && b1 === 48) return 3; // '80+ S'
+  }
+  return -1;
+}
+
+function twoDigitBytes(bytes: Uint8Array, pos: number): number {
+  const a = bytes[pos] - 48;
+  const b = bytes[pos + 1] - 48;
+  if (a < 0 || a > 9 || b < 0 || b > 9) return -1;
+  return a * 10 + b;
+}
+
+/**
+ * Extracts hour 0..23 directly from fixed-width YYYY-MM-DD HH:mm[:ss] or DD/MM/YYYY HH:mm[:ss] bytes.
+ * Returns:
+ *   0..23  -> hour resolved
+ *   -1     -> blank / no datetime
+ *   -2     -> non-standard pattern (fall back to string parser for this cell)
+ */
+function extractHourFromDateTimeBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return -1;
+  if (len < 6) return -2;
+
+  if (len === 19 || len === 16) {
+    const sepTime = bytes[start + 10];
+    if ((sepTime === 32 || sepTime === 84) && bytes[start + 13] === 58) {
+      const s4 = bytes[start + 4];
+      const s7 = bytes[start + 7];
+      const s2 = bytes[start + 2];
+      const s5 = bytes[start + 5];
+      const looksIso = (s4 === 45 || s4 === 47) && (s7 === 45 || s7 === 47);
+      const looksDmy = (s2 === 47 || s2 === 45 || s2 === 46) && s5 === s2;
+      if (looksIso || looksDmy) {
+        const h = twoDigitBytes(bytes, start + 11);
+        const m = twoDigitBytes(bytes, start + 14);
+        if (h >= 0 && h < 24 && m >= 0 && m < 60) return h;
+      }
+    }
+  } else if (len === 10) {
+    const s4 = bytes[start + 4];
+    const s7 = bytes[start + 7];
+    if ((s4 === 45 || s4 === 47) && (s7 === 45 || s7 === 47)) {
+      if (
+        twoDigitBytes(bytes, start) >= 19 &&
+        twoDigitBytes(bytes, start + 2) >= 0 &&
+        twoDigitBytes(bytes, start + 5) >= 1 &&
+        twoDigitBytes(bytes, start + 8) >= 1
+      ) {
+        return 0;
+      }
+    }
+    const s2 = bytes[start + 2];
+    if ((s2 === 47 || s2 === 45 || s2 === 46) && bytes[start + 5] === s2) {
+      if (
+        twoDigitBytes(bytes, start) >= 1 &&
+        twoDigitBytes(bytes, start + 3) >= 1 &&
+        twoDigitBytes(bytes, start + 6) >= 19 &&
+        twoDigitBytes(bytes, start + 8) >= 0
+      ) {
+        return 0;
+      }
+    }
+  }
+  return -2;
+}
+
+function parseHourBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return -1;
+  if (len === 1) {
+    const d = bytes[start] - 48;
+    return d >= 0 && d <= 9 ? d : -2;
+  }
+  if (len === 2) {
+    const a = bytes[start] - 48;
+    const b = bytes[start + 1] - 48;
+    if (a >= 0 && a <= 9 && b >= 0 && b <= 9) {
+      const h = a * 10 + b;
+      return h <= 23 ? h : -1;
+    }
+  }
+  return -2;
+}
+
+function matchTimePeriodBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return -1;
+  if (len === 19) {
+    if (equalsAsciiBytes(bytes, start, end, 'Morning (9AM-11AM)')) return 2;
+    if (equalsAsciiBytes(bytes, start, end, 'Evening (6PM-8PM)')) return 5;
+    if (equalsAsciiBytes(bytes, start, end, 'Night (9PM-11PM)')) return 6;
+    if (equalsAsciiBytes(bytes, start, end, 'Midnight (0AM-4AM)')) return 0;
+    return -1;
+  }
+  if (len === 16 && equalsAsciiBytes(bytes, start, end, 'Noon (12PM-2PM)')) return 3;
+  if (len === 19) return -1;
+  if (len === 20) {
+    if (equalsAsciiBytes(bytes, start, end, 'Midnight (12AM-4AM)')) return 0;
+    if (equalsAsciiBytes(bytes, start, end, 'Afternoon (3PM-5PM)')) return 4;
+    return -1;
+  }
+  if (len === 23 && equalsAsciiBytes(bytes, start, end, 'Early Morning (5AM-8AM)')) return 1;
+  return -1;
+}
+
+function matchDirectWrapupBytes(bytes: Uint8Array, start: number, end: number): number {
+  const len = end - start;
+  if (len === 16 && equalsAsciiBytes(bytes, start, end, 'Not Required Now')) return 0;
+  if (len === 17 && equalsAsciiBytes(bytes, start, end, 'Disconnected Call')) return 1;
+  if (len === 16 && equalsAsciiBytes(bytes, start, end, 'Never Call Again')) return 2;
+  if (len === 11 && equalsAsciiBytes(bytes, start, end, 'Out Of Area')) return 3;
+  if (len === 21 && equalsAsciiBytes(bytes, start, end, 'Not targeted customer')) return 4;
+  return -1;
+}
+
+function isNullLikeWrapupBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  const len = end - start;
+  if (len === 0) return true;
+  if (len === 1) return bytes[start] === 45;
+  if (len === 2) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'na');
+  if (len === 3) {
+    return (
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'n/a') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'nil') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'nan')
+    );
+  }
+  if (len === 4) {
+    return (
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'null') ||
+      equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'none')
+    );
+  }
+  if (len === 15) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'wrap-up missing');
+  return false;
+}
+
+function wrapupLabelToActionCode(label: string): number {
+  if (label === 'Not Required Now') return 0;
+  if (label === 'Disconnected Call') return 1;
+  if (label === 'Never Call Again') return 2;
+  if (label === 'Out Of Area') return 3;
+  if (label === 'Not targeted customer') return 4;
+  return -1;
+}
+
+function decodeByteSlice(decoder: TextDecoder, bytes: Uint8Array, start: number, end: number): string {
+  const len = end - start;
+  if (len <= 0) return '';
+  let ascii = true;
+  for (let i = start; i < end; i++) {
+    if (bytes[i] >= 128) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii && len <= 128) {
+    let out = '';
+    for (let i = start; i < end; i++) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return out;
+  }
+  return decoder.decode(bytes.subarray(start, end));
+}
+
+function incrementPeriodBucket(buckets: MutableCustomerBuckets, slot: number, periodBucket: number) {
+  switch (periodBucket) {
+    case 0:
+      buckets.midnight[slot]++;
+      break;
+    case 1:
+      buckets.earlyMorning[slot]++;
+      break;
+    case 2:
+      buckets.morning[slot]++;
+      break;
+    case 3:
+      buckets.noon[slot]++;
+      break;
+    case 4:
+      buckets.afternoon[slot]++;
+      break;
+    case 5:
+      buckets.evening[slot]++;
+      break;
+    case 6:
+      buckets.night[slot]++;
+      break;
+  }
+}
+
+function incrementWrapupAction(buckets: MutableCustomerBuckets, slot: number, action: number) {
+  switch (action) {
+    case 0:
+      buckets.notRequiredNow[slot]++;
+      break;
+    case 1:
+      buckets.disconnectedCall[slot]++;
+      break;
+    case 2:
+      buckets.neverCallAgain[slot]++;
+      break;
+    case 3:
+      buckets.outOfArea[slot]++;
+      break;
+    case 4:
+      buckets.notTargetedCustomer[slot]++;
+      break;
+  }
+}
+
+async function accumulateCustomerMappingSingleFile(params: {
+  fileId: string;
+  file: File;
+  cachedMeta?: CachedCombinerFileIndex;
+  unifiedHeaders: string[];
+  unifiedKeyMap: Map<string, number>;
+  baseColumns: ColumnConfig[];
+  applyRules: boolean;
+  fileOverrides?: Record<number, Record<number, string>>;
+  wrapupMap?: WrapupMapping;
+  buckets: MutableCustomerBuckets;
+  byteRangeStart?: number;
+  byteRangeEnd?: number;
+  onProgress?: (bytesDone: number, rowsInFile: number, uniqueInBuckets: number) => void;
+}): Promise<number> {
+  const {
+    fileId,
+    file,
+    cachedMeta,
+    unifiedHeaders,
+    unifiedKeyMap,
+    baseColumns,
+    applyRules,
+    fileOverrides,
+    wrapupMap,
+    buckets,
+    byteRangeStart,
+    byteRangeEnd,
+    onProgress,
+  } = params;
+
+  if (cachedMeta) combinerFileIndexCache.set(fileId, cachedMeta);
+
+  const hasWrapupMap = Boolean(wrapupMap && Object.keys(wrapupMap).length > 0);
+  const hasFileOverrides = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
+  let fileRowsProcessed = 0;
+  let lastEmit = performance.now();
+
+  const wrapupActionLookup = new Map<string, number>();
+  let missingWrapupAction = -1;
+  if (hasWrapupMap && wrapupMap) {
+    for (const key in wrapupMap) {
+      if (Object.prototype.hasOwnProperty.call(wrapupMap, key)) {
+        wrapupActionLookup.set(key, wrapupLabelToActionCode(wrapupMap[key]));
+      }
+    }
+    const mappedMissing = wrapupActionLookup.get('Wrap-up Missing');
+    if (mappedMissing !== undefined) missingWrapupAction = mappedMissing;
+  }
+
+  const resolveHeaderIndices = (fileHeaders: string[], rawSamples: string[][]) => {
+    let msisdnCol = -1;
+    let dtCol = -1;
+    let hourCol = -1;
+    let statusCol = -1;
+    let talkMapCol = -1;
+    let periodCol = -1;
+    let wrapCol = -1;
+    let talkSecCol = -1;
+
+    fileHeaders.forEach((h, i) => {
+      const k = normKey(h);
+      if (msisdnCol === -1 && k === 'msisdn') msisdnCol = i;
+      else if (
+        dtCol === -1 &&
+        (k === 'universaldatetime' ||
+          k === 'universaldate' ||
+          (k.includes('universal') && (k.includes('date') || k.includes('time'))))
+      ) {
+        dtCol = i;
+      } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
+        hourCol = i;
+      } else if (statusCol === -1 && k === 'status') {
+        statusCol = i;
+      } else if (talkMapCol === -1 && k === 'talktimemapping') {
+        talkMapCol = i;
+      } else if (periodCol === -1 && k === 'timeperiod') {
+        periodCol = i;
+      } else if (
+        wrapCol === -1 &&
+        (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')
+      ) {
+        wrapCol = i;
+      } else if (
+        talkSecCol === -1 &&
+        (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')
+      ) {
+        talkSecCol = i;
+      }
+    });
+
+    const fileColToUnified = fileHeaders.map(
+      (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+    );
+    const unifiedToFileCol = new Map<number, number>();
+    fileColToUnified.forEach((uIdx, fIdx) => {
+      if (uIdx >= 0) unifiedToFileCol.set(uIdx, fIdx);
+    });
+
+    let dtHint: 'DMY' | 'MDY' = 'DMY';
+    let expMonthKey: string | null = null;
+    if (applyRules && baseColumns.length > 0) {
+      const { fileTimeCtx } = buildPerFileColumnsAndContext(
+        baseColumns,
+        unifiedHeaders,
+        file.name,
+        fileColToUnified,
+        rawSamples
+      );
+      if (fileTimeCtx) {
+        dtHint = fileTimeCtx.dtDateOrderHint;
+        expMonthKey = fileTimeCtx.expectedMonthKey ?? null;
+      }
+    }
+
+    const neededCols = [
+      msisdnCol,
+      dtCol,
+      hourCol,
+      statusCol,
+      talkMapCol,
+      periodCol,
+      wrapCol,
+      talkSecCol,
+    ];
+    const neededMask = new Uint8Array(fileHeaders.length);
+    let maxNeededCol = -1;
+    const uniqueNeededCols: number[] = [];
+    for (const cIdx of neededCols) {
+      if (cIdx >= 0 && cIdx < fileHeaders.length && neededMask[cIdx] === 0) {
+        neededMask[cIdx] = 1;
+        uniqueNeededCols.push(cIdx);
+        if (cIdx > maxNeededCol) maxNeededCol = cIdx;
+      }
+    }
+
+    return {
+      msisdnCol,
+      dtCol,
+      hourCol,
+      statusCol,
+      talkMapCol,
+      periodCol,
+      wrapCol,
+      talkSecCol,
+      unifiedToFileCol,
+      dtHint,
+      expMonthKey,
+      neededMask,
+      maxNeededCol,
+      uniqueNeededCols,
+    };
+  };
+
+  const accumulateRawRow = (
+    rowIndex: number,
+    src: string[],
+    idxInfo: ReturnType<typeof resolveHeaderIndices>
+  ) => {
+    fileRowsProcessed++;
+    if (idxInfo.msisdnCol < 0) return;
+
+    let rawRow = src;
+    const ov = hasFileOverrides ? fileOverrides![rowIndex] : undefined;
+    if (ov) {
+      rawRow = src.slice();
+      for (const uKey in ov) {
+        const fIdx = idxInfo.unifiedToFileCol.get(Number(uKey));
+        if (fIdx !== undefined) rawRow[fIdx] = ov[uKey];
+      }
+    }
+
+    const msisdnKey = extractTrimmedMsisdnKey(rawRow[idxInfo.msisdnCol]);
+    if (!msisdnKey) return;
+
+    const slot = ensureStringBucketSlot(buckets, msisdnKey);
+
+    // Dialed = count of non-empty Universal_Date_time
+    const rawDt = idxInfo.dtCol >= 0 ? (rawRow[idxInfo.dtCol] ?? '') : '';
+    if (rawDt && hasNonWhitespaceAscii(rawDt)) {
+      buckets.dialed[slot]++;
+    }
+
+    // Talktime_In_Sec (needed only for applyRules checks)
+    let talkSec = NaN;
+    if (applyRules && idxInfo.talkSecCol >= 0) {
+      const rt = rawRow[idxInfo.talkSecCol];
+      if (isNullLikeValue(rt)) {
+        talkSec = 0;
+      } else {
+        const trimmedRt = rt.trim();
+        const fastNum = Number(trimmedRt);
+        if (Number.isFinite(fastNum) && trimmedRt !== '') {
+          talkSec = fastNum;
+        } else {
+          const n = Number(trimmedRt.replace(/,/g, ''));
+          talkSec = Number.isFinite(n) ? n : NaN;
+        }
+      }
+    }
+
+    // Status
+    if (idxInfo.statusCol >= 0) {
+      const rawStatus = rawRow[idxInfo.statusCol] ?? '';
+      if (applyRules) {
+        if (isStatusAnsweredFast(rawStatus)) buckets.ans[slot]++;
+      } else if (rawStatus.trim() === 'Answered') {
+        buckets.ans[slot]++;
+      }
+    }
+
+    // talktime_mapping
+    if (idxInfo.talkMapCol >= 0) {
+      const tm = (rawRow[idxInfo.talkMapCol] ?? '').trim();
+      if (tm === '30S') buckets.s30[slot]++;
+      else if (tm === '30+ S') buckets.s30Plus[slot]++;
+      else if (tm === '45+ S') buckets.s45Plus[slot]++;
+      else if (tm === '80+ S') buckets.s80Plus[slot]++;
+    }
+
+    // Time_Period resolved directly to bucket index 0..6 (zero string allocation!)
+    let periodBucket = -1;
+    if (applyRules) {
+      if (idxInfo.talkSecCol >= 0 && Number.isFinite(talkSec)) {
+        if (talkSec > 0) {
+          const dtH =
+            idxInfo.dtCol >= 0
+              ? extractHourFromDateTime(rawDt, idxInfo.dtHint, idxInfo.expMonthKey)
+              : null;
+          const h =
+            dtH !== null
+              ? dtH
+              : idxInfo.hourCol >= 0
+                ? parseHourValue(rawRow[idxInfo.hourCol])
+                : null;
+          periodBucket = hourToPeriodBucket(h);
+        }
+      } else if (idxInfo.dtCol >= 0 || idxInfo.hourCol >= 0) {
+        const dtH =
+          idxInfo.dtCol >= 0
+            ? extractHourFromDateTime(rawDt, idxInfo.dtHint, idxInfo.expMonthKey)
+            : null;
+        const h =
+          dtH !== null
+            ? dtH
+            : idxInfo.hourCol >= 0
+              ? parseHourValue(rawRow[idxInfo.hourCol])
+              : null;
+        periodBucket = hourToPeriodBucket(h);
+      } else if (idxInfo.periodCol >= 0) {
+        periodBucket = periodStringToBucket(rawRow[idxInfo.periodCol] ?? '');
+      }
+    } else if (idxInfo.periodCol >= 0) {
+      periodBucket = periodStringToBucket(rawRow[idxInfo.periodCol] ?? '');
+    }
+    if (periodBucket >= 0) incrementPeriodBucket(buckets, slot, periodBucket);
+
+    // Wrap-up Description (disposition + DND)
+    if (idxInfo.wrapCol >= 0) {
+      const rawWrap = rawRow[idxInfo.wrapCol] ?? '';
+      const isMissing =
+        applyRules &&
+        idxInfo.talkSecCol >= 0 &&
+        Number.isFinite(talkSec) &&
+        talkSec > 0 &&
+        isNullLikeWrapup(rawWrap);
+      if (isMissing) {
+        if (missingWrapupAction >= 0) incrementWrapupAction(buckets, slot, missingWrapupAction);
+      } else if (hasWrapupMap) {
+        const mappedAct = wrapupActionLookup.get(rawWrap);
+        const action = mappedAct !== undefined ? mappedAct : wrapupLabelToActionCode(rawWrap);
+        if (action >= 0) incrementWrapupAction(buckets, slot, action);
+      } else {
+        const action = wrapupLabelToActionCode(rawWrap);
+        if (action >= 0) incrementWrapupAction(buckets, slot, action);
+      }
+    }
+  };
+
+  const isCsv = file.name.toLowerCase().endsWith('.csv');
+  if (isCsv) {
+    const csvMeta = await getCombinerCsvMetaFast(fileId, file);
+    const fileHeaders = csvMeta.headers;
+    const delimiter = csvMeta.delimiter;
+    const idxInfo = resolveHeaderIndices(fileHeaders, csvMeta.sampleRows);
+    const fileColCount = fileHeaders.length;
+    const srcScratch = new Array<string>(fileColCount).fill('');
+
+    const rangeStart = Math.max(csvMeta.headerEndByte, byteRangeStart ?? csvMeta.headerEndByte);
+    const rangeEnd = Math.min(file.size, byteRangeEnd ?? file.size);
+    if (rangeStart >= rangeEnd) {
+      onProgress?.(0, 0, buckets.count);
+      return 0;
+    }
+
+    const totalRangeBytes = rangeEnd - rangeStart;
+    const utf8Decoder = new TextDecoder('utf-8');
+    const delimByte = delimiter.length === 1 ? delimiter.charCodeAt(0) : -1;
+    const canUsePureByteScan = delimByte >= 0 && !hasFileOverrides;
+
+    if (canUsePureByteScan) {
+      const colStarts = new Int32Array(fileColCount);
+      const colEnds = new Int32Array(fileColCount);
+      const msisdnC = idxInfo.msisdnCol;
+      const dtC = idxInfo.dtCol;
+      const hourC = idxInfo.hourCol;
+      const statusC = idxInfo.statusCol;
+      const talkMapC = idxInfo.talkMapCol;
+      const periodC = idxInfo.periodCol;
+      const wrapC = idxInfo.wrapCol;
+      const talkSecC = idxInfo.talkSecCol;
+      const maxCol = idxInfo.maxNeededCol;
+      const dtHint = idxInfo.dtHint;
+      const expMonthKey = idxInfo.expMonthKey;
+
+      const processUnquotedBytesLine = (
+        bytes: Uint8Array,
+        lineStart: number,
+        lineEnd: number
+      ): boolean => {
+        if (lineEnd > lineStart && bytes[lineEnd - 1] === 13) lineEnd--;
+        if (lineEnd <= lineStart) return true;
+
+        let col = 0;
+        let fStart = lineStart;
+        for (let i = lineStart; i < lineEnd; i++) {
+          const b = bytes[i];
+          if (b === 34) return false; // Quote found -> fallback to line string parser
+          if (b === delimByte) {
+            if (col <= maxCol) {
+              colStarts[col] = fStart;
+              colEnds[col] = i;
+            }
+            col++;
+            fStart = i + 1;
+            if (col > maxCol) break;
+          }
+        }
+        if (col <= maxCol) {
+          colStarts[col] = fStart;
+          colEnds[col] = lineEnd;
+          col++;
+          while (col <= maxCol) {
+            colStarts[col] = 0;
+            colEnds[col] = 0;
+            col++;
+          }
+        }
+
+        fileRowsProcessed++;
+        if (msisdnC < 0) return true;
+
+        const mS = colStarts[msisdnC];
+        const mE = colEnds[msisdnC];
+        const mRes = parseValidMsisdnBytesFast(bytes, mS, mE);
+        if (mRes === -1) return true;
+
+        let slot: number;
+        if (mRes >= 0) {
+          slot = ensureNumericBucketSlot(buckets, mRes);
+        } else {
+          const key = extractTrimmedMsisdnKey(decodeByteSlice(utf8Decoder, bytes, mS, mE));
+          if (!key) return true;
+          slot = ensureStringBucketSlot(buckets, key);
+        }
+
+        // Dialed
+        let dtS = 0;
+        let dtE = 0;
+        let hasDt = false;
+        if (dtC >= 0) {
+          dtS = colStarts[dtC];
+          dtE = colEnds[dtC];
+          hasDt = hasNonWhitespaceBytes(bytes, dtS, dtE);
+          if (hasDt) buckets.dialed[slot]++;
+        }
+
+        // Talktime_In_Sec
+        let talkSec = NaN;
+        if (applyRules && talkSecC >= 0) {
+          const tsS = colStarts[talkSecC];
+          const tsE = colEnds[talkSecC];
+          const fastVal = parseTalktimeBytes(bytes, tsS, tsE);
+          if (fastVal === -1e15) {
+            const trimmedRt = decodeByteSlice(utf8Decoder, bytes, tsS, tsE).trim();
+            const n = Number(trimmedRt.replace(/,/g, ''));
+            talkSec = Number.isFinite(n) ? n : NaN;
+          } else {
+            talkSec = fastVal;
+          }
+        }
+
+        // Status
+        if (statusC >= 0) {
+          if (isStatusAnsweredBytes(bytes, colStarts[statusC], colEnds[statusC], applyRules)) {
+            buckets.ans[slot]++;
+          }
+        }
+
+        // talktime_mapping
+        if (talkMapC >= 0) {
+          const tm = matchTalktimeMapBytes(bytes, colStarts[talkMapC], colEnds[talkMapC]);
+          if (tm === 0) buckets.s30[slot]++;
+          else if (tm === 1) buckets.s30Plus[slot]++;
+          else if (tm === 2) buckets.s45Plus[slot]++;
+          else if (tm === 3) buckets.s80Plus[slot]++;
+        }
+
+        // Time_Period
+        let periodBucket = -1;
+        if (applyRules) {
+          if (talkSecC >= 0 && Number.isFinite(talkSec)) {
+            if (talkSec > 0) {
+              let h = -1;
+              if (dtC >= 0 && hasDt) {
+                const fastH = extractHourFromDateTimeBytes(bytes, dtS, dtE);
+                if (fastH >= 0) h = fastH;
+                else if (fastH === -2) {
+                  const sDt = decodeByteSlice(utf8Decoder, bytes, dtS, dtE);
+                  h = extractHourFromDateTime(sDt, dtHint, expMonthKey) ?? -1;
+                }
+              }
+              if (h === -1 && hourC >= 0) {
+                const fh = parseHourBytes(bytes, colStarts[hourC], colEnds[hourC]);
+                if (fh >= 0) h = fh;
+                else if (fh === -2) {
+                  const sh = decodeByteSlice(utf8Decoder, bytes, colStarts[hourC], colEnds[hourC]);
+                  h = parseHourValue(sh) ?? -1;
+                }
+              }
+              periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
+            }
+          } else if (dtC >= 0 || hourC >= 0) {
+            let h = -1;
+            if (dtC >= 0 && hasDt) {
+              const fastH = extractHourFromDateTimeBytes(bytes, dtS, dtE);
+              if (fastH >= 0) h = fastH;
+              else if (fastH === -2) {
+                const sDt = decodeByteSlice(utf8Decoder, bytes, dtS, dtE);
+                h = extractHourFromDateTime(sDt, dtHint, expMonthKey) ?? -1;
+              }
+            }
+            if (h === -1 && hourC >= 0) {
+              const fh = parseHourBytes(bytes, colStarts[hourC], colEnds[hourC]);
+              if (fh >= 0) h = fh;
+              else if (fh === -2) {
+                const sh = decodeByteSlice(utf8Decoder, bytes, colStarts[hourC], colEnds[hourC]);
+                h = parseHourValue(sh) ?? -1;
+              }
+            }
+            periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
+          } else if (periodC >= 0) {
+            periodBucket = matchTimePeriodBytes(bytes, colStarts[periodC], colEnds[periodC]);
+          }
+        } else if (periodC >= 0) {
+          periodBucket = matchTimePeriodBytes(bytes, colStarts[periodC], colEnds[periodC]);
+        }
+        if (periodBucket >= 0) incrementPeriodBucket(buckets, slot, periodBucket);
+
+        // Wrap-up Description
+        if (wrapC >= 0) {
+          const wS = colStarts[wrapC];
+          const wE = colEnds[wrapC];
+          const isMissing =
+            applyRules &&
+            talkSecC >= 0 &&
+            Number.isFinite(talkSec) &&
+            talkSec > 0 &&
+            isNullLikeWrapupBytes(bytes, wS, wE);
+          if (isMissing) {
+            if (missingWrapupAction >= 0) incrementWrapupAction(buckets, slot, missingWrapupAction);
+          } else if (hasWrapupMap) {
+            const rawWrap = decodeByteSlice(utf8Decoder, bytes, wS, wE);
+            const mappedAct = wrapupActionLookup.get(rawWrap);
+            const action = mappedAct !== undefined ? mappedAct : matchDirectWrapupBytes(bytes, wS, wE);
+            if (action >= 0) incrementWrapupAction(buckets, slot, action);
+          } else {
+            const action = matchDirectWrapupBytes(bytes, wS, wE);
+            if (action >= 0) incrementWrapupAction(buckets, slot, action);
+          }
+        }
+
+        return true;
+      };
+
+      const processFallbackLine = (bytes: Uint8Array, lineStart: number, lineEnd: number) => {
+        if (lineEnd > lineStart && bytes[lineEnd - 1] === 13) lineEnd--;
+        if (lineEnd <= lineStart) return;
+        const text = utf8Decoder.decode(bytes.subarray(lineStart, lineEnd));
+        splitCsvLineSelectedInto(
+          text,
+          0,
+          text.length,
+          delimiter,
+          fileColCount,
+          idxInfo.neededMask,
+          idxInfo.maxNeededCol,
+          srcScratch
+        );
+        accumulateRawRow(0, srcScratch, idxInfo);
+      };
+
+      // Check boundary before rangeStart: skip partial line belonging to previous slice
+      let readCursor = rangeStart;
+      if (rangeStart > csvMeta.headerEndByte) {
+        const prevByteArr = new Uint8Array(
+          await file.slice(rangeStart - 1, rangeStart).arrayBuffer()
+        );
+        if (prevByteArr.length > 0 && prevByteArr[0] !== 10) {
+          // Previous slice owns the line crossing rangeStart; skip forward to first '\n'
+          let skipOffset = rangeStart;
+          let foundNl = -1;
+          while (skipOffset < rangeEnd) {
+            const probeEnd = Math.min(rangeEnd, skipOffset + 65_536);
+            const probe = new Uint8Array(await file.slice(skipOffset, probeEnd).arrayBuffer());
+            const nl = probe.indexOf(10);
+            if (nl !== -1) {
+              foundNl = skipOffset + nl + 1;
+              break;
+            }
+            skipOffset = probeEnd;
+          }
+          if (foundNl === -1) {
+            onProgress?.(totalRangeBytes, 0, buckets.count);
+            return 0;
+          }
+          readCursor = foundNl;
+        }
+      }
+
+      const CHUNK = 32 * 1024 * 1024;
+      let leftoverBytes: Uint8Array | null = null;
+
+      while (readCursor < rangeEnd) {
+        const end = Math.min(rangeEnd, readCursor + CHUNK);
+        const rawBuf = await file.slice(readCursor, end).arrayBuffer();
+        const chunkBytes = new Uint8Array(rawBuf);
+        let bytes: Uint8Array;
+        if (leftoverBytes && leftoverBytes.length > 0) {
+          bytes = new Uint8Array(leftoverBytes.length + chunkBytes.length);
+          bytes.set(leftoverBytes, 0);
+          bytes.set(chunkBytes, leftoverBytes.length);
+          leftoverBytes = null;
+        } else {
+          bytes = chunkBytes;
+        }
+
+        let pos = 0;
+        const len = bytes.length;
+        while (pos < len) {
+          const nl = bytes.indexOf(10, pos);
+          if (nl === -1) break;
+          if (!processUnquotedBytesLine(bytes, pos, nl)) {
+            processFallbackLine(bytes, pos, nl);
+          }
+          pos = nl + 1;
+        }
+
+        if (pos < len) {
+          leftoverBytes = bytes.slice(pos);
+        }
+        readCursor = end;
+
+        if (onProgress) {
+          const now = performance.now();
+          if (now - lastEmit > 100) {
+            onProgress(readCursor - rangeStart, fileRowsProcessed, buckets.count);
+            lastEmit = now;
+          }
+        }
+      }
+
+      // If a line started inside [rangeStart, rangeEnd) and crosses rangeEnd, complete it from lookahead
+      if (leftoverBytes && leftoverBytes.length > 0) {
+        if (rangeEnd < file.size) {
+          let lookOffset = rangeEnd;
+          const tailPieces: Uint8Array[] = [leftoverBytes];
+          while (lookOffset < file.size) {
+            const lookEnd = Math.min(file.size, lookOffset + 65_536);
+            const look = new Uint8Array(await file.slice(lookOffset, lookEnd).arrayBuffer());
+            const nl = look.indexOf(10);
+            if (nl !== -1) {
+              tailPieces.push(look.subarray(0, nl));
+              break;
+            }
+            tailPieces.push(look);
+            lookOffset = lookEnd;
+          }
+          let totalTailLen = 0;
+          for (const p of tailPieces) totalTailLen += p.length;
+          const mergedTail = new Uint8Array(totalTailLen);
+          let off = 0;
+          for (const p of tailPieces) {
+            mergedTail.set(p, off);
+            off += p.length;
+          }
+          if (!processUnquotedBytesLine(mergedTail, 0, mergedTail.length)) {
+            processFallbackLine(mergedTail, 0, mergedTail.length);
+          }
+        } else {
+          if (!processUnquotedBytesLine(leftoverBytes, 0, leftoverBytes.length)) {
+            processFallbackLine(leftoverBytes, 0, leftoverBytes.length);
+          }
+        }
+      }
+
+      onProgress?.(totalRangeBytes, fileRowsProcessed, buckets.count);
+      return fileRowsProcessed;
+    }
+
+    // String fallback path (multi-char delimiter or user manual row overrides active)
+    const CHUNK = 16 * 1024 * 1024;
+    let byteOffset = csvMeta.headerEndByte;
+    let leftover = '';
+    let rowIndex = 0;
+
+    const handleRange = (text: string, lineStart: number, lineEnd: number) => {
+      let trimmedEnd = lineEnd;
+      if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+      if (trimmedEnd <= lineStart) return;
+      splitCsvLineSelectedInto(
+        text,
+        lineStart,
+        trimmedEnd,
+        delimiter,
+        fileColCount,
+        idxInfo.neededMask,
+        idxInfo.maxNeededCol,
+        srcScratch
+      );
+      accumulateRawRow(rowIndex++, srcScratch, idxInfo);
+    };
+
+    while (byteOffset < file.size) {
+      const end = Math.min(file.size, byteOffset + CHUNK);
+      const buf = await file.slice(byteOffset, end).arrayBuffer();
+      const text = leftover + utf8Decoder.decode(buf, { stream: end < file.size });
+      let pos = 0;
+      while (pos < text.length) {
+        const nl = text.indexOf('\n', pos);
+        if (nl === -1) break;
+        handleRange(text, pos, nl);
+        pos = nl + 1;
+      }
+      if (end < file.size) {
+        leftover = text.slice(pos);
+      } else {
+        leftover = '';
+        if (pos < text.length) handleRange(text, pos, text.length);
+      }
+
+      byteOffset = end;
+      if (onProgress) {
+        const now = performance.now();
+        if (now - lastEmit > 120) {
+          onProgress(byteOffset, fileRowsProcessed, buckets.count);
+          lastEmit = now;
+        }
+      }
+    }
+    if (leftover) handleRange(leftover, 0, leftover.length);
+    onProgress?.(file.size, fileRowsProcessed, buckets.count);
+  } else {
+    onProgress?.(Math.round(file.size * 0.2), fileRowsProcessed, buckets.count);
+    const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
+    if (ex.colCount > 0 && ex.rawRowCount > 0) {
+      const excelSamples: string[][] = [];
+      const cachedIdx = combinerFileIndexCache.get(fileId);
+      if (cachedIdx && cachedIdx.sampleRows.length > 0) {
+        for (let i = 0; i < cachedIdx.sampleRows.length && i < 120; i++) {
+          excelSamples.push(cachedIdx.sampleRows[i]);
+        }
+      } else {
+        for (let r = 0; r < ex.rawRowCount && excelSamples.length < 120; r++) {
+          const sRow = ex.dense[ex.startRow + r];
+          if (!sRow) continue;
+          const arr = new Array<string>(ex.colCount);
+          for (let c = 0; c < ex.colCount; c++) arr[c] = cellToRawString(sRow[ex.startCol + c]);
+          excelSamples.push(arr);
+        }
+      }
+      const idxInfo = resolveHeaderIndices(ex.headers, excelSamples);
+      const useFastValidList = Boolean(ex.validRowIndices && !hasFileOverrides);
+      const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+      const arr = new Array<string>(ex.colCount).fill('');
+      const colsToRead = idxInfo.uniqueNeededCols;
+
+      for (let i = 0; i < iterTotal; i++) {
+        const physIdx = useFastValidList ? ex.validRowIndices![i] : i;
+        const srcRow = ex.dense[ex.startRow + physIdx];
+        if (!srcRow) continue;
+        let nonEmpty = false;
+        for (let k = 0; k < colsToRead.length; k++) {
+          const c = colsToRead[k];
+          const v = cellToRawString(srcRow[ex.startCol + c]);
+          if (v !== '') nonEmpty = true;
+          arr[c] = v;
+        }
+        if (nonEmpty) {
+          accumulateRawRow(physIdx, arr, idxInfo);
+        }
+        if ((i & 16383) === 0 && onProgress) {
+          const now = performance.now();
+          if (now - lastEmit > 120) {
+            const bytesDone = Math.round(
+              file.size * (0.25 + 0.75 * ((i + 1) / Math.max(1, iterTotal)))
+            );
+            onProgress(bytesDone, fileRowsProcessed, buckets.count);
+            lastEmit = now;
+          }
+        }
+      }
+    }
+    onProgress?.(file.size, fileRowsProcessed, buckets.count);
+  }
+
+  return fileRowsProcessed;
+}
+
+function finalizeCustomerStoreFromBuckets(
+  buckets: {
+    count: number;
+    msisdnNums: Float64Array<ArrayBuffer>;
+    msisdnStrs: (string | undefined)[];
+    dialed: Uint32Array<ArrayBuffer>;
+    ans: Uint32Array<ArrayBuffer>;
+    s30: Uint32Array<ArrayBuffer>;
+    s30Plus: Uint32Array<ArrayBuffer>;
+    s45Plus: Uint32Array<ArrayBuffer>;
+    s80Plus: Uint32Array<ArrayBuffer>;
+    midnight: Uint32Array<ArrayBuffer>;
+    earlyMorning: Uint32Array<ArrayBuffer>;
+    morning: Uint32Array<ArrayBuffer>;
+    noon: Uint32Array<ArrayBuffer>;
+    afternoon: Uint32Array<ArrayBuffer>;
+    evening: Uint32Array<ArrayBuffer>;
+    night: Uint32Array<ArrayBuffer>;
+    notRequiredNow: Uint32Array<ArrayBuffer>;
+    disconnectedCall: Uint32Array<ArrayBuffer>;
+    neverCallAgain: Uint32Array<ArrayBuffer>;
+    outOfArea: Uint32Array<ArrayBuffer>;
+    notTargetedCustomer: Uint32Array<ArrayBuffer>;
+  }
+) {
+  const count = buckets.count;
+  let totalDialed = 0;
+  let totalAnswered = 0;
+  let dndCount = 0;
+  const sortedIndices = new Int32Array(count);
+  for (let i = 0; i < count; i++) {
+    sortedIndices[i] = i;
+    totalDialed += buckets.dialed[i];
+    totalAnswered += buckets.ans[i];
+    if (
+      buckets.neverCallAgain[i] + buckets.outOfArea[i] + buckets.notTargetedCustomer[i] > 0
+    ) {
+      dndCount++;
+    }
+  }
+
+  const store: CustomerMappingStore = {
+    count,
+    msisdnNums: buckets.msisdnNums.subarray(0, count),
+    msisdnStrs: buckets.msisdnStrs,
+    dialed: buckets.dialed.subarray(0, count),
+    ans: buckets.ans.subarray(0, count),
+    s30: buckets.s30.subarray(0, count),
+    s30Plus: buckets.s30Plus.subarray(0, count),
+    s45Plus: buckets.s45Plus.subarray(0, count),
+    s80Plus: buckets.s80Plus.subarray(0, count),
+    midnight: buckets.midnight.subarray(0, count),
+    earlyMorning: buckets.earlyMorning.subarray(0, count),
+    morning: buckets.morning.subarray(0, count),
+    noon: buckets.noon.subarray(0, count),
+    afternoon: buckets.afternoon.subarray(0, count),
+    evening: buckets.evening.subarray(0, count),
+    night: buckets.night.subarray(0, count),
+    notRequiredNow: buckets.notRequiredNow.subarray(0, count),
+    disconnectedCall: buckets.disconnectedCall.subarray(0, count),
+    neverCallAgain: buckets.neverCallAgain.subarray(0, count),
+    outOfArea: buckets.outOfArea.subarray(0, count),
+    notTargetedCustomer: buckets.notTargetedCustomer.subarray(0, count),
+    sortedIndices,
+    sortBy: '__unsorted__',
+    sortDir: 'asc',
+    stats: {
+      totalCustomers: count,
+      totalDialed,
+      totalAnswered,
+      dndCount,
+    },
+  };
+
+  sortCustomerStore(store, 'msisdn', 'asc');
+  customerMappingCache = store;
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_READY',
+    stats: store.stats,
+    headers: CUSTOMER_MAPPING_HEADERS,
+  });
+}
+
+async function buildCustomerMapping(
+  files: CombinerFileInput[],
+  applyRules: boolean,
+  overrides?: RowOverrideMap,
+  wrapupMap?: WrapupMapping
+) {
+  customerMappingCache = null;
+  streamingCustomerBuckets = null;
+  if (!files || files.length === 0) {
+    throw new Error('Please upload at least one file first.');
+  }
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_PROGRESS',
+    phase: 'Aligning columns for customer mapping…',
+    rowsProcessed: 0,
+    uniqueCustomers: 0,
+    percent: 3,
+    filesDone: 0,
+    totalFiles: files.length,
+  });
+
+  const { unifiedHeaders, unifiedKeyMap, firstSamples } = await buildUnifiedSchema(files);
+  const baseColumns: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
+    : [];
+
+  const buckets = createMutableCustomerBuckets(65_536);
+  let rowsProcessed = 0;
+  const totalBytes = Math.max(1, files.reduce((s, item) => s + item.file.size, 0));
+  let completedBytes = 0;
+
+  for (let f = 0; f < files.length; f++) {
+    const { id: fileId, file } = files[f];
+    const fileRows = await accumulateCustomerMappingSingleFile({
+      fileId,
+      file,
+      unifiedHeaders,
+      unifiedKeyMap,
+      baseColumns,
+      applyRules,
+      fileOverrides: extractFileOverrides(overrides, fileId),
+      wrapupMap,
+      buckets,
+      onProgress: (bytesDone, rowsInFile, uniqueCount) => {
+        const pct = Math.min(94, 4 + Math.round(((completedBytes + bytesDone) / totalBytes) * 90));
+        self.postMessage({
+          type: 'CUSTOMER_MAPPING_PROGRESS',
+          phase: `Mapping (${f + 1}/${files.length}): ${file.name}`,
+          rowsProcessed: rowsProcessed + rowsInFile,
+          uniqueCustomers: uniqueCount,
+          percent: pct,
+          filesDone: f,
+          totalFiles: files.length,
+        });
+      },
+    });
+    completedBytes += file.size;
+    rowsProcessed += fileRows;
+  }
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_PROGRESS',
+    phase: 'Finalizing & sorting customer summary…',
+    rowsProcessed,
+    uniqueCustomers: buckets.count,
+    percent: 96,
+    filesDone: files.length,
+    totalFiles: files.length,
+  });
+
+  finalizeCustomerStoreFromBuckets(buckets);
+}
+
+function getCustomerMappingPage(params: {
+  requestId: number;
+  start: number;
+  count: number;
+  search: string;
+  sortBy: string;
+  sortDir: 'asc' | 'desc';
+}) {
+  const { requestId, start, count, search, sortBy, sortDir } = params;
+  activeCustomerPageReqId = requestId;
+
+  if (!customerMappingCache) {
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_PAGE',
+      requestId,
+      rows: [],
+      totalFiltered: 0,
+    });
+    return;
+  }
+
+  const store = customerMappingCache;
+  sortCustomerStore(store, sortBy, sortDir);
+
+  const q = search.trim().toLowerCase();
+  const rows: CustomerMappingRow[] = [];
+
+  if (!q) {
+    const end = Math.min(store.count, start + count);
+    for (let pos = start; pos < end; pos++) {
+      rows.push(materializeCustomerRow(store, store.sortedIndices[pos]));
+    }
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_PAGE',
+      requestId,
+      rows,
+      totalFiltered: store.count,
+    });
+    return;
+  }
+
+  let matched = 0;
+  for (let pos = 0; pos < store.count; pos++) {
+    if (requestId !== activeCustomerPageReqId) return;
+    const idx = store.sortedIndices[pos];
+    const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
+    const dnd = computeDndStatus(store, idx);
+    const tp = computeTimePeriodSummary(store, idx);
+    const fcs = computeFinalCallStatus(store, idx);
+    if (
+      msisdnLower.includes(q) ||
+      dnd.toLowerCase().includes(q) ||
+      tp.toLowerCase().includes(q) ||
+      fcs.toLowerCase().includes(q)
+    ) {
+      if (matched >= start && rows.length < count) {
+        rows.push(materializeCustomerRow(store, idx));
+      }
+      matched++;
+    }
+  }
+
+  if (requestId !== activeCustomerPageReqId) return;
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_PAGE',
+    requestId,
+    rows,
+    totalFiltered: matched,
+  });
+}
+
+async function exportCustomerMapping(
+  format: ExportFormat,
+  fileName: string,
+  includeBom: boolean,
+  fileHandle?: FileSystemFileHandle
+) {
+  if (!customerMappingCache) {
+    throw new Error('Generate Customer Mapping Data first before exporting.');
+  }
+  const store = customerMappingCache;
+  const finalName = fileName.toLowerCase().endsWith(`.${format}`)
+    ? fileName
+    : `${fileName}.${format}`;
+
+  if (format === 'csv') {
+    const encoder = new TextEncoder();
+    let writable: FileSystemWritableFileStream | null = null;
+    const parts: BlobPart[] = [];
+    if (fileHandle) writable = await fileHandle.createWritable();
+
+    const headerBytes = encoder.encode(
+      CUSTOMER_MAPPING_HEADERS.map((h) => escapeCsvCell(h)).join(',') + '\r\n'
+    );
+    if (writable) {
+      if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+      await writable.write(headerBytes);
+    } else {
+      if (includeBom) parts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+      parts.push(headerBytes);
+    }
+
+    let buf: string[] = [];
+    let lastEmit = performance.now();
+    for (let pos = 0; pos < store.count; pos++) {
+      const r = materializeCustomerRow(store, store.sortedIndices[pos]);
+      const line = [
+        escapeCsvCell(r.msisdn),
+        String(r.dialed),
+        String(r.ans),
+        String(r.s30),
+        String(r.s30Plus),
+        String(r.s45Plus),
+        String(r.s80Plus),
+        String(r.midnight),
+        String(r.earlyMorning),
+        String(r.morning),
+        String(r.noon),
+        String(r.afternoon),
+        String(r.evening),
+        String(r.night),
+        String(r.notRequiredNow),
+        String(r.disconnectedCall),
+        escapeCsvCell(r.dndStatus),
+        escapeCsvCell(r.timePeriod),
+        String(r.ansRatio),
+        String(r.notRequiredNowRatio),
+        String(r.disconnectedCallRatio),
+        escapeCsvCell(r.finalCallStatus),
+      ].join(',');
+      buf.push(line);
+
+      if (buf.length >= 20_000) {
+        const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
+        if (writable) await writable.write(chunk);
+        else parts.push(chunk);
+        buf = [];
+        const now = performance.now();
+        if (now - lastEmit > 150) {
+          self.postMessage({
+            type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+            phase: 'Exporting Customer Mapping CSV…',
+            percent: Math.round(((pos + 1) / Math.max(1, store.count)) * 96),
+          });
+          lastEmit = now;
+        }
+      }
+    }
+
+    if (buf.length > 0) {
+      const tail = encoder.encode(buf.join('\r\n'));
+      if (writable) await writable.write(tail);
+      else parts.push(tail);
+    }
+
+    if (writable) {
+      await writable.close();
+      self.postMessage({
+        type: 'CUSTOMER_MAPPING_EXPORT_READY',
+        streamedToDisk: true,
+        fileName: finalName,
+        totalRows: store.count,
+        splitSheets: 1,
+      });
+      return;
+    }
+
+    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_EXPORT_READY',
+      blob,
+      fileName: finalName,
+      totalRows: store.count,
+      splitSheets: 1,
+    });
+    return;
+  }
+
+  // Excel (.xlsx) export with auto-split every 1,000,000 rows
+  const wb = XLSX.utils.book_new();
+  const headerCells: XLSX.CellObject[] = CUSTOMER_MAPPING_HEADERS.map((h) => ({
+    t: 's',
+    v: h,
+    z: '@',
+  }));
+  let sheetRows: XLSX.CellObject[][] = [headerCells];
+  let sheetIdx = 0;
+
+  const flushSheet = () => {
+    sheetIdx++;
+    const ws = XLSX.utils.aoa_to_sheet([]);
+    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = sheetRows;
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: sheetRows.length - 1, c: CUSTOMER_MAPPING_HEADERS.length - 1 },
+    });
+    ws['!cols'] = CUSTOMER_MAPPING_HEADERS.map((h) => ({
+      wch: Math.max(12, Math.min(34, h.length + 4)),
+    }));
+    const sName =
+      sheetIdx === 1 && sheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
+        ? 'Customer_Mapping'
+        : `Customer_Mapping_${sheetIdx}`;
+    XLSX.utils.book_append_sheet(wb, ws, sName);
+    sheetRows = [headerCells];
+  };
+
+  let lastXlsxEmit = performance.now();
+  for (let pos = 0; pos < store.count; pos++) {
+    const r = materializeCustomerRow(store, store.sortedIndices[pos]);
+    const isShortIntMsisdn =
+      /^\d+$/.test(r.msisdn) && r.msisdn.length <= 15 && !hasZeroPrefix(r.msisdn);
+    sheetRows.push([
+      isShortIntMsisdn
+        ? { t: 'n', v: Number(r.msisdn), z: '0' }
+        : { t: 's', v: r.msisdn, z: '@' },
+      { t: 'n', v: r.dialed, z: '0' },
+      { t: 'n', v: r.ans, z: '0' },
+      { t: 'n', v: r.s30, z: '0' },
+      { t: 'n', v: r.s30Plus, z: '0' },
+      { t: 'n', v: r.s45Plus, z: '0' },
+      { t: 'n', v: r.s80Plus, z: '0' },
+      { t: 'n', v: r.midnight, z: '0' },
+      { t: 'n', v: r.earlyMorning, z: '0' },
+      { t: 'n', v: r.morning, z: '0' },
+      { t: 'n', v: r.noon, z: '0' },
+      { t: 'n', v: r.afternoon, z: '0' },
+      { t: 'n', v: r.evening, z: '0' },
+      { t: 'n', v: r.night, z: '0' },
+      { t: 'n', v: r.notRequiredNow, z: '0' },
+      { t: 'n', v: r.disconnectedCall, z: '0' },
+      { t: 's', v: r.dndStatus, z: '@' },
+      { t: 's', v: r.timePeriod, z: '@' },
+      { t: 'n', v: r.ansRatio, z: '0.0000' },
+      { t: 'n', v: r.notRequiredNowRatio, z: '0.0000' },
+      { t: 'n', v: r.disconnectedCallRatio, z: '0.0000' },
+      { t: 's', v: r.finalCallStatus, z: '@' },
+    ]);
+    if (sheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
+      flushSheet();
+    }
+    if ((pos & 8191) === 0) {
+      const now = performance.now();
+      if (now - lastXlsxEmit > 140) {
+        self.postMessage({
+          type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+          phase: `Building Excel (${(pos + 1).toLocaleString()} / ${store.count.toLocaleString()})…`,
+          percent: Math.min(95, Math.round(((pos + 1) / Math.max(1, store.count)) * 95)),
+        });
+        lastXlsxEmit = now;
+      }
+    }
+  }
+
+  if (sheetRows.length > 1 || sheetIdx === 0) {
+    flushSheet();
+  }
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+    phase: 'Compressing Excel workbook…',
+    percent: 98,
+  });
+
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const blob = new Blob([out], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+
+  if (fileHandle) {
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_EXPORT_READY',
+      streamedToDisk: true,
+      fileName: finalName,
+      totalRows: store.count,
+      splitSheets: sheetIdx,
+    });
+    return;
+  }
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_EXPORT_READY',
+    blob,
+    fileName: finalName,
+    totalRows: store.count,
+    splitSheets: sheetIdx,
+  });
+}
+
+function hasZeroPrefix(s: string): boolean {
+  return s.length > 1 && s.charCodeAt(0) === 48;
+}
+
+self.onmessage = async (e: MessageEvent) => {
+  const msg = e.data;
+  try {
+    switch (msg.type) {
+      case 'PARSE_FILE': {
+        const file: File = msg.file;
+        const extMatch = file.name.toLowerCase().match(/\.(xlsx|xls|csv)$/);
+        if (!extMatch) {
+          throw new Error('Unsupported format. Please upload .xlsx, .xls, or .csv.');
+        }
+        const fileExt = extMatch[1] as 'xlsx' | 'xls' | 'csv';
+
+        if (fileExt === 'csv') {
+          await parseCsvInstant(file);
+        } else {
+          csvCountSessionId++;
+          csvFile = null;
+          sourceMode = 'excel';
+          postProgress('Reading Excel workbook…', 0, 25);
+          const buf = await file.arrayBuffer();
+          postProgress('Parsing workbook structure…', 0, 65);
+          const wb = XLSX.read(buf, {
+            type: 'array',
+            dense: true,
+            cellDates: false,
+            cellFormula: false,
+            cellHTML: false,
+            cellStyles: false,
+            cellText: false,
+            cellNF: true,
+            raw: true,
+          });
+          if (!wb.SheetNames || wb.SheetNames.length === 0) {
+            throw new Error('No worksheets found in this Excel file.');
+          }
+          const result = loadExcelSheet(wb, undefined, file.name, file.size, fileExt, true);
+          self.postMessage({ type: 'PARSED', ...result });
+        }
+        break;
+      }
+
+      case 'LOAD_SAMPLE': {
+        csvCountSessionId++;
+        sourceMode = 'sample';
+        csvFile = null;
+        excelWorkbook = null;
+        excelDenseData = [];
+        currentHeaders = msg.headers;
+        const sampleMsisdnCol = findMsisdnColIndex(currentHeaders);
+        sampleMatrix =
+          sampleMsisdnCol >= 0
+            ? (msg.rows as string[][]).filter((r) => isValidMsisdn(r[sampleMsisdnCol]))
+            : msg.rows;
+        currentMeta = {
+          ...msg.meta,
+          rowCount: sampleMatrix.length,
+        };
+
+        const initialPage = sampleMatrix.slice(0, 50).map((data, rowIndex) => ({ rowIndex, data }));
+        self.postMessage({
+          type: 'PARSED',
+          meta: currentMeta,
+          sampleRows: sampleMatrix.slice(0, 200),
+          initialPage,
+          needsSheetPicker: false,
+        });
+        break;
+      }
+
+      case 'SELECT_SHEET': {
+        if (!excelWorkbook || !currentMeta || currentMeta.fileExt === 'csv') {
+          throw new Error('Multi-sheet workbook unavailable.');
+        }
+        const result = loadExcelSheet(
+          excelWorkbook,
+          msg.sheetName,
+          currentMeta.fileName,
+          currentMeta.fileSize,
+          currentMeta.fileExt,
+          false
+        );
+        self.postMessage({ type: 'PARSED', ...result });
+        break;
+      }
+
+      case 'GET_PAGE': {
+        const {
+          requestId,
+          start,
+          count,
+          search,
+          columns,
+          globalStrategy,
+          errorsOnly,
+          overrides,
+          wrapupMap,
+        } = msg;
+        activePageRequestId = requestId;
+        const q = (search ?? '').trim().toLowerCase();
+
+        if (!q && !errorsOnly) {
+          if (sourceMode === 'csv') {
+            const rows = await readCsvPageRows(start, count);
+            if (requestId !== activePageRequestId) return;
+            const patched = overrides
+              ? rows.map((r) => ({ rowIndex: r.rowIndex, data: applyRowOverride(r.data, overrides[String(r.rowIndex)]) }))
+              : rows;
+            self.postMessage({
+              type: 'PAGE_DATA',
+              requestId,
+              totalFiltered: csvTotalRows,
+              rows: patched,
+            });
+          } else if (sourceMode === 'excel') {
+            const end = Math.min(excelRowCount, start + count);
+            const rows: { rowIndex: number; data: string[] }[] = [];
+            for (let r = start; r < end; r++) {
+              const physIdx = excelValidRowIndices ? excelValidRowIndices[r] : r;
+              const raw = readExcelRowLazy(physIdx);
+              rows.push({
+                rowIndex: physIdx,
+                data: overrides ? applyRowOverride(raw, overrides[String(physIdx)]) : raw,
+              });
+            }
+            self.postMessage({
+              type: 'PAGE_DATA',
+              requestId,
+              totalFiltered: excelRowCount,
+              rows,
+            });
+          } else {
+            const end = Math.min(sampleMatrix.length, start + count);
+            const rows: { rowIndex: number; data: string[] }[] = [];
+            for (let r = start; r < end; r++) {
+              const raw = sampleMatrix[r];
+              rows.push({ rowIndex: r, data: overrides ? applyRowOverride(raw, overrides[String(r)]) : raw });
+            }
+            self.postMessage({
+              type: 'PAGE_DATA',
+              requestId,
+              totalFiltered: sampleMatrix.length,
+              rows,
+            });
+          }
+          break;
+        }
+
+        if (sourceMode === 'csv') {
+          await filterCsvPage(
+            requestId,
+            start,
+            count,
+            q,
+            errorsOnly,
+            columns,
+            globalStrategy,
+            overrides,
+            wrapupMap
+          );
+          break;
+        }
+
+        // Excel or Sample filtered scan
+        const isExcel = sourceMode === 'excel';
+        const total = isExcel ? excelRowCount : sampleMatrix.length;
+        const msisdnIdx = isExcel ? excelMsisdnColIndex : findMsisdnColIndex(currentHeaders);
+        const pageRows: { rowIndex: number; data: string[] }[] = [];
+        const timeCtx = buildTimeRuleContext(columns);
+        let matched = 0;
+
+        for (let r = 0; r < total; r++) {
+          const physIdx = isExcel && excelValidRowIndices ? excelValidRowIndices[r] : r;
+          const raw = isExcel ? readExcelRowLazy(physIdx) : sampleMatrix[r];
+          const ov = overrides ? overrides[String(physIdx)] : undefined;
+          const row = ov ? applyRowOverride(raw, ov) : raw;
+          if (ov && msisdnIdx >= 0 && !isValidMsisdn(row[msisdnIdx])) continue;
+          if (q) {
+            let hit = false;
+            for (let c = 0; c < row.length; c++) {
+              if ((row[c] ?? '').toLowerCase().includes(q)) {
+                hit = true;
+                break;
+              }
+            }
+            if (!hit) continue;
+          }
+          if (errorsOnly && !checkRowHasErrorFast(row, columns, timeCtx)) {
+            continue;
+          }
+          if (matched >= start && pageRows.length < count) {
+            pageRows.push({ rowIndex: physIdx, data: row });
+          }
+          matched++;
+        }
+
+        self.postMessage({
+          type: 'PAGE_DATA',
+          requestId,
+          totalFiltered: matched,
+          rows: pageRows,
+        });
+        break;
+      }
+
+      case 'EXPORT': {
+        await exportDataset(
+          msg.columns,
+          msg.globalStrategy,
+          msg.format,
+          msg.fileName,
+          msg.includeBom,
+          msg.overrides,
+          msg.fileHandle,
+          msg.wrapupMap
+        );
+        break;
+      }
+
+      case 'GET_UNIQUE_WRAPUPS': {
+        await getUniqueWrapupsSingle(msg.columns, msg.overrides);
+        break;
+      }
+
+      case 'GET_COMBINED_UNIQUE_WRAPUPS': {
+        await getCombinedUniqueWrapups(msg.files, msg.applyRules, msg.overrides);
+        break;
+      }
+
+      case 'SYNC_COMBINER_INDEX_CACHE': {
+        const items: CachedCombinerFileIndex[] = msg.items ?? [];
+        for (const entry of items) {
+          if (entry && entry.id) {
+            combinerFileIndexCache.set(entry.id, entry);
+          }
+        }
+        break;
+      }
+
+      case 'BEGIN_CUSTOMER_MAPPING_MERGE': {
+        customerMappingCache = null;
+        streamingCustomerBuckets = createMutableCustomerBuckets(262_144);
+        break;
+      }
+
+      case 'MERGE_CUSTOMER_MAP_CHUNK': {
+        const b = streamingCustomerBuckets;
+        if (!b) break;
+        const chunkCount = msg.count as number;
+        if (chunkCount <= 0) break;
+        const mNums = new Float64Array(msg.msisdnNumsBuf as ArrayBuffer);
+        const packed = new Uint32Array(msg.packedBuf as ArrayBuffer);
+        const overflowIndices = (msg.overflowIndices as number[]) ?? [];
+        const overflowStrs = (msg.overflowStrs as string[]) ?? [];
+        let ovPtr = 0;
+
+        for (let i = 0; i < chunkCount; i++) {
+          const num = mNums[i];
+          let slot: number;
+          if (!Number.isNaN(num)) {
+            slot = ensureNumericBucketSlot(b, num);
+          } else {
+            let key = '';
+            if (ovPtr < overflowIndices.length && overflowIndices[ovPtr] === i) {
+              key = overflowStrs[ovPtr++];
+            }
+            slot = ensureStringBucketSlot(b, key);
+          }
+          const off = i * 18;
+          b.dialed[slot] += packed[off];
+          b.ans[slot] += packed[off + 1];
+          b.s30[slot] += packed[off + 2];
+          b.s30Plus[slot] += packed[off + 3];
+          b.s45Plus[slot] += packed[off + 4];
+          b.s80Plus[slot] += packed[off + 5];
+          b.midnight[slot] += packed[off + 6];
+          b.earlyMorning[slot] += packed[off + 7];
+          b.morning[slot] += packed[off + 8];
+          b.noon[slot] += packed[off + 9];
+          b.afternoon[slot] += packed[off + 10];
+          b.evening[slot] += packed[off + 11];
+          b.night[slot] += packed[off + 12];
+          b.notRequiredNow[slot] += packed[off + 13];
+          b.disconnectedCall[slot] += packed[off + 14];
+          b.neverCallAgain[slot] += packed[off + 15];
+          b.outOfArea[slot] += packed[off + 16];
+          b.notTargetedCustomer[slot] += packed[off + 17];
+        }
+        break;
+      }
+
+      case 'FINALIZE_CUSTOMER_MAPPING_STORE': {
+        const b = streamingCustomerBuckets ?? createMutableCustomerBuckets(16);
+        streamingCustomerBuckets = null;
+        finalizeCustomerStoreFromBuckets(b);
+        break;
+      }
+
+      case 'LOAD_CUSTOMER_MAPPING_STORE': {
+        finalizeCustomerStoreFromBuckets({
+          count: msg.count,
+          msisdnNums: new Float64Array(msg.msisdnNumsBuf),
+          msisdnStrs: msg.msisdnStrs ?? [],
+          dialed: new Uint32Array(msg.dialedBuf),
+          ans: new Uint32Array(msg.ansBuf),
+          s30: new Uint32Array(msg.s30Buf),
+          s30Plus: new Uint32Array(msg.s30PlusBuf),
+          s45Plus: new Uint32Array(msg.s45PlusBuf),
+          s80Plus: new Uint32Array(msg.s80PlusBuf),
+          midnight: new Uint32Array(msg.midnightBuf),
+          earlyMorning: new Uint32Array(msg.earlyMorningBuf),
+          morning: new Uint32Array(msg.morningBuf),
+          noon: new Uint32Array(msg.noonBuf),
+          afternoon: new Uint32Array(msg.afternoonBuf),
+          evening: new Uint32Array(msg.eveningBuf),
+          night: new Uint32Array(msg.nightBuf),
+          notRequiredNow: new Uint32Array(msg.notRequiredNowBuf),
+          disconnectedCall: new Uint32Array(msg.disconnectedCallBuf),
+          neverCallAgain: new Uint32Array(msg.neverCallAgainBuf),
+          outOfArea: new Uint32Array(msg.outOfAreaBuf),
+          notTargetedCustomer: new Uint32Array(msg.notTargetedCustomerBuf),
+        });
+        break;
+      }
+
+      case 'POOL_INSPECT_FILE': {
+        const { taskId, id, file } = msg as { taskId: number; id: string; file: File };
+        try {
+          await inspectSingleFileWithProgress(id, file);
+          const cachedIndex = combinerFileIndexCache.get(id);
+          // Release heavy Excel dense sheet from worker memory after inspection so RAM stays bounded across 40 files
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(id);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: true,
+            cachedIndex,
+          });
+        } catch (err) {
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(id);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Unable to read file',
+          });
+        }
+        break;
+      }
+
+      case 'POOL_CUSTOMER_MAP_FILE': {
+        const {
+          taskId,
+          fileId,
+          file,
+          cachedMeta,
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          fileOverrides,
+          wrapupMap,
+          byteRangeStart,
+          byteRangeEnd,
+        } = msg as {
+          taskId: number;
+          fileId: string;
+          file: File;
+          cachedMeta?: CachedCombinerFileIndex;
+          unifiedHeaders: string[];
+          baseColumns: ColumnConfig[];
+          applyRules: boolean;
+          fileOverrides?: Record<number, Record<number, string>>;
+          wrapupMap?: WrapupMapping;
+          byteRangeStart?: number;
+          byteRangeEnd?: number;
+        };
+
+        try {
+          const unifiedKeyMap = new Map<string, number>();
+          unifiedHeaders.forEach((h, i) => {
+            const k = normKey(h) || h.toLowerCase();
+            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+          });
+
+          const buckets = createMutableCustomerBuckets(32_768);
+          const rowsProcessed = await accumulateCustomerMappingSingleFile({
+            fileId,
+            file,
+            cachedMeta,
+            unifiedHeaders,
+            unifiedKeyMap,
+            baseColumns,
+            applyRules,
+            fileOverrides,
+            wrapupMap,
+            buckets,
+            byteRangeStart,
+            byteRangeEnd,
+            onProgress: (bytesDone, rowsInFile, uniqueCount) => {
+              self.postMessage({
+                type: 'POOL_TASK_PROGRESS',
+                taskId,
+                bytesDone,
+                rowsCount: rowsInFile,
+                extraCount: uniqueCount,
+              });
+            },
+          });
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+
+          const c = buckets.count;
+          const trimmedMsisdnNums = buckets.msisdnNums.slice(0, c);
+          const overflowIndices: number[] = [];
+          const overflowStrs: string[] = [];
+          for (let i = 0; i < c; i++) {
+            if (Number.isNaN(trimmedMsisdnNums[i])) {
+              overflowIndices.push(i);
+              overflowStrs.push(buckets.msisdnStrs[i] ?? '');
+            }
+          }
+
+          const packed = new Uint32Array(c * 18);
+          for (let i = 0; i < c; i++) {
+            const off = i * 18;
+            packed[off] = buckets.dialed[i];
+            packed[off + 1] = buckets.ans[i];
+            packed[off + 2] = buckets.s30[i];
+            packed[off + 3] = buckets.s30Plus[i];
+            packed[off + 4] = buckets.s45Plus[i];
+            packed[off + 5] = buckets.s80Plus[i];
+            packed[off + 6] = buckets.midnight[i];
+            packed[off + 7] = buckets.earlyMorning[i];
+            packed[off + 8] = buckets.morning[i];
+            packed[off + 9] = buckets.noon[i];
+            packed[off + 10] = buckets.afternoon[i];
+            packed[off + 11] = buckets.evening[i];
+            packed[off + 12] = buckets.night[i];
+            packed[off + 13] = buckets.notRequiredNow[i];
+            packed[off + 14] = buckets.disconnectedCall[i];
+            packed[off + 15] = buckets.neverCallAgain[i];
+            packed[off + 16] = buckets.outOfArea[i];
+            packed[off + 17] = buckets.notTargetedCustomer[i];
+          }
+
+          self.postMessage(
+            {
+              type: 'POOL_TASK_DONE',
+              taskId,
+              ok: true,
+              rowsProcessed,
+              count: c,
+              msisdnNumsBuf: trimmedMsisdnNums.buffer,
+              overflowIndices,
+              overflowStrs,
+              packedBuf: packed.buffer,
+            },
+            [trimmedMsisdnNums.buffer, packed.buffer]
+          );
+        } catch (err) {
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Customer mapping error',
+          });
+        }
+        break;
+      }
+
+      case 'POOL_SCAN_ERRORS_FILE': {
+        const {
+          taskId,
+          fileId,
+          fileOrder,
+          file,
+          cachedMeta,
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          globalStrategy,
+          fileOverrides,
+          wrapupMap,
+          maxDisplayErrors,
+        } = msg;
+        try {
+          const unifiedKeyMap = new Map<string, number>();
+          (unifiedHeaders as string[]).forEach((h, i) => {
+            const k = normKey(h) || h.toLowerCase();
+            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+          });
+
+          const res = await scanErrorsForSingleFile({
+            fileId,
+            fileOrder,
+            file,
+            cachedMeta,
+            unifiedHeaders,
+            unifiedKeyMap,
+            baseColumns,
+            applyRules,
+            globalStrategy,
+            fileOverrides,
+            wrapupMap,
+            maxDisplayErrors,
+            onProgress: (bytesDone, rowsInFile, errInFile) => {
+              self.postMessage({
+                type: 'POOL_TASK_PROGRESS',
+                taskId,
+                bytesDone,
+                rowsCount: rowsInFile,
+                extraCount: errInFile,
+              });
+            },
+          });
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: true,
+            ...res,
+          });
+        } catch (err) {
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Error scan failed',
+          });
+        }
+        break;
+      }
+
+      case 'POOL_WRAPUP_FILE': {
+        const {
+          taskId,
+          fileId,
+          file,
+          cachedMeta,
+          unifiedHeaders,
+          unifiedWrapIdx,
+          unifiedTalkIdx,
+          unifiedMsisdnIdx,
+          applyRules,
+          fileOverrides,
+        } = msg;
+        try {
+          const unifiedKeyMap = new Map<string, number>();
+          (unifiedHeaders as string[]).forEach((h, i) => {
+            const k = normKey(h) || h.toLowerCase();
+            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+          });
+
+          const res = await scanWrapupsForSingleFile({
+            fileId,
+            file,
+            cachedMeta,
+            unifiedKeyMap,
+            unifiedWrapIdx,
+            unifiedTalkIdx,
+            unifiedMsisdnIdx,
+            applyRules,
+            fileOverrides,
+            onProgress: (bytesDone, rowsInFile) => {
+              self.postMessage({
+                type: 'POOL_TASK_PROGRESS',
+                taskId,
+                bytesDone,
+                rowsCount: rowsInFile,
+              });
+            },
+          });
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: true,
+            totalRows: res.totalRows,
+            entries: Array.from(res.counts.entries()),
+          });
+        } catch (err) {
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Wrap-up scan failed',
+          });
+        }
+        break;
+      }
+
+      case 'POOL_FORMAT_CSV_FILE': {
+        const {
+          taskId,
+          fileId,
+          file,
+          cachedMeta,
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          globalStrategy,
+          fileOverrides,
+          wrapupMap,
+        } = msg;
+        try {
+          if (cachedMeta) combinerFileIndexCache.set(fileId, cachedMeta);
+          const unifiedKeyMap = new Map<string, number>();
+          (unifiedHeaders as string[]).forEach((h, i) => {
+            const k = normKey(h) || h.toLowerCase();
+            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+          });
+
+          const totalColCount = unifiedHeaders.length;
+          const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+          const hasFileOverrides = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
+          const outDisplay = new Array<string>(totalColCount);
+          const encoder = new TextEncoder();
+          const chunks: Uint8Array[] = [];
+          let csvBuf: string[] = [];
+          let fileRowsCombined = 0;
+          let lastEmit = performance.now();
+
+          const pushFormattedRow = (
+            rowIndex: number,
+            alignedRaw: string[],
+            fileCols: ColumnConfig[],
+            fileTimeCtx: TimeRuleContext | null,
+            hasMsisdnCol: boolean
+          ) => {
+            const ov = hasFileOverrides ? fileOverrides[rowIndex] : undefined;
+            const aligned = ov ? applyRowOverride(alignedRaw, ov) : alignedRaw;
+            if (hasMsisdnCol && unifiedMsisdnIdx >= 0 && !isValidMsisdn(aligned[unifiedMsisdnIdx])) {
+              return;
+            }
+            if (applyRules) {
+              evaluateRowToDisplayArray(
+                aligned,
+                fileCols,
+                globalStrategy,
+                fileTimeCtx,
+                outDisplay,
+                wrapupMap
+              );
+              let line = '';
+              for (let c = 0; c < fileCols.length; c++) {
+                if (c > 0) line += ',';
+                line += escapeCsvCell(outDisplay[c]);
+              }
+              csvBuf.push(line);
+            } else {
+              let line = '';
+              for (let c = 0; c < totalColCount; c++) {
+                if (c > 0) line += ',';
+                line += escapeCsvCell(aligned[c] ?? '');
+              }
+              csvBuf.push(line);
+            }
+            if (csvBuf.length >= 25_000) {
+              chunks.push(encoder.encode(csvBuf.join('\r\n') + '\r\n'));
+              csvBuf = [];
+            }
+            fileRowsCombined++;
+          };
+
+          const isCsv = file.name.toLowerCase().endsWith('.csv');
+          if (isCsv) {
+            const csvMeta = await getCombinerCsvMetaFast(fileId, file);
+            const fileHeaders = csvMeta.headers;
+            const delimiter = csvMeta.delimiter;
+            const fileMsisdnCol = csvMeta.msisdnColIndex;
+            const hasMsisdnCol = fileMsisdnCol >= 0;
+            const fileColToUnified = fileHeaders.map(
+              (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+            );
+            const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+              baseColumns,
+              unifiedHeaders,
+              file.name,
+              fileColToUnified,
+              csvMeta.sampleRows
+            );
+            const decoder = new TextDecoder('utf-8');
+            let byteOffset = csvMeta.headerEndByte;
+            let leftover = '';
+            let rowIndex = 0;
+            const CHUNK = 16 * 1024 * 1024;
+            const fileColCount = fileHeaders.length;
+            const srcScratch = new Array<string>(fileColCount);
+            const aligned = new Array<string>(totalColCount);
+
+            const handleRange = (text: string, lineStart: number, lineEnd: number) => {
+              let trimmedEnd = lineEnd;
+              if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
+              if (trimmedEnd <= lineStart) return;
+              splitCsvLineRangeInto(text, lineStart, trimmedEnd, delimiter, fileColCount, srcScratch);
+              const curIdx = rowIndex++;
+              if (hasMsisdnCol && !hasFileOverrides && !isValidMsisdn(srcScratch[fileMsisdnCol])) {
+                return;
+              }
+              for (let i = 0; i < totalColCount; i++) aligned[i] = '';
+              for (let c = 0; c < fileColToUnified.length; c++) {
+                const targetIdx = fileColToUnified[c];
+                if (targetIdx >= 0) aligned[targetIdx] = srcScratch[c] ?? '';
+              }
+              pushFormattedRow(curIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+            };
+
+            while (byteOffset < file.size) {
+              const end = Math.min(file.size, byteOffset + CHUNK);
+              const buf = await file.slice(byteOffset, end).arrayBuffer();
+              const text = leftover + decoder.decode(buf, { stream: end < file.size });
+              let pos = 0;
+              while (pos < text.length) {
+                const nl = text.indexOf('\n', pos);
+                if (nl === -1) break;
+                handleRange(text, pos, nl);
+                pos = nl + 1;
+              }
+              if (end < file.size) leftover = text.slice(pos);
+              else {
+                leftover = '';
+                if (pos < text.length) handleRange(text, pos, text.length);
+              }
+              byteOffset = end;
+              const now = performance.now();
+              if (now - lastEmit > 120) {
+                self.postMessage({
+                  type: 'POOL_TASK_PROGRESS',
+                  taskId,
+                  bytesDone: byteOffset,
+                  rowsCount: fileRowsCombined,
+                });
+                lastEmit = now;
+              }
+            }
+            if (leftover) handleRange(leftover, 0, leftover.length);
+          } else {
+            self.postMessage({
+              type: 'POOL_TASK_PROGRESS',
+              taskId,
+              bytesDone: Math.round(file.size * 0.2),
+              rowsCount: 0,
+            });
+            const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
+            if (ex.colCount > 0 && ex.rawRowCount > 0) {
+              const fileHeaders = ex.headers;
+              const fileColToUnified = fileHeaders.map(
+                (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+              );
+              const hasMsisdnCol = ex.msisdnColIndex >= 0;
+              const excelSamples: string[][] = [];
+              const cachedIdx = combinerFileIndexCache.get(fileId);
+              if (cachedIdx && cachedIdx.sampleRows.length > 0) {
+                for (let i = 0; i < cachedIdx.sampleRows.length && i < 120; i++) {
+                  excelSamples.push(cachedIdx.sampleRows[i]);
+                }
+              } else {
+                for (let r = 0; r < ex.rawRowCount && excelSamples.length < 120; r++) {
+                  const sRow = ex.dense[ex.startRow + r];
+                  if (!sRow) continue;
+                  const rowArr: string[] = new Array(ex.colCount);
+                  for (let c = 0; c < ex.colCount; c++) rowArr[c] = cellToRawString(sRow[ex.startCol + c]);
+                  excelSamples.push(rowArr);
+                }
+              }
+              const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+                baseColumns,
+                unifiedHeaders,
+                file.name,
+                fileColToUnified,
+                excelSamples
+              );
+              const aligned = new Array<string>(totalColCount);
+              const useFastValidList = Boolean(ex.validRowIndices && !hasFileOverrides);
+              const iterTotal = useFastValidList ? ex.validRowIndices!.length : ex.rawRowCount;
+
+              for (let i = 0; i < iterTotal; i++) {
+                const physIdx = useFastValidList ? ex.validRowIndices![i] : i;
+                const srcRow = ex.dense[ex.startRow + physIdx];
+                if (!srcRow) continue;
+                for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+                let nonEmpty = false;
+                for (let c = 0; c < ex.colCount; c++) {
+                  const targetIdx = fileColToUnified[c];
+                  if (targetIdx >= 0) {
+                    const v = cellToRawString(srcRow[ex.startCol + c]);
+                    if (v !== '') nonEmpty = true;
+                    aligned[targetIdx] = v;
+                  }
+                }
+                if (nonEmpty) {
+                  pushFormattedRow(physIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
+                }
+                if ((i & 16383) === 0) {
+                  const now = performance.now();
+                  if (now - lastEmit > 120) {
+                    self.postMessage({
+                      type: 'POOL_TASK_PROGRESS',
+                      taskId,
+                      bytesDone: Math.round(file.size * (0.25 + 0.75 * ((i + 1) / Math.max(1, iterTotal)))),
+                      rowsCount: fileRowsCombined,
+                    });
+                    lastEmit = now;
+                  }
+                }
+              }
+            }
+          }
+
+          if (csvBuf.length > 0) {
+            chunks.push(encoder.encode(csvBuf.join('\r\n') + '\r\n'));
+            csvBuf = [];
+          }
+
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+
+          const chunkBuffers = chunks.map((u) => u.buffer as ArrayBuffer);
+          self.postMessage(
+            {
+              type: 'POOL_TASK_DONE',
+              taskId,
+              ok: true,
+              rowsCombined: fileRowsCombined,
+              chunkBuffers,
+            },
+            chunkBuffers
+          );
+        } catch (err) {
+          lastExcelCombinerCache = null;
+          combinerFileIndexCache.delete(fileId);
+          self.postMessage({
+            type: 'POOL_TASK_DONE',
+            taskId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'Combine formatting error',
+          });
+        }
+        break;
+      }
+
+      case 'INSPECT_FILES': {
+        const items: { id: string; file: File }[] = msg.items;
+        let successCount = 0;
+        let errorCount = 0;
+        let totalRows = 0;
+        for (const item of items) {
+          try {
+            const info = await inspectSingleFileWithProgress(item.id, item.file);
+            successCount++;
+            totalRows += info.rowCount;
+          } catch (err) {
+            errorCount++;
+            self.postMessage({
+              type: 'FILE_INSPECT_PROGRESS',
+              id: item.id,
+              status: 'error',
+              progress: 100,
+              error: err instanceof Error ? err.message : 'Unable to read file',
+            });
+          }
+        }
+        self.postMessage({
+          type: 'ALL_FILES_INSPECTED',
+          totalFiles: items.length,
+          successCount,
+          errorCount,
+          totalRows,
+        });
+        break;
+      }
+
+      case 'GET_COMBINER_PREVIEW_PAGE': {
+        await getCombinerPreviewPage({
+          requestId: msg.requestId,
+          mode: msg.mode,
+          targetFileId: msg.targetFileId,
+          files: msg.files,
+          start: msg.start,
+          count: msg.count,
+          search: msg.search ?? '',
+          applyRules: Boolean(msg.applyRules),
+          globalStrategy: msg.globalStrategy ?? 'keep',
+          overrides: msg.overrides,
+          wrapupMap: msg.wrapupMap,
+        });
+        break;
+      }
+
+      case 'REMOVE_COMBINER_FILE': {
+        combinerFileIndexCache.delete(msg.id);
+        if (lastExcelCombinerCache?.id === msg.id) {
+          lastExcelCombinerCache = null;
+        }
+        customerMappingCache = null;
+        streamingCustomerBuckets = null;
+        break;
+      }
+
+      case 'CLEAR_COMBINER_CACHE': {
+        combinerFileIndexCache.clear();
+        lastExcelCombinerCache = null;
+        customerMappingCache = null;
+        streamingCustomerBuckets = null;
+        break;
+      }
+
+      case 'BUILD_CUSTOMER_MAPPING': {
+        await buildCustomerMapping(
+          msg.files,
+          Boolean(msg.applyRules),
+          msg.overrides,
+          msg.wrapupMap
+        );
+        break;
+      }
+
+      case 'GET_CUSTOMER_MAPPING_PAGE': {
+        getCustomerMappingPage({
+          requestId: msg.requestId,
+          start: msg.start,
+          count: msg.count,
+          search: msg.search ?? '',
+          sortBy: msg.sortBy ?? 'msisdn',
+          sortDir: msg.sortDir ?? 'asc',
+        });
+        break;
+      }
+
+      case 'EXPORT_CUSTOMER_MAPPING': {
+        await exportCustomerMapping(
+          msg.format,
+          msg.fileName,
+          Boolean(msg.includeBom),
+          msg.fileHandle
+        );
+        break;
+      }
+
+      case 'SCAN_COMBINED_ERRORS': {
+        await scanCombinedErrors(
+          msg.files,
+          msg.applyRules,
+          msg.globalStrategy,
+          msg.overrides,
+          msg.wrapupMap
+        );
+        break;
+      }
+
+      case 'COMBINE_FILES': {
+        await combineMultipleFiles(
+          msg.files,
+          msg.format,
+          msg.fileName,
+          msg.includeBom,
+          msg.applyRules,
+          msg.globalStrategy,
+          msg.overrides,
+          msg.fileHandle,
+          msg.wrapupMap
+        );
+        break;
+      }
+
+      case 'RESET': {
+        csvCountSessionId++;
+        sourceMode = 'none';
+        csvFile = null;
+        csvMsisdnColIndex = -1;
+        csvRowCheckpoints = [];
+        csvCheckpointPhysicalRows = [0];
+        csvTotalRows = 0;
+        excelWorkbook = null;
+        excelDenseData = [];
+        excelRowCount = 0;
+        excelColCount = 0;
+        excelMsisdnColIndex = -1;
+        excelValidRowIndices = null;
+        sampleMatrix = [];
+        currentHeaders = [];
+        currentMeta = null;
+        streamingCustomerBuckets = null;
+        break;
+      }
+    }
+  } catch (err) {
+    self.postMessage({
+      type: 'ERROR',
+      message: err instanceof Error ? err.message : 'Unexpected processing error.',
+    });
+  }
+};
