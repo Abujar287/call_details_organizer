@@ -39,7 +39,7 @@ import {
   validateFileAgainstStandardSchema,
   type PreparedExcelColumnMeta,
 } from '../utils/typeEngine';
-import { FastXlsxWriter } from '../utils/fastXlsx';
+import { FastXlsxWriter, estimateHeaderColWidth } from '../utils/fastXlsx';
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
@@ -119,6 +119,7 @@ let sampleMatrix: string[][] = [];
 
 let activePageRequestId = 0;
 let activeCombinerPreviewReqId = 0;
+let activeSingleErrorScanId = 0;
 
 interface CachedCombinerFileIndex {
   id: string;
@@ -1124,7 +1125,9 @@ async function forEachSourceRow(
   onRow: (srcRow: string[], rowIndex: number) => void,
   progressLabel: string,
   overrides?: RowOverrideMap,
-  onChunkBoundary?: () => Promise<void>
+  onChunkBoundary?: () => Promise<void>,
+  shouldCancel?: () => boolean,
+  emitProgress = true
 ) {
   let lastEmit = performance.now();
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
@@ -1154,7 +1157,7 @@ async function forEachSourceRow(
       }
       onRow(row, rowIndex++);
 
-      if ((rowIndex & 2047) === 0) {
+      if (emitProgress && (rowIndex & 2047) === 0) {
         const now = performance.now();
         if (now - lastEmit > 150) {
           const pct = totalExpectedRows > 0
@@ -1167,8 +1170,10 @@ async function forEachSourceRow(
     };
 
     while (byteOffset < csvFile.size) {
+      if (shouldCancel?.()) return;
       const end = Math.min(csvFile.size, byteOffset + CHUNK);
       const buf = await csvFile.slice(byteOffset, end).arrayBuffer();
+      if (shouldCancel?.()) return;
       const text = leftover + decoder.decode(buf, { stream: end < csvFile.size });
       let pos = 0;
 
@@ -1189,10 +1194,11 @@ async function forEachSourceRow(
       }
 
       if (onChunkBoundary) await onChunkBoundary();
+      if (shouldCancel?.()) return;
 
       byteOffset = end;
       const now = performance.now();
-      if (now - lastEmit > 150) {
+      if (emitProgress && now - lastEmit > 150) {
         const pct = totalExpectedRows > 0
           ? Math.min(99, Math.round((rowIndex / totalExpectedRows) * 100))
           : Math.min(99, Math.round((byteOffset / totalBytes) * 100));
@@ -1211,6 +1217,7 @@ async function forEachSourceRow(
     const total = excelRowCount;
     const indices = excelValidRowIndices;
     for (let r = 0; r < total; r++) {
+      if ((r & 2047) === 0 && shouldCancel?.()) return;
       const physIdx = indices ? indices[r] : r;
       const raw = readExcelRowLazy(physIdx);
       const ov = hasOverrides ? overrides![String(physIdx)] : undefined;
@@ -1219,8 +1226,9 @@ async function forEachSourceRow(
       onRow(row, physIdx);
       if ((r & 2047) === 0) {
         if (onChunkBoundary) await onChunkBoundary();
+        if (shouldCancel?.()) return;
         const now = performance.now();
-        if (now - lastEmit > 150) {
+        if (emitProgress && now - lastEmit > 150) {
           postProgress(progressLabel, r + 1, Math.min(99, Math.round(((r + 1) / Math.max(1, total)) * 100)));
           lastEmit = now;
         }
@@ -1233,6 +1241,7 @@ async function forEachSourceRow(
   const msisdnIdx = findMsisdnColIndex(currentHeaders);
   const total = sampleMatrix.length;
   for (let r = 0; r < total; r++) {
+    if ((r & 1023) === 0 && shouldCancel?.()) return;
     const raw = sampleMatrix[r];
     const ov = hasOverrides ? overrides![String(r)] : undefined;
     const row = ov ? applyRowOverride(raw, ov) : raw;
@@ -1252,14 +1261,19 @@ function formatCellsToXmlRow(
   const len = cells.length;
   for (let c = 0; c < len; c++) {
     const cell = cells[c];
-    if (!cell || cell.t === 'z') continue;
+    if (!cell || cell.t === 'z') {
+      xml += FastXlsxWriter.cellEmpty(c, rowNum, textStyleIdx);
+      continue;
+    }
     if (cell.t === 's') {
       const s = cell.v as string;
-      if (s) xml += FastXlsxWriter.cellString(c, rowNum, s, textStyleIdx);
+      xml += s
+        ? FastXlsxWriter.cellString(c, rowNum, s, textStyleIdx)
+        : FastXlsxWriter.cellEmpty(c, rowNum, textStyleIdx);
     } else if (cell.t === 'n') {
       xml += FastXlsxWriter.cellNumber(c, rowNum, cell.v as number, colStyleIdxs[c]);
     } else if (cell.t === 'b') {
-      xml += FastXlsxWriter.cellBool(c, rowNum, Boolean(cell.v));
+      xml += FastXlsxWriter.cellBool(c, rowNum, Boolean(cell.v), textStyleIdx);
     }
   }
   return xml;
@@ -1329,16 +1343,15 @@ async function buildExportBlob(
 
   // Fast streaming Excel (.xlsx) writer — bypasses slow SheetJS XLSX.write()
   const writer = new FastXlsxWriter();
-  const baseName =
-    ((currentMeta?.activeSheet || 'Data').replace(/[:\\/?*[\]]/g, '_').slice(0, 26)) || 'Data';
+  const baseName = 'Sheet';
   const headers = columns.map((c) => c.name);
-  const colWidths = columns.map((c) => Math.max(12, Math.min(36, c.name.length + 4)));
+  const colWidths = columns.map((c) => estimateHeaderColWidth(c.name));
   const preparedExcelCols = prepareExcelColumns(columns, globalStrategy);
   const textStyleIdx = writer.registerStyle('@');
   const colStyleIdxs = preparedExcelCols.map((p) => writer.registerStyle(p.excelNumFmt));
 
   let sheetIdx = 1;
-  writer.beginSheet(baseName, headers, colWidths);
+  writer.beginSheet(`${baseName}${sheetIdx}`, headers, colWidths);
 
   let totalExcelRows = 0;
   await forEachSourceRow(
@@ -1356,7 +1369,7 @@ async function buildExportBlob(
         // Defer finish/roll only when hitting 1M row limit
         void writer.finishSheet();
         sheetIdx++;
-        writer.beginSheet(`${baseName}_${sheetIdx}`, headers, colWidths);
+        writer.beginSheet(`${baseName}${sheetIdx}`, headers, colWidths);
       }
     },
     'Building Excel workbook…',
@@ -2251,7 +2264,7 @@ async function combineMultipleFiles(
   let xlsxWriter: FastXlsxWriter | null = null;
   let xlsxTextStyleIdx = 1;
   let sheetIdx = 0;
-  const colWidths = columns.map((c) => Math.max(12, Math.min(36, c.name.length + 4)));
+  const colWidths = columns.map((c) => estimateHeaderColWidth(c.name));
   const headerNames = columns.map((c) => c.name);
   const styleIdxCache = new WeakMap<PreparedExcelColumnMeta[], number[]>();
   const getPreparedStyleIdxs = (prepared: PreparedExcelColumnMeta[]): number[] => {
@@ -6075,7 +6088,7 @@ async function exportCustomerMapping(
   const intStyle = writer.registerStyle('0');
   const dec2Style = writer.registerStyle('0.00');
   const ratioStyle = writer.registerStyle('0.0000');
-  const colWidths = exportHeaders.map((h) => Math.max(12, Math.min(34, h.length + 4)));
+  const colWidths = exportHeaders.map((h) => estimateHeaderColWidth(h));
   let sheetIdx = 1;
   const initialSheetName = sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : 'Sheet1';
   writer.beginSheet(initialSheetName, exportHeaders, colWidths);
@@ -6410,6 +6423,76 @@ self.onmessage = async (e: MessageEvent) => {
           requestId,
           totalFiltered: matched,
           rows: pageRows,
+        });
+        break;
+      }
+
+      case 'SCAN_SINGLE_ERRORS': {
+        const { requestId, columns, overrides } = msg;
+        activeSingleErrorScanId = requestId;
+        const maxPreview = 500;
+        const timeCtx = buildTimeRuleContext(columns);
+        const totalExpected =
+          csvTotalRows > 0
+            ? csvTotalRows
+            : excelRowCount > 0
+              ? excelRowCount
+              : currentMeta?.rowCount ?? sampleMatrix.length;
+
+        let errorRowCount = 0;
+        let rowsScanned = 0;
+        const previewRows: { rowIndex: number; data: string[] }[] = [];
+        let lastSent = performance.now();
+        let lastPreviewSentCount = 0;
+
+        await forEachSourceRow(
+          (srcRow, rowIndex) => {
+            rowsScanned++;
+            if (checkRowHasErrorFast(srcRow, columns, timeCtx)) {
+              errorRowCount++;
+              if (previewRows.length < maxPreview) {
+                previewRows.push({ rowIndex, data: srcRow.slice() });
+              }
+            }
+            if ((rowsScanned & 4095) === 0) {
+              const now = performance.now();
+              if (now - lastSent > 200 && requestId === activeSingleErrorScanId) {
+                const percent =
+                  totalExpected > 0
+                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
+                    : 50;
+                const payload: Record<string, unknown> = {
+                  type: 'SINGLE_ERROR_SCAN_PROGRESS',
+                  requestId,
+                  errorRowCount,
+                  rowsScanned,
+                  percent,
+                };
+                if (previewRows.length > lastPreviewSentCount) {
+                  payload.previewRows = previewRows.slice();
+                  lastPreviewSentCount = previewRows.length;
+                }
+                self.postMessage(payload);
+                lastSent = now;
+              }
+            }
+          },
+          'Scanning errors…',
+          overrides,
+          async () => {
+            await new Promise((r) => setTimeout(r, 0));
+          },
+          () => requestId !== activeSingleErrorScanId,
+          false
+        );
+
+        if (requestId !== activeSingleErrorScanId) break;
+        self.postMessage({
+          type: 'SINGLE_ERROR_SCAN_DONE',
+          requestId,
+          errorRowCount,
+          rowsScanned,
+          previewRows,
         });
         break;
       }
@@ -7336,6 +7419,7 @@ self.onmessage = async (e: MessageEvent) => {
 
       case 'RESET': {
         csvCountSessionId++;
+        activeSingleErrorScanId++;
         sourceMode = 'none';
         csvFile = null;
         csvMsisdnColIndex = -1;

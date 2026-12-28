@@ -87,9 +87,15 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
   }, [columns, sourceHeaders, searchQuery]);
 
   const mappedCount = useMemo(
-    () => columns.filter((c) => c.index >= 0 || c.isComputed).length,
+    () =>
+      columns.filter((c) => {
+        const k = normalizeHeaderKey(c.name);
+        return c.index >= 0 || c.isComputed || k === 'timeperiod' || k === 'talktimemapping';
+      }).length,
     [columns]
   );
+
+  const unmatchedCount = columns.length - mappedCount;
 
   return (
     <aside className="flex flex-col w-full lg:w-[440px] xl:w-[470px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[45vh] lg:max-h-none">
@@ -143,6 +149,11 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
           <span className="font-mono font-normal text-[#64748b] tabular-nums">
             ({mappedCount}/{columns.length})
           </span>
+          {unmatchedCount > 0 && (
+            <span className="ml-1 font-mono font-semibold text-[#dc2626] tabular-nums">
+              {unmatchedCount}!
+            </span>
+          )}
         </span>
         <span className="flex-1 min-w-0">Select Option</span>
         <span className="shrink-0">Format</span>
@@ -169,6 +180,7 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                 normName === 'wrapupdesc' ||
                 normName === 'wrapup');
             const isMapped = col.index >= 0 || col.isComputed;
+            const isUnmatched = col.index < 0 && !col.isComputed && !isAutoComputedCol;
 
             return (
               <div
@@ -178,17 +190,25 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                 }}
                 onClick={() => onSelectColumn(col.id)}
                 className={`px-3 py-1.5 flex items-center gap-1.5 transition-colors ${
-                  isSelected ? 'bg-[#ecfdf5]' : 'hover:bg-[#f8fafc]'
+                  isUnmatched
+                    ? isSelected
+                      ? 'bg-[#fee2e2] border-l-2 border-l-[#dc2626]'
+                      : 'bg-[#fef2f2] hover:bg-[#fee2e2] border-l-2 border-l-[#dc2626]'
+                    : isSelected
+                      ? 'bg-[#ecfdf5]'
+                      : 'hover:bg-[#f8fafc]'
                 }`}
               >
                 <span
-                  title={col.name}
+                  title={isUnmatched ? `${col.name} (unmatched — select source column)` : col.name}
                   className={`w-[126px] shrink-0 text-[12px] truncate cursor-pointer ${
-                    isSelected
-                      ? 'font-semibold text-[#0f172a]'
-                      : isMapped
-                        ? 'font-medium text-[#334155]'
-                        : 'font-medium text-[#94a3b8]'
+                    isUnmatched
+                      ? 'font-semibold text-[#dc2626]'
+                      : isSelected
+                        ? 'font-semibold text-[#0f172a]'
+                        : isMapped
+                          ? 'font-medium text-[#334155]'
+                          : 'font-medium text-[#94a3b8]'
                   }`}
                 >
                   {col.name}
@@ -207,12 +227,12 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                         onUpdateColumn(col.id, { index: nextIdx });
                       }
                     }}
-                    className={`min-w-0 flex-1 rounded border px-1.5 py-1 text-[11px] focus:border-[#15803d] focus:outline-none cursor-pointer ${
+                    className={`min-w-0 flex-1 rounded border px-1.5 py-1 text-[11px] focus:outline-none cursor-pointer ${
                       col.index >= 0
-                        ? 'border-[#cbd5e1] bg-white font-medium text-[#0f172a]'
-                        : col.isComputed
-                          ? 'border-[#bbf7d0] bg-[#f0fdf4] font-medium text-[#15803d]'
-                          : 'border-[#e2e8f0] bg-[#f8fafc] text-[#64748b]'
+                        ? 'border-[#cbd5e1] bg-white font-medium text-[#0f172a] focus:border-[#15803d]'
+                        : col.isComputed || isAutoComputedCol
+                          ? 'border-[#bbf7d0] bg-[#f0fdf4] font-medium text-[#15803d] focus:border-[#15803d]'
+                          : 'border-[#ef4444] bg-white font-semibold text-[#dc2626] focus:border-[#dc2626]'
                     }`}
                   >
                     <option value={-1}>

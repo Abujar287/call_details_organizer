@@ -4,7 +4,7 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Download, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
 import type {
   CombineProgressState,
   CustomerMappingExportProgressState,
@@ -33,20 +33,14 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from './types/schema';
-import {
-  clearSavedOrderedCustomerFile,
-  loadSavedOrderedCustomerFile,
-  saveOrderedCustomerFile,
-} from './utils/orderedCustomerStorage';
-import {
-  triggerBlobDownload,
-} from './utils/saveFile';
+import type { SingleErrorPreviewRow } from './components/ErrorRowsPreviewModal';
 import {
   formatBytes,
   formatDuration,
   getUniqueExportName,
   normalizeHeaderKey,
 } from './utils/formatters';
+
 
 const CombinerView = lazy(() =>
   import('./components/CombinerView').then((m) => ({ default: m.CombinerView }))
@@ -69,6 +63,25 @@ const UploadCompleteModal = lazy(() =>
 const WrapupMappingModal = lazy(() =>
   import('./components/WrapupMappingModal').then((m) => ({ default: m.WrapupMappingModal }))
 );
+const ErrorRowsPreviewModal = lazy(() =>
+  import('./components/ErrorRowsPreviewModal').then((m) => ({ default: m.ErrorRowsPreviewModal }))
+);
+
+let saveFileModulePromise: Promise<typeof import('./utils/saveFile')> | null = null;
+function triggerDownloadLazy(blob: Blob, fileName: string) {
+  if (!saveFileModulePromise) {
+    saveFileModulePromise = import('./utils/saveFile');
+  }
+  void saveFileModulePromise.then((m) => m.triggerBlobDownload(blob, fileName));
+}
+
+let orderedStoragePromise: Promise<typeof import('./utils/orderedCustomerStorage')> | null = null;
+function loadOrderedStorage() {
+  if (!orderedStoragePromise) {
+    orderedStoragePromise = import('./utils/orderedCustomerStorage');
+  }
+  return orderedStoragePromise;
+}
 
 let combinerPoolModulePromise: Promise<typeof import('./utils/combinerPool')> | null = null;
 function loadCombinerPool() {
@@ -149,6 +162,16 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ParseProgress | null>(null);
+
+  // Single-file background error row count & preview state
+  const [singleErrorRowCount, setSingleErrorRowCount] = useState(0);
+  const [singleErrorRowsScanned, setSingleErrorRowsScanned] = useState(0);
+  const [singleErrorScanPct, setSingleErrorScanPct] = useState(0);
+  const [isScanningSingleErrors, setIsScanningSingleErrors] = useState(false);
+  const [hasScannedSingleErrors, setHasScannedSingleErrors] = useState(false);
+  const [singleErrorPreviewRows, setSingleErrorPreviewRows] = useState<SingleErrorPreviewRow[]>([]);
+  const [showSingleErrorPreviewModal, setShowSingleErrorPreviewModal] = useState(false);
+  const singleErrorScanIdRef = useRef(0);
 
   // Combined Organized File tab state
   const [combinerFiles, setCombinerFiles] = useState<CombinerFileItem[]>([]);
@@ -332,6 +355,14 @@ export default function App() {
             setSelectedColumnId(nextCols[0]?.id ?? null);
             setSingleOverrides({});
             setSingleWrapupMap({});
+            singleErrorScanIdRef.current++;
+            setSingleErrorRowCount(0);
+            setSingleErrorRowsScanned(0);
+            setSingleErrorScanPct(0);
+            setIsScanningSingleErrors(false);
+            setHasScannedSingleErrors(false);
+            setSingleErrorPreviewRows([]);
+            setShowSingleErrorPreviewModal(false);
 
             setPage(1);
             setSearchQuery('');
@@ -401,9 +432,32 @@ export default function App() {
           }
           break;
         }
+        case 'SINGLE_ERROR_SCAN_PROGRESS': {
+          if (msg.requestId === singleErrorScanIdRef.current) {
+            setIsScanningSingleErrors(true);
+            setSingleErrorRowCount(msg.errorRowCount ?? 0);
+            setSingleErrorRowsScanned(msg.rowsScanned ?? 0);
+            setSingleErrorScanPct(msg.percent ?? 0);
+            if (Array.isArray(msg.previewRows)) {
+              setSingleErrorPreviewRows(msg.previewRows);
+            }
+          }
+          break;
+        }
+        case 'SINGLE_ERROR_SCAN_DONE': {
+          if (msg.requestId === singleErrorScanIdRef.current) {
+            setIsScanningSingleErrors(false);
+            setHasScannedSingleErrors(true);
+            setSingleErrorRowCount(msg.errorRowCount ?? 0);
+            setSingleErrorRowsScanned(msg.rowsScanned ?? 0);
+            setSingleErrorScanPct(100);
+            setSingleErrorPreviewRows(Array.isArray(msg.previewRows) ? msg.previewRows : []);
+          }
+          break;
+        }
         case 'EXPORT_READY': {
           if (!msg.streamedToDisk && msg.blob) {
-            triggerBlobDownload(msg.blob, msg.fileName);
+            triggerDownloadLazy(msg.blob, msg.fileName);
           }
           setIsExporting(false);
           setExportProgress(null);
@@ -533,7 +587,7 @@ export default function App() {
         }
         case 'COMBINE_READY': {
           if (!msg.streamedToDisk && msg.blob) {
-            triggerBlobDownload(msg.blob, msg.fileName);
+            triggerDownloadLazy(msg.blob, msg.fileName);
           }
           const combineElapsed =
             combineStartRef.current > 0
@@ -613,7 +667,7 @@ export default function App() {
         }
         case 'CUSTOMER_MAPPING_EXPORT_READY': {
           if (!msg.streamedToDisk && msg.blob) {
-            triggerBlobDownload(msg.blob, msg.fileName);
+            triggerDownloadLazy(msg.blob, msg.fileName);
           }
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
@@ -744,18 +798,35 @@ export default function App() {
     return worker;
   }, [showToast]);
 
-  // Restore saved Ordered Customer reference file on mount; only boot the worker if one exists
+  // Restore saved Ordered Customer reference file when idle; only boot the worker if one exists
   useEffect(() => {
     let cancelled = false;
-    void loadSavedOrderedCustomerFile().then((savedFile) => {
-      if (cancelled || !savedFile) return;
-      const worker = ensureWorker();
-      setIsLoadingOrderedCustomer(true);
-      worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
-    });
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const restore = () => {
+      if (cancelled) return;
+      void loadOrderedStorage()
+        .then((s) => s.loadSavedOrderedCustomerFile())
+        .then((savedFile) => {
+          if (cancelled || !savedFile) return;
+          const worker = ensureWorker();
+          setIsLoadingOrderedCustomer(true);
+          worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
+        });
+    };
+
+    const idleId =
+      typeof w.requestIdleCallback === 'function'
+        ? w.requestIdleCallback(restore, { timeout: 1000 })
+        : null;
+    const timerId = idleId === null ? window.setTimeout(restore, 0) : null;
 
     return () => {
       cancelled = true;
+      if (idleId !== null) w.cancelIdleCallback?.(idleId);
+      if (timerId !== null) window.clearTimeout(timerId);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
@@ -820,6 +891,25 @@ export default function App() {
     });
   }, [columns, globalErrorHandling, singleWrapupMap]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Background non-blocking error row count & preview scan for File Data Organizer
+  useEffect(() => {
+    if (!meta || meta.isCountingRows || columns.length === 0) return;
+    const worker = workerRef.current;
+    if (!worker) return;
+    const timer = window.setTimeout(() => {
+      const scanId = ++singleErrorScanIdRef.current;
+      setIsScanningSingleErrors(true);
+      setSingleErrorScanPct(0);
+      worker.postMessage({
+        type: 'SCAN_SINGLE_ERRORS',
+        requestId: scanId,
+        columns,
+        overrides: singleOverrides,
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [meta?.fileName, meta?.activeSheet, meta?.isCountingRows, meta?.rowCount, columns, singleOverrides]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleFileSelected = useCallback(
     (file: File) => {
       prefetchOrganizerChunks();
@@ -878,6 +968,14 @@ export default function App() {
     setParseError(null);
     setShowSheetPicker(false);
     setShowExportModal(false);
+    setShowSingleErrorPreviewModal(false);
+    singleErrorScanIdRef.current++;
+    setSingleErrorRowCount(0);
+    setSingleErrorRowsScanned(0);
+    setSingleErrorScanPct(0);
+    setIsScanningSingleErrors(false);
+    setHasScannedSingleErrors(false);
+    setSingleErrorPreviewRows([]);
     setErrorsOnly(false);
     setSearchQuery('');
   }, []);
@@ -1037,7 +1135,7 @@ export default function App() {
           singleWrapupMap,
           globalErrorHandling
         );
-        triggerBlobDownload(clientBlob, finalFileName);
+        triggerDownloadLazy(clientBlob, finalFileName);
         showToast(`Downloaded ${finalFileName}`);
         setShowExportModal(false);
         return;
@@ -1089,14 +1187,14 @@ export default function App() {
       const worker = ensureWorker();
       setIsLoadingOrderedCustomer(true);
       setOrderedCustomerError(null);
-      void saveOrderedCustomerFile(file);
+      void loadOrderedStorage().then((s) => s.saveOrderedCustomerFile(file));
       worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file });
     },
     [ensureWorker]
   );
 
   const handleClearOrderedCustomerFile = useCallback(() => {
-    void clearSavedOrderedCustomerFile();
+    void loadOrderedStorage().then((s) => s.clearSavedOrderedCustomerFile());
     setOrderedCustomerError(null);
     if (!workerRef.current) {
       setOrderedCustomerRef(null);
@@ -1583,7 +1681,7 @@ export default function App() {
             onProgress: (prog) => setCombineProgress({ ...prog, startedAt }),
             onComplete: (res) => {
               if (res.blob) {
-                triggerBlobDownload(res.blob, res.fileName);
+                triggerDownloadLazy(res.blob, res.fileName);
               }
               const combineElapsed = Math.max(0, performance.now() - combineStartRef.current);
               setIsCombining(false);
@@ -1800,24 +1898,24 @@ export default function App() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => handleDirectExport('csv')}
+                onClick={() => handleDirectExport('xlsx')}
                 disabled={isExporting}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                title="Export directly to CSV (.csv) with UTF-8 BOM"
+                title="Export formatted Excel (.xlsx) — Sheet1, Calibri 10pt, bold centered header, borders, B2 freeze"
               >
-                <Download className="h-3.5 w-3.5" />
-                <span>Export CSV</span>
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Export Excel</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => handleDirectExport('xlsx')}
+                onClick={() => handleDirectExport('csv')}
                 disabled={isExporting}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                title="Export directly to Excel (.xlsx)"
+                title="Export plain-text CSV (.csv) with UTF-8 BOM (no styling, borders, widths, or freeze panes)"
               >
-                <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                <span>Export Excel</span>
+                <Download className="h-3.5 w-3.5 text-[#15803d]" />
+                <span>Export CSV</span>
               </button>
 
               <button
@@ -1946,6 +2044,42 @@ export default function App() {
               <span className="font-mono tabular-nums text-[#64748b] whitespace-nowrap">
                 {formatBytes(meta.fileSize)}
               </span>
+              <span className="text-[#cbd5e1]">·</span>
+              <span
+                className={`inline-flex items-center gap-1 font-mono tabular-nums whitespace-nowrap font-medium ${
+                  isScanningSingleErrors
+                    ? 'text-[#64748b]'
+                    : singleErrorRowCount > 0
+                      ? 'text-[#dc2626]'
+                      : hasScannedSingleErrors
+                        ? 'text-[#15803d]'
+                        : 'text-[#64748b]'
+                }`}
+              >
+                {singleErrorRowCount > 0 && !isScanningSingleErrors && (
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                )}
+                {isScanningSingleErrors
+                  ? `${singleErrorRowCount.toLocaleString()} error rows (${singleErrorScanPct}%)`
+                  : hasScannedSingleErrors
+                    ? `${singleErrorRowCount.toLocaleString()} error row${singleErrorRowCount === 1 ? '' : 's'}`
+                    : meta.isCountingRows
+                      ? 'Indexing errors…'
+                      : 'Checking errors…'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowSingleErrorPreviewModal(true)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  singleErrorRowCount > 0
+                    ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+                    : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+                }`}
+                title="Preview error rows with column and reason"
+              >
+                <Eye className="h-3 w-3" />
+                Error preview
+              </button>
             </div>
 
             <button
@@ -2038,6 +2172,28 @@ export default function App() {
                 exportProgress={exportProgress}
                 onExport={handleExport}
                 onClose={() => setShowExportModal(false)}
+              />
+            )}
+
+            {showSingleErrorPreviewModal && (
+              <ErrorRowsPreviewModal
+                isOpen={showSingleErrorPreviewModal}
+                fileName={meta.fileName}
+                totalRows={meta.rowCount}
+                totalErrorRows={singleErrorRowCount}
+                rowsScanned={singleErrorRowsScanned}
+                scanPercent={singleErrorScanPct}
+                isScanning={isScanningSingleErrors}
+                errorRows={singleErrorPreviewRows}
+                columns={columns}
+                globalErrorHandling={globalErrorHandling}
+                wrapupMap={singleWrapupMap}
+                onSwitchToErrorsOnly={() => {
+                  setShowSingleErrorPreviewModal(false);
+                  setErrorsOnly(true);
+                  setPage(1);
+                }}
+                onClose={() => setShowSingleErrorPreviewModal(false)}
               />
             )}
           </Suspense>

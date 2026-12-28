@@ -221,11 +221,11 @@ export function hourToTimePeriod(hour: number | null): string {
  *   31..45     -> "30+ S"
  *   46..80     -> "45+ S"
  *   > 80       -> "80+ S"
- *   <= 0/null  -> "-"
+ *   <= 0/null  -> ""
  */
 export function computeTalktimeMapping(talktimeSec: number | null): string {
   if (talktimeSec === null || !Number.isFinite(talktimeSec) || talktimeSec <= 0) {
-    return '-';
+    return '';
   }
   if (talktimeSec <= 30) return '30S';
   if (talktimeSec <= 45) return '30+ S';
@@ -1129,6 +1129,7 @@ export function buildTimeRuleContext(
   let dateCol: ColumnConfig | null = null;
   let hourCol: ColumnConfig | null = null;
   let talktimeCol: ColumnConfig | null = null;
+  let talktimeHisCol: ColumnConfig | null = null;
   let statusCol: ColumnConfig | null = null;
   let wrapupCol: ColumnConfig | null = null;
   let periodCol: ColumnConfig | null = null;
@@ -1162,6 +1163,8 @@ export function buildTimeRuleContext(
       hourCol = col;
     } else if (!talktimeCol && (key === 'talktimeinsec' || key === 'talktimesec' || key === 'talktime')) {
       talktimeCol = col;
+    } else if (!talktimeHisCol && (key === 'talktimehis' || key === 'talktimehms')) {
+      talktimeHisCol = col;
     } else if (!statusCol && key === 'status') {
       statusCol = col;
     } else if (!wrapupCol && (key === 'wrapupdescription' || key === 'wrapupdesc' || key === 'wrapup')) {
@@ -1171,7 +1174,7 @@ export function buildTimeRuleContext(
     }
   }
 
-  if (!dtCol && !dateCol && !hourCol && !talktimeCol && !statusCol && !wrapupCol && !periodCol) {
+  if (!dtCol && !dateCol && !hourCol && !talktimeCol && !talktimeHisCol && !statusCol && !wrapupCol && !periodCol) {
     return null;
   }
   return {
@@ -1181,11 +1184,19 @@ export function buildTimeRuleContext(
     dateDateOrderHint: dateCol?.dateOrderHint || 'DMY',
     hourColIndex: hourCol && hourCol.index >= 0 ? hourCol.index : null,
     talktimeColIndex: talktimeCol && talktimeCol.index >= 0 ? talktimeCol.index : null,
+    talktimeHisColIndex: talktimeHisCol && talktimeHisCol.index >= 0 ? talktimeHisCol.index : null,
     statusColIndex: statusCol && statusCol.index >= 0 ? statusCol.index : null,
     wrapupColIndex: wrapupCol && wrapupCol.index >= 0 ? wrapupCol.index : null,
     timePeriodColId: periodCol ? periodCol.id : null,
     expectedMonthKey,
   };
+}
+
+function isZeroDurationValue(raw: string | undefined | null): boolean {
+  if (isNullLikeValue(raw)) return true;
+  const trimmed = raw!.trim();
+  const secs = parseDurationSeconds(trimmed, true);
+  return secs !== null && secs === 0;
 }
 
 export function isNullLikeValue(raw: string | undefined | null): boolean {
@@ -1419,8 +1430,8 @@ export function evaluateRow(
       const mapped = computeTalktimeMapping(talktimeSec);
       cells[c] = {
         display: mapped,
-        exportValue: mapped,
-        status: 'ok',
+        exportValue: mapped === '' ? null : mapped,
+        status: mapped === '' ? 'empty' : 'ok',
         original: col.index >= 0 ? (srcRow[col.index] ?? '') : '',
       };
       continue;
@@ -1444,12 +1455,31 @@ export function evaluateRow(
       continue;
     }
 
-    // Rule: Talktime_In_Sec is null/blank -> 0
-    if (timeCtx && col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) {
+    // Rule: Talktime_In_Sec is null/blank or 0 -> blank
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeColIndex &&
+      (isNullLikeValue(rawCell) || (talktimeSec !== null && talktimeSec === 0))
+    ) {
       cells[c] = {
-        display: '0',
-        exportValue: 0,
-        status: 'ok',
+        display: '',
+        exportValue: null,
+        status: 'empty',
+        original: rawCell ?? '',
+      };
+      continue;
+    }
+
+    // Rule: Talk Time (H:i:s) is blank when Talktime_In_Sec is 0 or duration itself is 0
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeHisColIndex &&
+      ((talktimeSec !== null && talktimeSec === 0) || isZeroDurationValue(rawCell))
+    ) {
+      cells[c] = {
+        display: '',
+        exportValue: null,
+        status: 'empty',
         original: rawCell ?? '',
       };
       continue;
@@ -1600,12 +1630,14 @@ export function convertCellDisplayOnly(
       return h !== null ? hourToTimePeriod(h) : trimmed;
     }
     case 'talktime_mapping': {
+      if (trimmed === '-') {
+        return '';
+      }
       if (
         trimmed === '30S' ||
         trimmed === '30+ S' ||
         trimmed === '45+ S' ||
-        trimmed === '80+ S' ||
-        trimmed === '-'
+        trimmed === '80+ S'
       ) {
         return trimmed;
       }
@@ -1738,6 +1770,7 @@ export function checkRowHasErrorFast(
     if (timeCtx) {
       if (col.index === timeCtx.statusColIndex) continue;
       if (col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) continue;
+      if (col.index === timeCtx.talktimeHisColIndex && isZeroDurationValue(rawCell)) continue;
       if (col.index === timeCtx.wrapupColIndex) continue;
       if (col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) continue;
     }
@@ -1902,8 +1935,21 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    if (timeCtx && col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) {
-      outDisplay[c] = '0';
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeColIndex &&
+      (isNullLikeValue(rawCell) || (talktimeSec !== null && talktimeSec === 0))
+    ) {
+      outDisplay[c] = '';
+      continue;
+    }
+
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeHisColIndex &&
+      ((talktimeSec !== null && talktimeSec === 0) || isZeroDurationValue(rawCell))
+    ) {
+      outDisplay[c] = '';
       continue;
     }
 
@@ -2116,7 +2162,8 @@ export function evaluateRowToExcelCells(
     }
 
     if (col.type === 'talktime_mapping' && timeCtx && timeCtx.talktimeColIndex !== null) {
-      outRow[c] = { t: 's', v: computeTalktimeMapping(talktimeSec), z: '@' };
+      const mapped = computeTalktimeMapping(talktimeSec);
+      outRow[c] = mapped === '' ? { t: 'z', v: '' } : { t: 's', v: mapped, z: '@' };
       continue;
     }
 
@@ -2132,10 +2179,21 @@ export function evaluateRowToExcelCells(
       continue;
     }
 
-    if (timeCtx && col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) {
-      outRow[c] = meta.isNumericExport
-        ? { t: 'n', v: 0, z: meta.excelNumFmt }
-        : { t: 's', v: '0', z: '@' };
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeColIndex &&
+      (isNullLikeValue(rawCell) || (talktimeSec !== null && talktimeSec === 0))
+    ) {
+      outRow[c] = { t: 'z', v: '' };
+      continue;
+    }
+
+    if (
+      timeCtx &&
+      col.index === timeCtx.talktimeHisColIndex &&
+      ((talktimeSec !== null && talktimeSec === 0) || isZeroDurationValue(rawCell))
+    ) {
+      outRow[c] = { t: 'z', v: '' };
       continue;
     }
 
@@ -2217,21 +2275,19 @@ export function evaluateRowToExcelCells(
 
     switch (col.type) {
       case 'talktime_mapping': {
-        if (
+        if (trimmed === '-') {
+          outRow[c] = { t: 'z', v: '' };
+        } else if (
           trimmed === '30S' ||
           trimmed === '30+ S' ||
           trimmed === '45+ S' ||
-          trimmed === '80+ S' ||
-          trimmed === '-'
+          trimmed === '80+ S'
         ) {
           outRow[c] = { t: 's', v: trimmed, z: '@' };
         } else {
           const parsed = parseLocalizedNumber(trimmed);
-          outRow[c] = {
-            t: 's',
-            v: parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed,
-            z: '@',
-          };
+          const mapped = parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed;
+          outRow[c] = mapped === '' ? { t: 'z', v: '' } : { t: 's', v: mapped, z: '@' };
         }
         break;
       }
@@ -2474,18 +2530,25 @@ export function convertCell(
       return { display: val, exportValue: val, status: 'ok', original };
     }
     case 'talktime_mapping': {
+      if (trimmed === '-') {
+        return { display: '', exportValue: null, status: 'empty', original };
+      }
       if (
         trimmed === '30S' ||
         trimmed === '30+ S' ||
         trimmed === '45+ S' ||
-        trimmed === '80+ S' ||
-        trimmed === '-'
+        trimmed === '80+ S'
       ) {
         return { display: trimmed, exportValue: trimmed, status: 'ok', original };
       }
       const parsed = parseLocalizedNumber(trimmed);
       const val = parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed;
-      return { display: val, exportValue: val, status: 'ok', original };
+      return {
+        display: val,
+        exportValue: val === '' ? null : val,
+        status: val === '' ? 'empty' : 'ok',
+        original,
+      };
     }
     case 'duration': {
       const secs = parseDurationSeconds(trimmed, true);

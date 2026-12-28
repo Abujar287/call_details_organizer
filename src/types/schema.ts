@@ -59,6 +59,7 @@ export interface TimeRuleContext {
   dateDateOrderHint: 'DMY' | 'MDY';
   hourColIndex: number | null;
   talktimeColIndex: number | null;
+  talktimeHisColIndex?: number | null;
   statusColIndex: number | null;
   wrapupColIndex: number | null;
   timePeriodColId: string | null;

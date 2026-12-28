@@ -38,7 +38,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onExport,
   onClose,
 }) => {
-  const [format, setFormat] = useState<ExportFormat>('csv');
+  const [format, setFormat] = useState<ExportFormat>('xlsx');
 
   const getCleanBaseName = (rawName: string) => {
     return rawName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data';
@@ -48,7 +48,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return `${getCleanBaseName(meta.fileName)}.${fmt}`;
   };
 
-  const [fileName, setFileName] = useState(() => getInitialFileName('csv'));
+  const [fileName, setFileName] = useState(() => getInitialFileName('xlsx'));
   const [includeBom, setIncludeBom] = useState(true);
   const [isDebounced, setIsDebounced] = useState(false);
   const fileNameInputRef = useRef<HTMLInputElement | null>(null);
@@ -206,16 +206,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
 
           {format === 'csv' && (
-            <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                disabled={isExporting}
-                checked={includeBom}
-                onChange={(e) => setIncludeBom(e.target.checked)}
-                className="h-4 w-4 rounded border-[#cbd5e1] accent-[#15803d]"
-              />
-              UTF-8 BOM
-            </label>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={isExporting}
+                  checked={includeBom}
+                  onChange={(e) => setIncludeBom(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#cbd5e1] accent-[#15803d]"
+                />
+                UTF-8 BOM
+              </label>
+              <p className="text-[11px] text-[#b45309] bg-[#fffbeb] border border-[#fde68a] rounded-md px-2.5 py-1.5 leading-snug">
+                CSV is plain text and cannot save bold headers, font size, borders, column widths, or B2 freeze panes. Use Excel (.xlsx) for formatted output.
+              </p>
+            </div>
           )}
 
           {willSplitSheets && (

@@ -104,6 +104,55 @@ function sanitizeSheetName(raw: string, usedNames: Set<string>): string {
   return candidate;
 }
 
+/**
+ * Estimates Excel column width (in Calibri 10pt character units) tightly fitted
+ * to the header label while preventing ##### or scientific notation on key columns.
+ */
+export function estimateHeaderColWidth(header: string): number {
+  let w = 0;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (
+      ch === 'i' ||
+      ch === 'l' ||
+      ch === 'j' ||
+      ch === 'I' ||
+      ch === 't' ||
+      ch === 'r' ||
+      ch === 'f' ||
+      ch === '.' ||
+      ch === ',' ||
+      ch === ':' ||
+      ch === ';' ||
+      ch === '(' ||
+      ch === ')' ||
+      ch === '!' ||
+      ch === '|' ||
+      ch === ' '
+    ) {
+      w += 0.55;
+    } else if (ch === 'm' || ch === 'w' || ch === 'M' || ch === 'W') {
+      w += 1.25;
+    } else if (ch >= 'A' && ch <= 'Z') {
+      w += 1.08;
+    } else if (ch === '_') {
+      w += 0.9;
+    } else if (ch === '-') {
+      w += 0.6;
+    } else {
+      w += 0.92;
+    }
+  }
+  const base = Math.max(5.5, Math.round((w * 1.06 + 1.6) * 100) / 100);
+  const norm = header.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (norm === 'universaldatetime') return Math.max(base, 19.5);
+  if (norm === 'date') return Math.max(base, 10.5);
+  if (norm === 'msisdn') return Math.max(base, 11.5);
+  if (norm === 'status') return Math.max(base, 9.5);
+  if (norm === 'timeperiod') return Math.max(base, 20);
+  return base;
+}
+
 function writeXmlCellString(
   colIdx: number,
   rowNum: number,
@@ -134,9 +183,19 @@ function writeXmlCellNumber(
   return `<c r="${ref}"${sAttr}><v>${val}</v></c>`;
 }
 
-function writeXmlCellBool(colIdx: number, rowNum: number, val: boolean): string {
+function writeXmlCellBool(
+  colIdx: number,
+  rowNum: number,
+  val: boolean,
+  styleIdx = 0
+): string {
   const ref = getColLetters(colIdx) + rowNum;
-  return `<c r="${ref}" t="b"><v>${val ? 1 : 0}</v></c>`;
+  return `<c r="${ref}" s="${styleIdx}" t="b"><v>${val ? 1 : 0}</v></c>`;
+}
+
+function writeXmlCellEmpty(colIdx: number, rowNum: number, styleIdx = 1): string {
+  const ref = getColLetters(colIdx) + rowNum;
+  return `<c r="${ref}" s="${styleIdx}"/>`;
 }
 
 const CAN_DEFLATE_NATIVE = typeof CompressionStream === 'function';
@@ -327,6 +386,7 @@ export class FastXlsxWriter {
   private nextCustomFmtId = 164;
   private formatToStyleIdx = new Map<string, number>();
   private xfNumFmtIds: number[] = [];
+  private headerStyleIdx = 0;
 
   // Active sheet streaming state
   private activeSheetName: string | null = null;
@@ -350,6 +410,9 @@ export class FastXlsxWriter {
     this.registerStyle('#,##0.00');
     // Style 5: Ratio (0.0000)
     this.registerStyle('0.0000');
+    // Dedicated header style: Bold 10pt, horizontally & vertically centered
+    this.headerStyleIdx = this.xfNumFmtIds.length;
+    this.xfNumFmtIds.push(49);
   }
 
   registerStyle(numFmt: string): number {
@@ -403,14 +466,22 @@ export class FastXlsxWriter {
     this.activeXmlBufLen = 0;
     this.activeColCount = headers.length;
 
+    const isFirstSheet = this.sheetNames.length === 0;
     let intro =
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">';
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      `<sheetViews><sheetView${isFirstSheet ? ' tabSelected="1"' : ''} workbookViewId="0">` +
+      '<pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>' +
+      '<selection pane="topRight" activeCell="B1" sqref="B1"/>' +
+      '<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>' +
+      '<selection pane="bottomRight" activeCell="B2" sqref="B2"/>' +
+      '</sheetView></sheetViews>' +
+      '<sheetFormatPr defaultRowHeight="14.4"/>';
 
     if (headers.length > 0) {
       intro += '<cols>';
       for (let c = 0; c < headers.length; c++) {
-        const w = colWidths?.[c] ?? Math.max(12, Math.min(36, headers[c].length + 4));
+        const w = colWidths?.[c] ?? estimateHeaderColWidth(headers[c]);
         intro += `<col min="${c + 1}" max="${c + 1}" width="${w}" customWidth="1"/>`;
       }
       intro += '</cols>';
@@ -418,11 +489,11 @@ export class FastXlsxWriter {
     intro += '<sheetData>';
     this.pushXml(intro);
 
-    // Header row (row 1)
+    // Header row (row 1): Bold 10pt, middle aligned (horizontal & vertical center)
     this.activeSheetRowNum = 1;
-    let headerRowXml = '<row r="1">';
+    let headerRowXml = '<row r="1" ht="16" customHeight="1">';
     for (let c = 0; c < headers.length; c++) {
-      headerRowXml += writeXmlCellString(c, 1, headers[c], 1);
+      headerRowXml += writeXmlCellString(c, 1, headers[c], this.headerStyleIdx);
     }
     headerRowXml += '</row>';
     this.pushXml(headerRowXml);
@@ -508,8 +579,12 @@ export class FastXlsxWriter {
     return writeXmlCellNumber(colIdx, rowNum, val, styleIdx);
   }
 
-  static cellBool(colIdx: number, rowNum: number, val: boolean): string {
-    return writeXmlCellBool(colIdx, rowNum, val);
+  static cellBool(colIdx: number, rowNum: number, val: boolean, styleIdx = 0): string {
+    return writeXmlCellBool(colIdx, rowNum, val, styleIdx);
+  }
+
+  static cellEmpty(colIdx: number, rowNum: number, styleIdx = 1): string {
+    return writeXmlCellEmpty(colIdx, rowNum, styleIdx);
   }
 
   private buildStylesXml(): string {
@@ -526,18 +601,37 @@ export class FastXlsxWriter {
     }
 
     xml +=
-      '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+      '<fonts count="2">' +
+      '<font><sz val="10"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>' +
+      '<font><b/><sz val="10"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>' +
+      '</fonts>' +
       '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
-      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+      '<borders count="2">' +
+      '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+      '<border>' +
+      '<left style="thin"><color rgb="FF000000"/></left>' +
+      '<right style="thin"><color rgb="FF000000"/></right>' +
+      '<top style="thin"><color rgb="FF000000"/></top>' +
+      '<bottom style="thin"><color rgb="FF000000"/></bottom>' +
+      '<diagonal/>' +
+      '</border>' +
+      '</borders>' +
       '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
       `<cellXfs count="${this.xfNumFmtIds.length}">`;
 
     for (let i = 0; i < this.xfNumFmtIds.length; i++) {
       const fmtId = this.xfNumFmtIds[i];
-      xml +=
-        fmtId === 0
-          ? '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-          : `<xf numFmtId="${fmtId}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`;
+      if (i === this.headerStyleIdx) {
+        xml +=
+          `<xf numFmtId="${fmtId}" fontId="1" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1">` +
+          '<alignment horizontal="center" vertical="center"/>' +
+          '</xf>';
+      } else {
+        xml +=
+          fmtId === 0
+            ? '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1"/>'
+            : `<xf numFmtId="${fmtId}" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1"/>`;
+      }
     }
 
     xml +=
@@ -576,6 +670,7 @@ export class FastXlsxWriter {
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
       'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+      '<bookViews><workbookView xWindow="0" yWindow="0"/></bookViews>' +
       '<sheets>';
     for (let i = 0; i < sheetCount; i++) {
       workbookXml += `<sheet name="${escapeXmlAttr(this.sheetNames[i])}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`;
