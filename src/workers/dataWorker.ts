@@ -39,6 +39,7 @@ import {
   validateFileAgainstStandardSchema,
   type PreparedExcelColumnMeta,
 } from '../utils/typeEngine';
+import { FastXlsxWriter } from '../utils/fastXlsx';
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
@@ -410,6 +411,13 @@ function splitQuotedSingleLine(
   return true;
 }
 
+function hasQuoteInRange(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (text.charCodeAt(i) === 34) return true;
+  }
+  return false;
+}
+
 function splitCsvLineRangeInto(
   text: string,
   lineStart: number,
@@ -421,31 +429,36 @@ function splitCsvLineRangeInto(
   if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) {
     lineEnd--;
   }
-  const qIdx = text.indexOf('"', lineStart);
-  if ((qIdx === -1 || qIdx >= lineEnd) && delimiter.length === 1) {
+  if (delimiter.length === 1) {
     const delimCode = delimiter.charCodeAt(0);
     let col = 0;
     let fieldStart = lineStart;
+    let sawQuote = false;
     for (let i = lineStart; i < lineEnd; i++) {
-      if (text.charCodeAt(i) === delimCode) {
+      const ch = text.charCodeAt(i);
+      if (ch === 34) {
+        sawQuote = true;
+        break;
+      }
+      if (ch === delimCode) {
         if (col < colCount) out[col] = text.slice(fieldStart, i);
         col++;
         fieldStart = i + 1;
         if (col >= colCount) break;
       }
     }
-    if (col < colCount) {
-      out[col++] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
-      while (col < colCount) out[col++] = '';
+    if (!sawQuote) {
+      if (col < colCount) {
+        out[col++] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
+        while (col < colCount) out[col++] = '';
+      }
+      return out;
     }
-    return out;
-  }
-  if (delimiter.length === 1) {
-    if (splitQuotedSingleLine(text, lineStart, lineEnd, delimiter.charCodeAt(0), colCount, out)) {
+    if (splitQuotedSingleLine(text, lineStart, lineEnd, delimCode, colCount, out)) {
       return out;
     }
   }
-  if (qIdx === -1 || qIdx >= lineEnd) {
+  if (!hasQuoteInRange(text, lineStart, lineEnd)) {
     const parts = text.slice(lineStart, lineEnd).split(delimiter);
     for (let c = 0; c < colCount; c++) out[c] = parts[c] ?? '';
     return out;
@@ -482,13 +495,18 @@ function splitCsvLineSelectedInto(
   if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) {
     lineEnd--;
   }
-  const qIdx = text.indexOf('"', lineStart);
-  if ((qIdx === -1 || qIdx >= lineEnd) && delimiter.length === 1) {
+  if (delimiter.length === 1) {
     const delimCode = delimiter.charCodeAt(0);
     let col = 0;
     let fieldStart = lineStart;
+    let sawQuote = false;
     for (let i = lineStart; i < lineEnd; i++) {
-      if (text.charCodeAt(i) === delimCode) {
+      const ch = text.charCodeAt(i);
+      if (ch === 34) {
+        sawQuote = true;
+        break;
+      }
+      if (ch === delimCode) {
         if (col < colCount && neededMask[col]) {
           out[col] = text.slice(fieldStart, i);
         }
@@ -497,17 +515,19 @@ function splitCsvLineSelectedInto(
         fieldStart = i + 1;
       }
     }
-    if (col <= maxNeededCol && col < colCount) {
-      if (neededMask[col]) {
-        out[col] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
-      }
-      col++;
-      while (col <= maxNeededCol && col < colCount) {
-        if (neededMask[col]) out[col] = '';
+    if (!sawQuote) {
+      if (col <= maxNeededCol && col < colCount) {
+        if (neededMask[col]) {
+          out[col] = fieldStart <= lineEnd ? text.slice(fieldStart, lineEnd) : '';
+        }
         col++;
+        while (col <= maxNeededCol && col < colCount) {
+          if (neededMask[col]) out[col] = '';
+          col++;
+        }
       }
+      return out;
     }
-    return out;
   }
   return splitCsvLineRangeInto(text, lineStart, lineEnd, delimiter, colCount, out);
 }
@@ -1118,6 +1138,8 @@ async function forEachSourceRow(
     const CHUNK = 16 * 1024 * 1024;
     const checkMsisdn = csvMsisdnColIndex >= 0;
     const scratch = new Array<string>(colCount);
+    const totalBytes = Math.max(1, csvFile.size);
+    const totalExpectedRows = csvTotalRows > 0 ? csvTotalRows : (currentMeta?.rowCount ?? 0);
 
     const handleRange = (text: string, lineStart: number, lineEnd: number) => {
       let trimmedEnd = lineEnd;
@@ -1131,6 +1153,17 @@ async function forEachSourceRow(
         return;
       }
       onRow(row, rowIndex++);
+
+      if ((rowIndex & 2047) === 0) {
+        const now = performance.now();
+        if (now - lastEmit > 150) {
+          const pct = totalExpectedRows > 0
+            ? Math.min(99, Math.round((rowIndex / totalExpectedRows) * 100))
+            : Math.min(99, Math.round((byteOffset / totalBytes) * 100));
+          postProgress(progressLabel, rowIndex, pct);
+          lastEmit = now;
+        }
+      }
     };
 
     while (byteOffset < csvFile.size) {
@@ -1159,8 +1192,11 @@ async function forEachSourceRow(
 
       byteOffset = end;
       const now = performance.now();
-      if (now - lastEmit > 400) {
-        postProgress(progressLabel, rowIndex, Math.round((byteOffset / csvFile.size) * 100));
+      if (now - lastEmit > 150) {
+        const pct = totalExpectedRows > 0
+          ? Math.min(99, Math.round((rowIndex / totalExpectedRows) * 100))
+          : Math.min(99, Math.round((byteOffset / totalBytes) * 100));
+        postProgress(progressLabel, rowIndex, pct);
         lastEmit = now;
       }
     }
@@ -1181,11 +1217,11 @@ async function forEachSourceRow(
       const row = ov ? applyRowOverride(raw, ov) : raw;
       if (excelMsisdnColIndex >= 0 && !isValidMsisdn(row[excelMsisdnColIndex])) continue;
       onRow(row, physIdx);
-      if ((r & 32767) === 0) {
+      if ((r & 2047) === 0) {
         if (onChunkBoundary) await onChunkBoundary();
         const now = performance.now();
-        if (now - lastEmit > 400) {
-          postProgress(progressLabel, r + 1, Math.round(((r + 1) / Math.max(1, total)) * 100));
+        if (now - lastEmit > 150) {
+          postProgress(progressLabel, r + 1, Math.min(99, Math.round(((r + 1) / Math.max(1, total)) * 100)));
           lastEmit = now;
         }
       }
@@ -1206,6 +1242,130 @@ async function forEachSourceRow(
   if (onChunkBoundary) await onChunkBoundary();
 }
 
+function formatCellsToXmlRow(
+  cells: { t: 's' | 'n' | 'b' | 'z'; v: string | number | boolean }[],
+  rowNum: number,
+  colStyleIdxs: number[],
+  textStyleIdx: number
+): string {
+  let xml = '';
+  const len = cells.length;
+  for (let c = 0; c < len; c++) {
+    const cell = cells[c];
+    if (!cell || cell.t === 'z') continue;
+    if (cell.t === 's') {
+      const s = cell.v as string;
+      if (s) xml += FastXlsxWriter.cellString(c, rowNum, s, textStyleIdx);
+    } else if (cell.t === 'n') {
+      xml += FastXlsxWriter.cellNumber(c, rowNum, cell.v as number, colStyleIdxs[c]);
+    } else if (cell.t === 'b') {
+      xml += FastXlsxWriter.cellBool(c, rowNum, Boolean(cell.v));
+    }
+  }
+  return xml;
+}
+
+async function buildExportBlob(
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy,
+  format: ExportFormat,
+  includeBom: boolean,
+  overrides?: RowOverrideMap,
+  wrapupMap?: WrapupMapping
+): Promise<Blob> {
+  const timeCtx = buildTimeRuleContext(columns);
+  const totalExpectedRows =
+    csvTotalRows > 0 ? csvTotalRows : excelRowCount > 0 ? excelRowCount : currentMeta?.rowCount ?? 0;
+
+  if (format === 'csv') {
+    const parts: BlobPart[] = [];
+    if (includeBom) parts.push('\uFEFF');
+    parts.push(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
+
+    let buf: string[] = [];
+    const colCount = columns.length;
+    const outDisplay = new Array<string>(colCount);
+    let totalExportedRows = 0;
+    const flushCsvBuffer = () => {
+      if (buf.length === 0) return;
+      parts.push(buf.join('\r\n') + '\r\n');
+      buf = [];
+    };
+
+    await forEachSourceRow(
+      (srcRow) => {
+        totalExportedRows++;
+        evaluateRowToDisplayArray(
+          srcRow,
+          columns,
+          globalStrategy,
+          timeCtx,
+          outDisplay,
+          wrapupMap
+        );
+        let line = escapeCsvCell(outDisplay[0] ?? '');
+        for (let c = 1; c < colCount; c++) {
+          line += ',' + escapeCsvCell(outDisplay[c]);
+        }
+        buf.push(line);
+        if (buf.length >= 32_768) {
+          flushCsvBuffer();
+        }
+      },
+      'Exporting CSV…',
+      overrides
+    );
+
+    if (buf.length > 0) {
+      parts.push(buf.join('\r\n'));
+    }
+
+    postProgress('Exporting CSV…', totalExportedRows || totalExpectedRows, 100);
+    return new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+  }
+
+  // Fast streaming Excel (.xlsx) writer — bypasses slow SheetJS XLSX.write()
+  const writer = new FastXlsxWriter();
+  const baseName =
+    ((currentMeta?.activeSheet || 'Data').replace(/[:\\/?*[\]]/g, '_').slice(0, 26)) || 'Data';
+  const headers = columns.map((c) => c.name);
+  const colWidths = columns.map((c) => Math.max(12, Math.min(36, c.name.length + 4)));
+  const preparedExcelCols = prepareExcelColumns(columns, globalStrategy);
+  const textStyleIdx = writer.registerStyle('@');
+  const colStyleIdxs = preparedExcelCols.map((p) => writer.registerStyle(p.excelNumFmt));
+
+  let sheetIdx = 1;
+  writer.beginSheet(baseName, headers, colWidths);
+
+  let totalExcelRows = 0;
+  await forEachSourceRow(
+    (srcRow) => {
+      totalExcelRows++;
+      const rowCells = evaluateRowToExcelCells(
+        srcRow,
+        preparedExcelCols,
+        timeCtx,
+        wrapupMap
+      );
+      const rowNum = writer.getNextRowNum();
+      writer.appendRawRow(formatCellsToXmlRow(rowCells, rowNum, colStyleIdxs, textStyleIdx));
+      if (writer.getActiveRowCount() >= EXCEL_MAX_DATA_ROWS) {
+        // Defer finish/roll only when hitting 1M row limit
+        void writer.finishSheet();
+        sheetIdx++;
+        writer.beginSheet(`${baseName}_${sheetIdx}`, headers, colWidths);
+      }
+    },
+    'Building Excel workbook…',
+    overrides
+  );
+
+  postProgress('Finalizing Excel file…', totalExcelRows || totalExpectedRows, 96);
+  const blob = await writer.buildBlob();
+  postProgress('Excel workbook ready', totalExcelRows || totalExpectedRows, 100);
+  return blob;
+}
+
 async function exportDataset(
   columns: ColumnConfig[],
   globalStrategy: ErrorHandlingStrategy,
@@ -1220,148 +1380,8 @@ async function exportDataset(
     ? fileName
     : `${fileName}.${format}`;
 
-  const timeCtx = buildTimeRuleContext(columns);
-
-  if (format === 'csv') {
-    const encoder = new TextEncoder();
-    let writable: FileSystemWritableFileStream | null = null;
-    const parts: BlobPart[] = [];
-    const pendingWriteChunks: ArrayBuffer[] = [];
-    if (fileHandle) {
-      writable = await fileHandle.createWritable();
-    }
-
-    const headerBytes = encoder.encode(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
-    if (writable) {
-      if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
-      await writable.write(headerBytes);
-    } else {
-      if (includeBom) parts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
-      parts.push(headerBytes);
-    }
-
-    let buf: string[] = [];
-    const colCount = columns.length;
-    const outDisplay = new Array<string>(colCount);
-    const flushCsvBuffer = () => {
-      if (buf.length === 0) return;
-      const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
-      if (writable) {
-        pendingWriteChunks.push(chunk.buffer as ArrayBuffer);
-      } else {
-        parts.push(chunk);
-      }
-      buf = [];
-    };
-
-    const flushWritableChunks = writable
-      ? async () => {
-          flushCsvBuffer();
-          for (let i = 0; i < pendingWriteChunks.length; i++) {
-            await writable!.write(pendingWriteChunks[i]);
-          }
-          pendingWriteChunks.length = 0;
-        }
-      : undefined;
-
-    await forEachSourceRow(
-      (srcRow) => {
-        evaluateRowToDisplayArray(
-          srcRow,
-          columns,
-          globalStrategy,
-          timeCtx,
-          outDisplay,
-          wrapupMap
-        );
-        let line = escapeCsvCell(outDisplay[0] ?? '');
-        for (let c = 1; c < colCount; c++) {
-          line += ',' + escapeCsvCell(outDisplay[c]);
-        }
-        buf.push(line);
-        if (buf.length >= 131_072) {
-          flushCsvBuffer();
-        }
-      },
-      writable ? 'Streaming CSV to folder…' : 'Exporting CSV…',
-      overrides,
-      flushWritableChunks
-    );
-
-    if (buf.length > 0) {
-      const tail = encoder.encode(buf.join('\r\n'));
-      if (writable) {
-        await writable.write(tail);
-      } else {
-        parts.push(tail);
-      }
-    }
-
-    if (writable) {
-      await writable.close();
-      self.postMessage({
-        type: 'EXPORT_READY',
-        streamedToDisk: true,
-        fileName: finalName,
-        splitSheets: 1,
-      });
-      return;
-    }
-
-    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
-    self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: 1 });
-    return;
-  }
-
-  // Excel (.xlsx) with dense sheets + auto split every 1,000,000 data rows
-  await ensureXlsx();
-  const wb = XLSX.utils.book_new();
-  const baseName =
-    ((currentMeta?.activeSheet || 'Data').replace(/[:\\/?*[\]]/g, '_').slice(0, 26)) || 'Data';
-  let currentSheetRows: XLSXTypes.CellObject[][] = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
-  let sheetIdx = 0;
-  const colWidths = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
-  const preparedExcelCols = prepareExcelColumns(columns, globalStrategy);
-
-  const flushSheet = () => {
-    sheetIdx++;
-    const ws = createDenseSheet(
-      currentSheetRows,
-      Math.max(1, columns.length),
-      colWidths
-    );
-    const sName =
-      sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
-        ? baseName
-        : `${baseName}_${sheetIdx}`;
-    XLSX.utils.book_append_sheet(wb, ws, sName);
-    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
-  };
-
-  await forEachSourceRow(
-    (srcRow) => {
-      currentSheetRows.push(
-        evaluateRowToExcelCells(srcRow, preparedExcelCols, timeCtx, wrapupMap) as XLSXTypes.CellObject[]
-      );
-      if (currentSheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
-        flushSheet();
-      }
-    },
-    'Building Excel workbook…',
-    overrides
-  );
-
-  if (currentSheetRows.length > 1 || sheetIdx === 0) {
-    flushSheet();
-  }
-
-  postProgress('Compressing .xlsx…', currentMeta?.rowCount ?? 0, 98);
-  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-  const blob = new Blob([out], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-
   if (fileHandle) {
+    const blob = await buildExportBlob(columns, globalStrategy, format, includeBom, overrides, wrapupMap);
     const writable = await fileHandle.createWritable();
     await writable.write(blob);
     await writable.close();
@@ -1369,12 +1389,13 @@ async function exportDataset(
       type: 'EXPORT_READY',
       streamedToDisk: true,
       fileName: finalName,
-      splitSheets: sheetIdx,
+      splitSheets: 1,
     });
     return;
   }
 
-  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: sheetIdx });
+  const blob = await buildExportBlob(columns, globalStrategy, format, includeBom, overrides, wrapupMap);
+  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: 1 });
 }
 
 function normKey(name: string): string {
@@ -2217,50 +2238,45 @@ async function combineMultipleFiles(
   const pendingWriteChunks: ArrayBuffer[] = [];
   let csvBuf: string[] = [];
 
-  let wb: XLSXTypes.WorkBook | null = null;
-  let currentSheetRows: XLSXTypes.CellObject[][] = [];
+  let xlsxWriter: FastXlsxWriter | null = null;
+  let xlsxTextStyleIdx = 1;
   let sheetIdx = 0;
-  const colWidths = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
+  const colWidths = columns.map((c) => Math.max(12, Math.min(36, c.name.length + 4)));
+  const headerNames = columns.map((c) => c.name);
+  const styleIdxCache = new WeakMap<PreparedExcelColumnMeta[], number[]>();
+  const getPreparedStyleIdxs = (prepared: PreparedExcelColumnMeta[]): number[] => {
+    let cached = styleIdxCache.get(prepared);
+    if (!cached && xlsxWriter) {
+      cached = prepared.map((p) => xlsxWriter!.registerStyle(p.excelNumFmt));
+      styleIdxCache.set(prepared, cached);
+    }
+    return cached ?? [];
+  };
 
   if (format === 'csv') {
     if (fileHandle) {
       writable = await fileHandle.createWritable();
     }
-    const headerBytes = encoder.encode(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
+    const headerStr = columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n';
     if (writable) {
       if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
-      await writable.write(headerBytes);
+      await writable.write(encoder.encode(headerStr));
     } else {
-      if (includeBom) csvParts.push(new Uint8Array([0xef, 0xbb, 0xbf]));
-      csvParts.push(headerBytes);
+      if (includeBom) csvParts.push('\uFEFF');
+      csvParts.push(headerStr);
     }
   } else {
-    await ensureXlsx();
-    wb = XLSX.utils.book_new();
-    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+    xlsxWriter = new FastXlsxWriter();
+    xlsxTextStyleIdx = xlsxWriter.registerStyle('@');
+    sheetIdx = 1;
+    xlsxWriter.beginSheet('Combined', headerNames, colWidths);
   }
 
-  const flushExcelSheet = () => {
-    if (!wb) return;
-    sheetIdx++;
-    const ws = createDenseSheet(
-      currentSheetRows,
-      Math.max(1, columns.length),
-      colWidths
-    );
-    const sName =
-      sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
-        ? 'Combined'
-        : `Combined_${sheetIdx}`;
-    XLSX.utils.book_append_sheet(wb, ws, sName);
-    currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
-  };
-
   const flushWritableCsvChunks = async () => {
-    if (csvBuf.length >= 65_536) {
-      const chunk = encoder.encode(csvBuf.join('\r\n') + '\r\n');
-      if (writable) pendingWriteChunks.push(chunk.buffer as ArrayBuffer);
-      else csvParts.push(chunk);
+    if (csvBuf.length >= 32_768) {
+      const joined = csvBuf.join('\r\n') + '\r\n';
+      if (writable) pendingWriteChunks.push(encoder.encode(joined).buffer as ArrayBuffer);
+      else csvParts.push(joined);
       csvBuf = [];
     }
     if (writable && pendingWriteChunks.length > 0) {
@@ -2308,29 +2324,29 @@ async function combineMultipleFiles(
         }
         csvBuf.push(line);
       }
-      if (csvBuf.length >= 65_536) {
-        const chunk = encoder.encode(csvBuf.join('\r\n') + '\r\n');
+      if (csvBuf.length >= 32_768) {
+        const joined = csvBuf.join('\r\n') + '\r\n';
         if (writable) {
-          pendingWriteChunks.push(chunk.buffer as ArrayBuffer);
+          pendingWriteChunks.push(encoder.encode(joined).buffer as ArrayBuffer);
         } else {
-          csvParts.push(chunk);
+          csvParts.push(joined);
         }
         csvBuf = [];
       }
-    } else {
+    } else if (xlsxWriter) {
       if (applyRules && preparedExcelCols) {
-        currentSheetRows.push(
-          evaluateRowToExcelCells(aligned, preparedExcelCols, fileTimeCtx, wrapupMap) as XLSXTypes.CellObject[]
+        const rowCells = evaluateRowToExcelCells(aligned, preparedExcelCols, fileTimeCtx, wrapupMap);
+        const rowNum = xlsxWriter.getNextRowNum();
+        xlsxWriter.appendRawRow(
+          formatCellsToXmlRow(rowCells, rowNum, getPreparedStyleIdxs(preparedExcelCols), xlsxTextStyleIdx)
         );
       } else {
-        const rawExcelRow: XLSXTypes.CellObject[] = new Array(aligned.length);
-        for (let c = 0; c < aligned.length; c++) {
-          rawExcelRow[c] = { t: 's', v: aligned[c] ?? '', z: '@' };
-        }
-        currentSheetRows.push(rawExcelRow);
+        xlsxWriter.appendStringRow(aligned);
       }
-      if (currentSheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
-        flushExcelSheet();
+      if (xlsxWriter.getActiveRowCount() >= EXCEL_MAX_DATA_ROWS) {
+        void xlsxWriter.finishSheet();
+        sheetIdx++;
+        xlsxWriter.beginSheet(`Combined_${sheetIdx}`, headerNames, colWidths);
       }
     }
     totalCombinedRows++;
@@ -2551,11 +2567,11 @@ async function combineMultipleFiles(
 
   if (format === 'csv') {
     if (csvBuf.length > 0) {
-      const tail = encoder.encode(csvBuf.join('\r\n'));
+      const tailStr = csvBuf.join('\r\n');
       if (writable) {
-        await writable.write(tail);
+        await writable.write(encoder.encode(tailStr));
       } else {
-        csvParts.push(tail);
+        csvParts.push(tailStr);
       }
     }
     if (writable) {
@@ -2578,21 +2594,15 @@ async function combineMultipleFiles(
       splitSheets: 1,
     });
   } else {
-    if (currentSheetRows.length > 1 || sheetIdx === 0) {
-      flushExcelSheet();
-    }
     self.postMessage({
       type: 'COMBINE_PROGRESS',
-      phase: 'Compressing combined .xlsx…',
+      phase: 'Finalizing combined .xlsx…',
       rowsCombined: totalCombinedRows,
       fileIndex: files.length,
       totalFiles: files.length,
-      percent: 98,
+      percent: 96,
     });
-    const out = XLSX.write(wb!, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([out], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
+    const blob = await xlsxWriter!.buildBlob();
     if (fileHandle) {
       const xWritable = await fileHandle.createWritable();
       await xWritable.write(blob);
@@ -6039,7 +6049,7 @@ async function exportCustomerMapping(
     return;
   }
 
-  // Excel (.xlsx) export with auto-split every 900,000 rows (Sheet1, Sheet2, Sheet3, ...)
+  // Fast streaming Excel (.xlsx) export with auto-split every 900,000 rows (Sheet1, Sheet2, ...)
   const exportStart =
     sheetIndex && sheetIndex >= 1
       ? Math.min(store.count, (sheetIndex - 1) * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
@@ -6050,30 +6060,18 @@ async function exportCustomerMapping(
       : store.count;
   const exportTotal = Math.max(0, exportEnd - exportStart);
 
-  await ensureXlsx();
-  const wb = XLSX.utils.book_new();
-  const headerCells: XLSXTypes.CellObject[] = exportHeaders.map((h) => ({
-    t: 's',
-    v: h,
-    z: '@',
-  }));
-  const colWidths = exportHeaders.map((h) => ({
-    wch: Math.max(12, Math.min(34, h.length + 4)),
-  }));
-  let sheetRows: XLSXTypes.CellObject[][] = [headerCells];
-  let sheetIdx = 0;
+  const writer = new FastXlsxWriter();
+  const textStyle = writer.registerStyle('@');
+  const intStyle = writer.registerStyle('0');
+  const dec2Style = writer.registerStyle('0.00');
+  const ratioStyle = writer.registerStyle('0.0000');
+  const colWidths = exportHeaders.map((h) => Math.max(12, Math.min(34, h.length + 4)));
+  let sheetIdx = 1;
+  const initialSheetName = sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : 'Sheet1';
+  writer.beginSheet(initialSheetName, exportHeaders, colWidths);
 
-  const flushSheet = () => {
-    sheetIdx++;
-    const ws = createDenseSheet(sheetRows, exportHeaders.length, colWidths);
-    const sName =
-      sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : `Sheet${sheetIdx}`;
-    XLSX.utils.book_append_sheet(wb, ws, sName);
-    sheetRows = [headerCells];
-  };
-
-  const toExcelJoinedCell = (val: string): XLSXTypes.CellObject => {
-    if (!val) return { t: 's', v: '', z: '@' };
+  const writeJoinedXmlCell = (colIdx: number, rowNum: number, val: string): string => {
+    if (!val) return '';
     if (
       /^-?\d+(?:\.\d+)?$/.test(val) &&
       val.length <= 15 &&
@@ -6081,10 +6079,10 @@ async function exportCustomerMapping(
     ) {
       const n = Number(val);
       if (Number.isFinite(n)) {
-        return { t: 'n', v: n, z: val.includes('.') ? '0.00' : '0' };
+        return FastXlsxWriter.cellNumber(colIdx, rowNum, n, val.includes('.') ? dec2Style : intStyle);
       }
     }
-    return { t: 's', v: val, z: '@' };
+    return FastXlsxWriter.cellString(colIdx, rowNum, val, textStyle);
   };
 
   const hasExtraHeaders = extraHeaders.length > 0;
@@ -6108,47 +6106,52 @@ async function exportCustomerMapping(
     const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
     const conversionRatio = ans > 0 ? Number((orders / ans).toFixed(6)) : 0;
 
-    const rowCells: XLSXTypes.CellObject[] = [
-      isShortIntMsisdn
-        ? { t: 'n', v: Number(msisdnStr), z: '0' }
-        : { t: 's', v: msisdnStr, z: '@' },
-      { t: 'n', v: dialed, z: '0' },
-      { t: 'n', v: ans, z: '0' },
-      { t: 'n', v: store.s30[idx], z: '0' },
-      { t: 'n', v: store.s30Plus[idx], z: '0' },
-      { t: 'n', v: store.s45Plus[idx], z: '0' },
-      { t: 'n', v: store.s80Plus[idx], z: '0' },
-      { t: 'n', v: store.midnight[idx], z: '0' },
-      { t: 'n', v: store.earlyMorning[idx], z: '0' },
-      { t: 'n', v: store.morning[idx], z: '0' },
-      { t: 'n', v: store.noon[idx], z: '0' },
-      { t: 'n', v: store.afternoon[idx], z: '0' },
-      { t: 'n', v: store.evening[idx], z: '0' },
-      { t: 'n', v: store.night[idx], z: '0' },
-      { t: 'n', v: notRequiredNow, z: '0' },
-      { t: 'n', v: disconnectedCall, z: '0' },
-      { t: 's', v: computeDndStatus(store, idx), z: '@' },
-      { t: 's', v: computeTimePeriodSummary(store, idx), z: '@' },
-      { t: 'n', v: ansRatio, z: '0.0000' },
-      { t: 'n', v: notRequiredNowRatio, z: '0.0000' },
-      { t: 'n', v: disconnectedCallRatio, z: '0.0000' },
-      { t: 'n', v: conversionRatio, z: '0.0000' },
-      { t: 's', v: computeFinalCallStatus(store, idx), z: '@' },
-    ];
+    const r = writer.getNextRowNum();
+    let rowXml =
+      (isShortIntMsisdn
+        ? FastXlsxWriter.cellNumber(0, r, Number(msisdnStr), intStyle)
+        : FastXlsxWriter.cellString(0, r, msisdnStr, textStyle)) +
+      FastXlsxWriter.cellNumber(1, r, dialed, intStyle) +
+      FastXlsxWriter.cellNumber(2, r, ans, intStyle) +
+      FastXlsxWriter.cellNumber(3, r, store.s30[idx], intStyle) +
+      FastXlsxWriter.cellNumber(4, r, store.s30Plus[idx], intStyle) +
+      FastXlsxWriter.cellNumber(5, r, store.s45Plus[idx], intStyle) +
+      FastXlsxWriter.cellNumber(6, r, store.s80Plus[idx], intStyle) +
+      FastXlsxWriter.cellNumber(7, r, store.midnight[idx], intStyle) +
+      FastXlsxWriter.cellNumber(8, r, store.earlyMorning[idx], intStyle) +
+      FastXlsxWriter.cellNumber(9, r, store.morning[idx], intStyle) +
+      FastXlsxWriter.cellNumber(10, r, store.noon[idx], intStyle) +
+      FastXlsxWriter.cellNumber(11, r, store.afternoon[idx], intStyle) +
+      FastXlsxWriter.cellNumber(12, r, store.evening[idx], intStyle) +
+      FastXlsxWriter.cellNumber(13, r, store.night[idx], intStyle) +
+      FastXlsxWriter.cellNumber(14, r, notRequiredNow, intStyle) +
+      FastXlsxWriter.cellNumber(15, r, disconnectedCall, intStyle) +
+      FastXlsxWriter.cellString(16, r, computeDndStatus(store, idx), textStyle) +
+      FastXlsxWriter.cellString(17, r, computeTimePeriodSummary(store, idx), textStyle) +
+      FastXlsxWriter.cellNumber(18, r, ansRatio, ratioStyle) +
+      FastXlsxWriter.cellNumber(19, r, notRequiredNowRatio, ratioStyle) +
+      FastXlsxWriter.cellNumber(20, r, disconnectedCallRatio, ratioStyle) +
+      FastXlsxWriter.cellNumber(21, r, conversionRatio, ratioStyle) +
+      FastXlsxWriter.cellString(22, r, computeFinalCallStatus(store, idx), textStyle);
+
     if (hasExtraHeaders) {
       const extraValues = lookupOrderedExtraValues(store, idx);
       if (extraValues && extraValues.length > 0) {
         for (let e = 0; e < extraValues.length; e++) {
-          rowCells.push(toExcelJoinedCell(extraValues[e]));
+          rowXml += writeJoinedXmlCell(23 + e, r, extraValues[e]);
         }
       }
     }
-    sheetRows.push(rowCells);
-    if (sheetRows.length - 1 >= CUSTOMER_MAPPING_EXCEL_MAX_ROWS) {
-      flushSheet();
+    writer.appendRawRow(rowXml);
+
+    if (writer.getActiveRowCount() >= CUSTOMER_MAPPING_EXCEL_MAX_ROWS) {
+      void writer.finishSheet();
+      sheetIdx++;
+      writer.beginSheet(`Sheet${sheetIdx}`, exportHeaders, colWidths);
     }
+
     const doneCount = pos - exportStart + 1;
-    if ((doneCount & 16383) === 0) {
+    if ((doneCount & 4095) === 0) {
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
         self.postMessage({
@@ -6161,20 +6164,13 @@ async function exportCustomerMapping(
     }
   }
 
-  if (sheetRows.length > 1 || sheetIdx === 0) {
-    flushSheet();
-  }
-
   self.postMessage({
     type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-    phase: 'Compressing Excel workbook…',
-    percent: 98,
+    phase: 'Finalizing Excel workbook…',
+    percent: 96,
   });
 
-  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-  const blob = new Blob([out], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
+  const blob = await writer.buildBlob();
 
   if (fileHandle) {
     const writable = await fileHandle.createWritable();
@@ -6409,16 +6405,58 @@ self.onmessage = async (e: MessageEvent) => {
       }
 
       case 'EXPORT': {
-        await exportDataset(
-          msg.columns,
-          msg.globalStrategy,
-          msg.format,
-          msg.fileName,
-          msg.includeBom,
-          msg.overrides,
-          msg.fileHandle,
-          msg.wrapupMap
-        );
+        try {
+          await exportDataset(
+            msg.columns,
+            msg.globalStrategy,
+            msg.format,
+            msg.fileName,
+            msg.includeBom,
+            msg.overrides,
+            msg.fileHandle,
+            msg.wrapupMap
+          );
+        } catch (err: unknown) {
+          const errMessage = err instanceof Error ? err.message : String(err);
+          console.error('Export error in worker:', err);
+          self.postMessage({
+            type: 'ERROR',
+            message: `Export failed: ${errMessage}`,
+          });
+        }
+        break;
+      }
+
+      case 'PREPARE_EXPORT': {
+        try {
+          const csvBlob = await buildExportBlob(
+            msg.columns,
+            msg.globalStrategy,
+            'csv',
+            msg.includeBom ?? true,
+            msg.overrides,
+            msg.wrapupMap
+          );
+          let xlsxBlob: Blob | undefined;
+          if ((currentMeta?.rowCount ?? 0) <= 200_000) {
+            xlsxBlob = await buildExportBlob(
+              msg.columns,
+              msg.globalStrategy,
+              'xlsx',
+              false,
+              msg.overrides,
+              msg.wrapupMap
+            );
+          }
+          self.postMessage({
+            type: 'EXPORT_PREPARED',
+            version: msg.version,
+            csvBlob,
+            xlsxBlob,
+          });
+        } catch (err) {
+          console.warn('PREPARE_EXPORT failed in worker:', err);
+        }
         break;
       }
 

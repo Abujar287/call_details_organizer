@@ -80,15 +80,76 @@ export async function pickSaveTarget(
 
 /**
  * Standard browser download fallback when no FileSystemFileHandle is available.
+ * Hardened against detached elements, prematurely revoked URLs, display:none suppression,
+ * and sandbox iframe download restrictions.
  */
-export function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+export function triggerBlobDownload(blob: Blob, fileName: string): boolean {
+  try {
+    if (!blob || !(blob instanceof Blob)) {
+      console.error('triggerBlobDownload: invalid blob received', blob);
+      return false;
+    }
+
+    // 1. IE / legacy Edge support
+    const nav = window.navigator as unknown as {
+      msSaveOrOpenBlob?: (b: Blob, name: string) => boolean;
+    };
+    if (typeof nav.msSaveOrOpenBlob === 'function') {
+      return nav.msSaveOrOpenBlob(blob, fileName);
+    }
+
+    // 2. Create Object URL
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+
+    // Set attributes for maximum cross-browser compliance
+    link.href = url;
+    link.download = fileName;
+    link.setAttribute('download', fileName);
+    link.setAttribute('href', url);
+    link.setAttribute('target', '_self');
+    link.rel = 'noopener noreferrer';
+
+    // Must be in DOM and renderable (not display: none) so synthetic clicks are honored in iframe/sandbox contexts
+    link.style.position = 'fixed';
+    link.style.top = '-9999px';
+    link.style.left = '-9999px';
+    link.style.width = '1px';
+    link.style.height = '1px';
+    link.style.opacity = '0';
+    link.style.pointerEvents = 'none';
+    link.tabIndex = -1;
+    link.setAttribute('aria-hidden', 'true');
+
+    document.body.appendChild(link);
+
+    // Dispatch click event via MouseEvent and fallback to .click()
+    try {
+      const clickEvent = new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+      });
+      link.dispatchEvent(clickEvent);
+    } catch {
+      link.click();
+    }
+
+    // Retain link in DOM and do NOT revoke URL for 60 seconds so browser download manager finishes saving file
+    setTimeout(() => {
+      try {
+        if (link.parentNode) {
+          link.parentNode.removeChild(link);
+        }
+      } catch {}
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }, 60000);
+
+    return true;
+  } catch (err) {
+    console.error('triggerBlobDownload error:', err);
+    return false;
+  }
 }

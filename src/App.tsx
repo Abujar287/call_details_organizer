@@ -41,6 +41,7 @@ import {
 import {
   triggerBlobDownload,
 } from './utils/saveFile';
+import { buildInstantCsvBlob } from './utils/instantExport';
 import {
   createOrganizerDefaultColumns,
   formatBytes,
@@ -327,6 +328,7 @@ export default function App() {
           setIsParsing(false);
           setParseProgress(null);
           setParseError(null);
+
           if (msg.needsSheetPicker) {
             setShowSheetPicker(true);
           }
@@ -682,6 +684,41 @@ export default function App() {
       }
     };
 
+    const handleWorkerFatalError = (message: string) => {
+      setIsParsing(false);
+      setParseProgress(null);
+      setIsExporting(false);
+      setExportProgress(null);
+      setIsLoadingPage(false);
+      setIsLoadingCombinerPreview(false);
+      setIsCombining(false);
+      setCombineProgress(null);
+      setIsScanningErrors(false);
+      setErrorScanProgress(null);
+      setIsBuildingCustomerMapping(false);
+      setCustomerMappingProgress(null);
+      setIsLoadingCustomerMappingPage(false);
+      setIsExportingCustomerMapping(false);
+      setCustomerMappingExportProgress(null);
+      setIsLoadingOrderedCustomer(false);
+      setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
+      if (activeTabRef.current === 'combiner') {
+        setCombineError(message);
+        setOrderedCustomerError(message);
+      } else {
+        setParseError(message);
+      }
+      showToast(message);
+    };
+
+    worker.onerror = (event) => {
+      handleWorkerFatalError(event.message || 'Background worker failed unexpectedly.');
+    };
+
+    worker.onmessageerror = () => {
+      handleWorkerFatalError('Failed to transfer data from background worker.');
+    };
+
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (combinerPoolModulePromise) {
@@ -919,14 +956,35 @@ export default function App() {
       fileName: string;
       includeBom: boolean;
     }) => {
-      if (!workerRef.current || !meta) return;
+      if (!meta) return;
       const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
+      // 1. Synchronous client-side generation if dataset is available on main thread
+      if (
+        sampleRowsRef.current.length > 0 &&
+        sampleRowsRef.current.length >= meta.rowCount &&
+        opts.format === 'csv'
+      ) {
+        const clientBlob = buildInstantCsvBlob(
+          columns,
+          sampleRowsRef.current,
+          opts.includeBom,
+          singleOverrides,
+          singleWrapupMap
+        );
+        triggerBlobDownload(clientBlob, finalFileName);
+        showToast(`Downloaded ${finalFileName}`);
+        setShowExportModal(false);
+        return;
+      }
+
+      // 2. High-speed worker streaming export pipeline with live % progress
+      if (!workerRef.current) return;
       setIsExporting(true);
       setExportProgress({
         phase: opts.format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…',
         rowsLoaded: 0,
-        percent: 2,
+        percent: 1,
       });
 
       workerRef.current.postMessage({
@@ -941,8 +999,25 @@ export default function App() {
         wrapupMap: singleWrapupMap,
       });
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast]
   );
+
+  const handleDirectExport = useCallback(
+    (format: ExportFormat) => {
+      if (!meta) return;
+      const base = meta.fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data';
+      void handleExport({
+        format,
+        fileName: `${base}.${format}`,
+        includeBom: true,
+      });
+    },
+    [meta, handleExport]
+  );
+
+  const handleOpenExportModal = useCallback(() => {
+    setShowExportModal(true);
+  }, []);
 
   const handleLoadOrderedCustomerFile = useCallback((file: File) => {
     if (!workerRef.current) return;
@@ -1635,14 +1710,39 @@ export default function App() {
 
         <div className="flex items-center gap-2 shrink-0">
           {activeTab === 'organizer' && meta && (
-            <button
-              type="button"
-              onClick={() => setShowExportModal(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Export
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleDirectExport('csv')}
+                disabled={isExporting}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                title="Export directly to CSV (.csv) with UTF-8 BOM"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export CSV</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleDirectExport('xlsx')}
+                disabled={isExporting}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                title="Export directly to Excel (.xlsx)"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                <span>Export Excel</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenExportModal}
+                disabled={isExporting}
+                className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#475569] hover:text-[#0f172a] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                title="Custom file name & export settings"
+              >
+                Options…
+              </button>
+            </div>
           )}
         </div>
       </header>
@@ -1847,6 +1947,44 @@ export default function App() {
             )}
           </Suspense>
         </>
+      )}
+
+      {/* Live Export Progress Banner for File Data Organizer */}
+      {isExporting && exportProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 right-5 z-50 w-84 sm:w-96 rounded-xl border border-[#bbf7d0] bg-white p-4 shadow-2xl animate-in fade-in slide-in-from-top-3 duration-200"
+        >
+          <div className="flex items-center justify-between gap-3 mb-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
+              </span>
+              <span className="text-xs font-semibold text-[#0f172a] truncate">
+                {exportProgress.phase || 'Exporting file…'}
+              </span>
+            </div>
+            <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
+              {exportProgress.percent ?? 0}%
+            </span>
+          </div>
+
+          <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
+            <div
+              className="h-full bg-[#15803d] transition-all duration-200 ease-out rounded-full"
+              style={{ width: `${Math.min(100, Math.max(3, exportProgress.percent ?? 0))}%` }}
+            />
+          </div>
+
+          <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
+            <span className="font-mono tabular-nums">
+              {(exportProgress.rowsLoaded ?? 0).toLocaleString()} / {meta?.rowCount.toLocaleString()} rows
+            </span>
+            <span className="text-[#15803d] font-medium">Downloading to your folder</span>
+          </div>
+        </div>
       )}
 
       {wrapupModal.isOpen && (

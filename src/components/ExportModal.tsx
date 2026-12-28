@@ -14,14 +14,18 @@ interface ExportModalProps {
   meta: DatasetMeta;
   columns: ColumnConfig[];
   globalErrorHandling: ErrorHandlingStrategy;
-  isExporting: boolean;
-  exportProgress: ParseProgress | null;
+  isExporting?: boolean;
+  exportProgress?: ParseProgress | null;
   onExport: (opts: {
     format: ExportFormat;
     fileName: string;
     includeBom: boolean;
   }) => void;
   onClose: () => void;
+  prebuiltBlobs?: {
+    csv?: Blob | null;
+    xlsx?: Blob | null;
+  };
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -29,17 +33,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   meta,
   columns,
   globalErrorHandling,
+  isExporting = false,
+  exportProgress,
   onExport,
   onClose,
 }) => {
   const [format, setFormat] = useState<ExportFormat>('csv');
-  const today = new Date().toISOString().slice(0, 10);
-  const getTimestampedName = (fmt: ExportFormat) => {
-    const base = meta.fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'report';
-    return `${base}_${today}.${fmt}`;
+
+  const getCleanBaseName = (rawName: string) => {
+    return rawName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data';
   };
 
-  const [fileName, setFileName] = useState(() => getTimestampedName('csv'));
+  const getInitialFileName = (fmt: ExportFormat) => {
+    return `${getCleanBaseName(meta.fileName)}.${fmt}`;
+  };
+
+  const [fileName, setFileName] = useState(() => getInitialFileName('csv'));
   const [includeBom, setIncludeBom] = useState(true);
   const [isDebounced, setIsDebounced] = useState(false);
   const fileNameInputRef = useRef<HTMLInputElement | null>(null);
@@ -47,7 +56,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      const nextName = getTimestampedName(format);
+      const nextName = getInitialFileName(format);
       setFileName(nextName);
       requestAnimationFrame(() => {
         const input = fileNameInputRef.current;
@@ -57,37 +66,43 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         input.setSelectionRange(0, dotIdx > 0 ? dotIdx : nextName.length);
       });
     }
-  }, [isOpen, meta.fileName, format]);
+  }, [isOpen, meta.fileName]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isExporting) {
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose]);
+  }, [isOpen, isExporting, onClose]);
 
   const handleFormatChange = (next: ExportFormat) => {
     setFormat(next);
-    const stripped = fileName.replace(/\.(xlsx|xls|csv)$/i, '').replace(/_\d{4}-\d{2}-\d{2}$/, '').trim() || 'report';
-    setFileName(`${stripped}_${today}.${next}`);
+    const base = getCleanBaseName(fileName);
+    setFileName(`${base}.${next}`);
   };
 
-  const handleDownload = () => {
-    if (isDebounced) return;
+  const handleDownload = (e?: React.MouseEvent | React.KeyboardEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (isDebounced || isExporting) return;
     setIsDebounced(true);
     setTimeout(() => setIsDebounced(false), 300);
 
+    const targetName = fileName.trim() || getInitialFileName(format);
+
+    // Invoke onExport handler (App.tsx applies getUniqueExportName once and triggers worker)
     onExport({
       format,
-      fileName: fileName.trim() || `report_${today}.${format}`,
+      fileName: targetName,
       includeBom,
     });
-    onClose();
   };
 
   if (!isOpen) return null;
@@ -107,7 +122,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       onClick={(e) => {
         const shouldClose =
           mouseDownOnBackdropRef.current &&
-          e.target === e.currentTarget;
+          e.target === e.currentTarget &&
+          !isExporting;
         mouseDownOnBackdropRef.current = false;
         if (shouldClose) onClose();
       }}
@@ -143,23 +159,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#f1f5f9] border border-[#e2e8f0]">
             <button
               type="button"
+              disabled={isExporting}
               onClick={() => handleFormatChange('csv')}
               className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                 format === 'csv'
                   ? 'bg-[#15803d] text-white shadow-sm'
                   : 'text-[#475569] hover:text-[#0f172a]'
-              }`}
+              } ${isExporting ? 'opacity-60 cursor-not-allowed' : ''}`}
             >
               CSV (.csv)
             </button>
             <button
               type="button"
+              disabled={isExporting}
               onClick={() => handleFormatChange('xlsx')}
               className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                 format === 'xlsx'
                   ? 'bg-[#15803d] text-white shadow-sm'
                   : 'text-[#475569] hover:text-[#0f172a]'
-              }`}
+              } ${isExporting ? 'opacity-60 cursor-not-allowed' : ''}`}
             >
               Excel (.xlsx)
             </button>
@@ -173,17 +191,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               ref={fileNameInputRef}
               id="export-file-name"
               type="text"
+              disabled={isExporting}
               value={fileName}
               onChange={(e) => setFileName(e.target.value)}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
                   e.stopPropagation();
                 } else if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleDownload();
+                  handleDownload(e);
                 }
               }}
-              className="w-full rounded-lg border border-[#cbd5e1] bg-white px-3 py-2 text-sm font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+              className="w-full rounded-lg border border-[#cbd5e1] bg-white px-3 py-2 text-sm font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none disabled:bg-[#f8fafc] disabled:text-[#64748b]"
             />
           </div>
 
@@ -191,6 +209,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer select-none">
               <input
                 type="checkbox"
+                disabled={isExporting}
                 checked={includeBom}
                 onChange={(e) => setIncludeBom(e.target.checked)}
                 className="h-4 w-4 rounded border-[#cbd5e1] accent-[#15803d]"
@@ -208,6 +227,32 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
 
+          {isExporting && (
+            <div className="rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] p-3.5 space-y-2 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#166534]">
+                <span className="flex items-center gap-2">
+                  <span className="h-2 w-2 rounded-full bg-[#15803d] animate-pulse" />
+                  {exportProgress?.phase || (format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…')}
+                </span>
+                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums">
+                  {exportProgress?.percent ?? 0}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#dcfce7] overflow-hidden">
+                <div
+                  className="h-full bg-[#15803d] transition-all duration-200 rounded-full"
+                  style={{ width: `${Math.min(100, Math.max(3, exportProgress?.percent ?? 0))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-[#166534]">
+                <span className="font-mono tabular-nums">
+                  {(exportProgress?.rowsLoaded ?? 0).toLocaleString()} / {meta.rowCount.toLocaleString()} rows
+                </span>
+                <span>Saving to Downloads folder</span>
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between text-xs text-[#64748b] pt-2 border-t border-[#e2e8f0]">
             <span>On error</span>
             <span className="text-[#0f172a] font-medium">{ERROR_HANDLING_LABELS[globalErrorHandling]}</span>
@@ -217,12 +262,28 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="flex items-center justify-end gap-2 border-t border-[#e2e8f0] px-5 py-3.5 bg-[#f8fafc]">
           <button
             type="button"
-            disabled={isDebounced}
-            onClick={handleDownload}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={onClose}
+            className="px-3 py-2 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#475569] cursor-pointer"
           >
-            <Download className="h-3.5 w-3.5" />
-            Download
+            {isExporting ? 'Close window' : 'Cancel'}
+          </button>
+          <button
+            type="button"
+            disabled={isDebounced || isExporting}
+            onClick={(e) => handleDownload(e)}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isExporting ? (
+              <>
+                <div className="h-3.5 w-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin shrink-0" />
+                <span>Exporting ({exportProgress?.percent ?? 0}%)</span>
+              </>
+            ) : (
+              <>
+                <Download className="h-3.5 w-3.5" />
+                <span>Download</span>
+              </>
+            )}
           </button>
         </div>
       </div>
