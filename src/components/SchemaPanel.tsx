@@ -9,7 +9,7 @@ import {
   DateOutputFormat,
   DurationOutputFormat,
 } from '../types/schema';
-import { normalizeHeaderKey } from '../utils/typeEngine';
+import { normalizeHeaderKey } from '../utils/formatters';
 
 interface SchemaPanelProps {
   columns: ColumnConfig[];

@@ -41,15 +41,12 @@ import {
 import {
   triggerBlobDownload,
 } from './utils/saveFile';
-import { buildInstantCsvBlob } from './utils/instantExport';
 import {
-  createOrganizerDefaultColumns,
   formatBytes,
   formatDuration,
   getUniqueExportName,
-  inferColumnType,
   normalizeHeaderKey,
-} from './utils/typeEngine';
+} from './utils/formatters';
 
 const CombinerView = lazy(() =>
   import('./components/CombinerView').then((m) => ({ default: m.CombinerView }))
@@ -79,6 +76,44 @@ function loadCombinerPool() {
     combinerPoolModulePromise = import('./utils/combinerPool');
   }
   return combinerPoolModulePromise;
+}
+
+let typeEngineModuleCache: typeof import('./utils/typeEngine') | null = null;
+let typeEngineModulePromise: Promise<typeof import('./utils/typeEngine')> | null = null;
+function loadTypeEngine() {
+  if (typeEngineModuleCache) return Promise.resolve(typeEngineModuleCache);
+  if (!typeEngineModulePromise) {
+    typeEngineModulePromise = import('./utils/typeEngine').then((mod) => {
+      typeEngineModuleCache = mod;
+      return mod;
+    });
+  }
+  return typeEngineModulePromise;
+}
+
+let instantExportModulePromise: Promise<typeof import('./utils/instantExport')> | null = null;
+function loadInstantExport() {
+  if (!instantExportModulePromise) {
+    instantExportModulePromise = import('./utils/instantExport');
+  }
+  return instantExportModulePromise;
+}
+
+let organizerPrefetched = false;
+function prefetchOrganizerChunks() {
+  if (organizerPrefetched) return;
+  organizerPrefetched = true;
+  void import('./components/SchemaPanel');
+  void import('./components/PreviewTable');
+  void loadTypeEngine();
+}
+
+let combinerPrefetched = false;
+function prefetchCombinerChunks() {
+  if (combinerPrefetched) return;
+  combinerPrefetched = true;
+  void import('./components/CombinerView');
+  void loadCombinerPool();
 }
 
 export default function App() {
@@ -240,39 +275,16 @@ export default function App() {
   pageSizeRef.current = pageSize;
   pageRowsCountRef.current = pageRows.length;
 
-  // Idle-preload secondary chunks after initial paint so workspace/tab switching stays instant
-  useEffect(() => {
-    const preload = () => {
-      void import('./components/SchemaPanel');
-      void import('./components/PreviewTable');
-      void import('./components/CombinerView');
-      void loadCombinerPool();
-    };
-    const w = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (typeof w.requestIdleCallback === 'function') {
-      const idleId = w.requestIdleCallback(preload, { timeout: 1200 });
-      return () => w.cancelIdleCallback?.(idleId);
-    }
-    const timer = window.setTimeout(preload, 250);
-    return () => window.clearTimeout(timer);
-  }, []);
+  const parseGenerationRef = useRef(0);
 
-  // Boot dedicated Web Worker once
-  useEffect(() => {
+  // Create dedicated Web Worker lazily on first use (or when a saved reference file exists)
+  const ensureWorker = useCallback((): Worker => {
+    if (workerRef.current) return workerRef.current;
+
     const worker = new Worker(new URL('./workers/dataWorker.ts', import.meta.url), {
       type: 'module',
     });
     workerRef.current = worker;
-
-    void loadSavedOrderedCustomerFile().then((savedFile) => {
-      if (savedFile && workerRef.current === worker) {
-        setIsLoadingOrderedCustomer(true);
-        worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
-      }
-    });
 
     worker.onmessage = (e: MessageEvent) => {
       const msg = e.data;
@@ -306,31 +318,41 @@ export default function App() {
           const nextMeta: DatasetMeta = msg.meta;
           const samples: string[][] = msg.sampleRows ?? [];
           sampleRowsRef.current = samples;
+          const gen = parseGenerationRef.current;
 
-          const nextCols = createOrganizerDefaultColumns(
-            nextMeta.headers,
-            samples,
-            nextMeta.fileName
-          );
-          setMeta(nextMeta);
-          setColumns(nextCols);
-          setSelectedColumnId(nextCols[0]?.id ?? null);
-          setSingleOverrides({});
-          setSingleWrapupMap({});
+          const applyParsed = (te: typeof import('./utils/typeEngine')) => {
+            if (parseGenerationRef.current !== gen) return;
+            const nextCols = te.createOrganizerDefaultColumns(
+              nextMeta.headers,
+              samples,
+              nextMeta.fileName
+            );
+            setMeta(nextMeta);
+            setColumns(nextCols);
+            setSelectedColumnId(nextCols[0]?.id ?? null);
+            setSingleOverrides({});
+            setSingleWrapupMap({});
 
-          setPage(1);
-          setSearchQuery('');
-          setErrorsOnly(false);
-          setPageRows(msg.initialPage ?? []);
-          setTotalFiltered(nextMeta.rowCount);
-          setIsLoadingPage(false);
+            setPage(1);
+            setSearchQuery('');
+            setErrorsOnly(false);
+            setPageRows(msg.initialPage ?? []);
+            setTotalFiltered(nextMeta.rowCount);
+            setIsLoadingPage(false);
 
-          setIsParsing(false);
-          setParseProgress(null);
-          setParseError(null);
+            setIsParsing(false);
+            setParseProgress(null);
+            setParseError(null);
 
-          if (msg.needsSheetPicker) {
-            setShowSheetPicker(true);
+            if (msg.needsSheetPicker) {
+              setShowSheetPicker(true);
+            }
+          };
+
+          if (typeEngineModuleCache) {
+            applyParsed(typeEngineModuleCache);
+          } else {
+            void loadTypeEngine().then(applyParsed);
           }
           break;
         }
@@ -719,15 +741,31 @@ export default function App() {
       handleWorkerFatalError('Failed to transfer data from background worker.');
     };
 
+    return worker;
+  }, [showToast]);
+
+  // Restore saved Ordered Customer reference file on mount; only boot the worker if one exists
+  useEffect(() => {
+    let cancelled = false;
+    void loadSavedOrderedCustomerFile().then((savedFile) => {
+      if (cancelled || !savedFile) return;
+      const worker = ensureWorker();
+      setIsLoadingOrderedCustomer(true);
+      worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
+    });
+
     return () => {
+      cancelled = true;
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
       }
-      worker.terminate();
-      workerRef.current = null;
+      if (workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
     };
-  }, [showToast]);
+  }, [ensureWorker]);
 
   // Store latest columns/strategy/overrides so pagination requests stay fresh
   const columnsRef = useRef(columns);
@@ -782,41 +820,51 @@ export default function App() {
     });
   }, [columns, globalErrorHandling, singleWrapupMap]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleFileSelected = useCallback((file: File) => {
-    if (!workerRef.current) return;
-    singleFileRef.current = file;
-    setIsParsing(true);
-    setParseError(null);
-    setParseProgress({ phase: 'Opening file…', rowsLoaded: 0, percent: 2 });
-    workerRef.current.postMessage({ type: 'PARSE_FILE', file });
-  }, []);
+  const handleFileSelected = useCallback(
+    (file: File) => {
+      prefetchOrganizerChunks();
+      const worker = ensureWorker();
+      singleFileRef.current = file;
+      setIsParsing(true);
+      setParseError(null);
+      setParseProgress({ phase: 'Opening file…', rowsLoaded: 0, percent: 2 });
+      worker.postMessage({ type: 'PARSE_FILE', file });
+    },
+    [ensureWorker]
+  );
 
   const handleLoadSample = useCallback(() => {
-    if (!workerRef.current) return;
+    prefetchOrganizerChunks();
+    const worker = ensureWorker();
     singleFileRef.current = null;
     setIsParsing(true);
     setParseError(null);
     void import('./utils/sampleData').then(({ buildSamplePayload }) => {
-      if (!workerRef.current) return;
+      if (workerRef.current !== worker) return;
       const payload = buildSamplePayload();
-      workerRef.current.postMessage({
+      worker.postMessage({
         type: 'LOAD_SAMPLE',
         meta: payload.meta,
         headers: payload.headers,
         rows: payload.rows,
       });
     });
-  }, []);
+  }, [ensureWorker]);
 
-  const handleSelectSheet = useCallback((sheetName: string) => {
-    if (!workerRef.current) return;
-    setShowSheetPicker(false);
-    setIsParsing(true);
-    setParseProgress({ phase: `Loading "${sheetName}"…`, rowsLoaded: 0 });
-    workerRef.current.postMessage({ type: 'SELECT_SHEET', sheetName });
-  }, []);
+  const handleSelectSheet = useCallback(
+    (sheetName: string) => {
+      prefetchOrganizerChunks();
+      const worker = ensureWorker();
+      setShowSheetPicker(false);
+      setIsParsing(true);
+      setParseProgress({ phase: `Loading "${sheetName}"…`, rowsLoaded: 0 });
+      worker.postMessage({ type: 'SELECT_SHEET', sheetName });
+    },
+    [ensureWorker]
+  );
 
   const handleReset = useCallback(() => {
+    parseGenerationRef.current++;
     workerRef.current?.postMessage({ type: 'RESET' });
     singleFileRef.current = null;
     sampleRowsRef.current = [];
@@ -845,68 +893,83 @@ export default function App() {
 
   const handleAutoDetectAll = useCallback(() => {
     if (!meta) return;
-    setColumns(createOrganizerDefaultColumns(meta.headers, sampleRowsRef.current, meta.fileName));
-    showToast('Auto-detected column types');
+    const apply = (te: typeof import('./utils/typeEngine')) => {
+      setColumns(te.createOrganizerDefaultColumns(meta.headers, sampleRowsRef.current, meta.fileName));
+      showToast('Auto-detected column types');
+    };
+    if (typeEngineModuleCache) {
+      apply(typeEngineModuleCache);
+    } else {
+      void loadTypeEngine().then(apply);
+    }
   }, [meta, showToast]);
 
   const handleMapColumnSource = useCallback(
     (colId: string, sourceIndex: number) => {
       if (!meta) return;
       const samples = sampleRowsRef.current;
-      setColumns((prev) =>
-        prev.map((col) => {
-          if (col.id !== colId) return col;
-          const isTimePeriod = normalizeHeaderKey(col.name) === 'timeperiod';
-          const isTalktimeMapping = normalizeHeaderKey(col.name) === 'talktimemapping';
-          const isAutoComputedField = isTimePeriod || isTalktimeMapping;
-          if (sourceIndex < 0) {
-            return {
-              ...col,
-              index: -1,
-              isComputed: isAutoComputedField,
-              type: isTimePeriod
-                ? 'time_period'
-                : isTalktimeMapping
-                  ? 'talktime_mapping'
-                  : col.type,
-            };
-          }
-          const srcHeader = meta.headers[sourceIndex] ?? '';
-          const colSamples = samples.map((r) => r[sourceIndex] ?? '');
-          const inf = inferColumnType(colSamples, srcHeader);
-          if (isTimePeriod) {
-            const isMatchingTimePeriod = normalizeHeaderKey(srcHeader) === 'timeperiod';
+      const apply = (te: typeof import('./utils/typeEngine') | null) => {
+        setColumns((prev) =>
+          prev.map((col) => {
+            if (col.id !== colId) return col;
+            const isTimePeriod = normalizeHeaderKey(col.name) === 'timeperiod';
+            const isTalktimeMapping = normalizeHeaderKey(col.name) === 'talktimemapping';
+            const isAutoComputedField = isTimePeriod || isTalktimeMapping;
+            if (sourceIndex < 0) {
+              return {
+                ...col,
+                index: -1,
+                isComputed: isAutoComputedField,
+                type: isTimePeriod
+                  ? 'time_period'
+                  : isTalktimeMapping
+                    ? 'talktime_mapping'
+                    : col.type,
+              };
+            }
+            const srcHeader = meta.headers[sourceIndex] ?? '';
+            const colSamples = samples.map((r) => r[sourceIndex] ?? '');
+            const inf = te!.inferColumnType(colSamples, srcHeader);
+            if (isTimePeriod) {
+              const isMatchingTimePeriod = normalizeHeaderKey(srcHeader) === 'timeperiod';
+              return {
+                ...col,
+                index: sourceIndex,
+                isComputed: false,
+                type: isMatchingTimePeriod ? 'time_period' : 'string',
+                dateOrderHint: inf.dateOrderHint,
+              };
+            }
+            if (isTalktimeMapping) {
+              const srcKey = normalizeHeaderKey(srcHeader);
+              const isMatchingTalkMap =
+                srcKey === 'talktimemapping' ||
+                srcKey === 'talktimeinsec' ||
+                srcKey === 'talktimesec' ||
+                srcKey === 'talktime';
+              return {
+                ...col,
+                index: sourceIndex,
+                isComputed: false,
+                type: isMatchingTalkMap ? 'talktime_mapping' : 'string',
+                dateOrderHint: inf.dateOrderHint,
+              };
+            }
             return {
               ...col,
               index: sourceIndex,
               isComputed: false,
-              type: isMatchingTimePeriod ? 'time_period' : 'string',
               dateOrderHint: inf.dateOrderHint,
             };
-          }
-          if (isTalktimeMapping) {
-            const srcKey = normalizeHeaderKey(srcHeader);
-            const isMatchingTalkMap =
-              srcKey === 'talktimemapping' ||
-              srcKey === 'talktimeinsec' ||
-              srcKey === 'talktimesec' ||
-              srcKey === 'talktime';
-            return {
-              ...col,
-              index: sourceIndex,
-              isComputed: false,
-              type: isMatchingTalkMap ? 'talktime_mapping' : 'string',
-              dateOrderHint: inf.dateOrderHint,
-            };
-          }
-          return {
-            ...col,
-            index: sourceIndex,
-            isComputed: false,
-            dateOrderHint: inf.dateOrderHint,
-          };
-        })
-      );
+          })
+        );
+      };
+
+      if (sourceIndex < 0 || typeEngineModuleCache) {
+        apply(typeEngineModuleCache);
+      } else {
+        void loadTypeEngine().then(apply);
+      }
     },
     [meta]
   );
@@ -965,6 +1028,7 @@ export default function App() {
         sampleRowsRef.current.length >= meta.rowCount &&
         opts.format === 'csv'
       ) {
+        const { buildInstantCsvBlob } = await loadInstantExport();
         const clientBlob = buildInstantCsvBlob(
           columns,
           sampleRowsRef.current,
@@ -979,7 +1043,7 @@ export default function App() {
       }
 
       // 2. High-speed worker streaming export pipeline with live % progress
-      if (!workerRef.current) return;
+      const worker = ensureWorker();
       setIsExporting(true);
       setExportProgress({
         phase: opts.format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…',
@@ -987,7 +1051,7 @@ export default function App() {
         percent: 1,
       });
 
-      workerRef.current.postMessage({
+      worker.postMessage({
         type: 'EXPORT',
         columns,
         globalStrategy: globalErrorHandling,
@@ -999,7 +1063,7 @@ export default function App() {
         wrapupMap: singleWrapupMap,
       });
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast, ensureWorker]
   );
 
   const handleDirectExport = useCallback(
@@ -1019,13 +1083,16 @@ export default function App() {
     setShowExportModal(true);
   }, []);
 
-  const handleLoadOrderedCustomerFile = useCallback((file: File) => {
-    if (!workerRef.current) return;
-    setIsLoadingOrderedCustomer(true);
-    setOrderedCustomerError(null);
-    void saveOrderedCustomerFile(file);
-    workerRef.current.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file });
-  }, []);
+  const handleLoadOrderedCustomerFile = useCallback(
+    (file: File) => {
+      const worker = ensureWorker();
+      setIsLoadingOrderedCustomer(true);
+      setOrderedCustomerError(null);
+      void saveOrderedCustomerFile(file);
+      worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file });
+    },
+    [ensureWorker]
+  );
 
   const handleClearOrderedCustomerFile = useCallback(() => {
     void clearSavedOrderedCustomerFile();
@@ -1176,13 +1243,13 @@ export default function App() {
           percent: 3,
           startedAt: Date.now(),
         });
-        workerRef.current?.postMessage({
+        ensureWorker().postMessage({
           type: 'INSPECT_FILES',
           items: newItems.map((it) => ({ id: it.id, file: it.file })),
         });
       }
     },
-    [showToast, handleLoadOrderedCustomerFile]
+    [showToast, handleLoadOrderedCustomerFile, ensureWorker]
   );
 
   const handleRemoveCombinerFile = useCallback((id: string) => {
@@ -1687,7 +1754,19 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab('combiner')}
+            onPointerEnter={() => {
+              prefetchCombinerChunks();
+              ensureWorker();
+            }}
+            onFocus={() => {
+              prefetchCombinerChunks();
+              ensureWorker();
+            }}
+            onClick={() => {
+              prefetchCombinerChunks();
+              ensureWorker();
+              setActiveTab('combiner');
+            }}
             className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'combiner'
                 ? 'bg-[#15803d] text-white shadow-sm'
@@ -1810,13 +1889,21 @@ export default function App() {
           />
         </Suspense>
       ) : !meta || isParsing ? (
-        <DropzoneView
-          onFileSelected={handleFileSelected}
-          onLoadSample={handleLoadSample}
-          isParsing={isParsing}
-          progress={parseProgress}
-          error={parseError}
-        />
+        <div
+          className="flex-1 flex flex-col min-h-0"
+          onDragEnter={() => {
+            prefetchOrganizerChunks();
+            ensureWorker();
+          }}
+        >
+          <DropzoneView
+            onFileSelected={handleFileSelected}
+            onLoadSample={handleLoadSample}
+            isParsing={isParsing}
+            progress={parseProgress}
+            error={parseError}
+          />
+        </div>
       ) : (
         <>
           {/* Compact Single-Line Summary Bar */}
