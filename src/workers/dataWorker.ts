@@ -1272,7 +1272,7 @@ async function buildExportBlob(
   includeBom: boolean,
   overrides?: RowOverrideMap,
   wrapupMap?: WrapupMapping
-): Promise<Blob> {
+): Promise<{ blob: Blob; splitSheets: number }> {
   const timeCtx = buildTimeRuleContext(columns);
   const totalExpectedRows =
     csvTotalRows > 0 ? csvTotalRows : excelRowCount > 0 ? excelRowCount : currentMeta?.rowCount ?? 0;
@@ -1321,7 +1321,10 @@ async function buildExportBlob(
     }
 
     postProgress('Exporting CSV…', totalExportedRows || totalExpectedRows, 100);
-    return new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+    return {
+      blob: new Blob(parts, { type: 'text/csv;charset=utf-8;' }),
+      splitSheets: 1,
+    };
   }
 
   // Fast streaming Excel (.xlsx) writer — bypasses slow SheetJS XLSX.write()
@@ -1363,7 +1366,7 @@ async function buildExportBlob(
   postProgress('Finalizing Excel file…', totalExcelRows || totalExpectedRows, 96);
   const blob = await writer.buildBlob();
   postProgress('Excel workbook ready', totalExcelRows || totalExpectedRows, 100);
-  return blob;
+  return { blob, splitSheets: sheetIdx };
 }
 
 async function exportDataset(
@@ -1380,8 +1383,16 @@ async function exportDataset(
     ? fileName
     : `${fileName}.${format}`;
 
+  const { blob, splitSheets } = await buildExportBlob(
+    columns,
+    globalStrategy,
+    format,
+    includeBom,
+    overrides,
+    wrapupMap
+  );
+
   if (fileHandle) {
-    const blob = await buildExportBlob(columns, globalStrategy, format, includeBom, overrides, wrapupMap);
     const writable = await fileHandle.createWritable();
     await writable.write(blob);
     await writable.close();
@@ -1389,13 +1400,12 @@ async function exportDataset(
       type: 'EXPORT_READY',
       streamedToDisk: true,
       fileName: finalName,
-      splitSheets: 1,
+      splitSheets,
     });
     return;
   }
 
-  const blob = await buildExportBlob(columns, globalStrategy, format, includeBom, overrides, wrapupMap);
-  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets: 1 });
+  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets });
 }
 
 function normKey(name: string): string {
@@ -6429,7 +6439,7 @@ self.onmessage = async (e: MessageEvent) => {
 
       case 'PREPARE_EXPORT': {
         try {
-          const csvBlob = await buildExportBlob(
+          const { blob: csvBlob } = await buildExportBlob(
             msg.columns,
             msg.globalStrategy,
             'csv',
@@ -6439,14 +6449,16 @@ self.onmessage = async (e: MessageEvent) => {
           );
           let xlsxBlob: Blob | undefined;
           if ((currentMeta?.rowCount ?? 0) <= 200_000) {
-            xlsxBlob = await buildExportBlob(
-              msg.columns,
-              msg.globalStrategy,
-              'xlsx',
-              false,
-              msg.overrides,
-              msg.wrapupMap
-            );
+            xlsxBlob = (
+              await buildExportBlob(
+                msg.columns,
+                msg.globalStrategy,
+                'xlsx',
+                false,
+                msg.overrides,
+                msg.wrapupMap
+              )
+            ).blob;
           }
           self.postMessage({
             type: 'EXPORT_PREPARED',

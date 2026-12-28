@@ -1,4 +1,4 @@
-import { ColumnConfig, RowOverrideMap, WrapupMapping } from '../types/schema';
+import { ColumnConfig, ErrorHandlingStrategy, RowOverrideMap, WrapupMapping } from '../types/schema';
 import {
   buildTimeRuleContext,
   evaluateRowToDisplayArray,
@@ -30,7 +30,8 @@ export function buildInstantCsvBlob(
   rows: string[][],
   includeBom = true,
   overrides?: RowOverrideMap,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  globalStrategy: ErrorHandlingStrategy = 'keep'
 ): Blob {
   const parts: BlobPart[] = [];
   if (includeBom) {
@@ -55,7 +56,7 @@ export function buildInstantCsvBlob(
     evaluateRowToDisplayArray(
       row,
       columns,
-      'keep',
+      globalStrategy,
       timeCtx,
       outDisplay,
       wrapupMap

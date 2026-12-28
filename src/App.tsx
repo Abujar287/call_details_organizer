@@ -1034,7 +1034,8 @@ export default function App() {
           sampleRowsRef.current,
           opts.includeBom,
           singleOverrides,
-          singleWrapupMap
+          singleWrapupMap,
+          globalErrorHandling
         );
         triggerBlobDownload(clientBlob, finalFileName);
         showToast(`Downloaded ${finalFileName}`);
@@ -1191,7 +1192,7 @@ export default function App() {
             onComplete: (summary) => {
               setInspectBatchProgress(null);
               if (summary.cachedMetas.length > 0) {
-                workerRef.current?.postMessage({
+                ensureWorker().postMessage({
                   type: 'SYNC_COMBINER_INDEX_CACHE',
                   items: summary.cachedMetas,
                 });
@@ -1340,10 +1341,11 @@ export default function App() {
       count: number;
       search: string;
     }) => {
-      if (!workerRef.current || combinerFiles.length === 0) return;
+      if (combinerFiles.length === 0) return;
+      const worker = ensureWorker();
       const reqId = ++combinerPreviewReqIdRef.current;
       setIsLoadingCombinerPreview(true);
-      workerRef.current.postMessage({
+      worker.postMessage({
         type: 'GET_COMBINER_PREVIEW_PAGE',
         requestId: reqId,
         mode: opts.mode,
@@ -1364,11 +1366,13 @@ export default function App() {
       globalErrorHandling,
       combinerOverrides,
       combinerWrapupMap,
+      ensureWorker,
     ]
   );
 
   const handleScanCombinedErrors = useCallback(() => {
-    if (!workerRef.current || combinerFiles.length === 0) return;
+    if (combinerFiles.length === 0) return;
+    const worker = ensureWorker();
     const startedAt = Date.now();
     errorScanStartRef.current = performance.now();
     setErrorScanDurationMs(null);
@@ -1417,7 +1421,7 @@ export default function App() {
       return;
     }
 
-    workerRef.current.postMessage({
+    worker.postMessage({
       type: 'SCAN_COMBINED_ERRORS',
       files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
       applyRules: combinerApplyRules,
@@ -1425,7 +1429,7 @@ export default function App() {
       overrides: combinerOverrides,
       wrapupMap: combinerWrapupMap,
     });
-  }, [combinerFiles, combinerApplyRules, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast]);
+  }, [combinerFiles, combinerApplyRules, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]);
 
   const handleUpdateCombinerOverride = useCallback(
     (rowKey: string, colIndex: number, value: string) => {
@@ -1466,7 +1470,8 @@ export default function App() {
   }, [showToast]);
 
   const handleOpenSingleWrapupModal = useCallback(() => {
-    if (!workerRef.current || !meta) return;
+    if (!meta) return;
+    const worker = ensureWorker();
     setWrapupModal({
       isOpen: true,
       scope: 'organizer',
@@ -1476,15 +1481,16 @@ export default function App() {
       isLoading: true,
       progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
     });
-    workerRef.current.postMessage({
+    worker.postMessage({
       type: 'GET_UNIQUE_WRAPUPS',
       columns,
       overrides: singleOverrides,
     });
-  }, [meta, columns, singleOverrides]);
+  }, [meta, columns, singleOverrides, ensureWorker]);
 
   const handleOpenCombinerWrapupModal = useCallback(() => {
-    if (!workerRef.current || combinerFiles.length === 0) return;
+    if (combinerFiles.length === 0) return;
+    const worker = ensureWorker();
     setWrapupModal({
       isOpen: true,
       scope: 'combiner',
@@ -1527,13 +1533,13 @@ export default function App() {
       return;
     }
 
-    workerRef.current.postMessage({
+    worker.postMessage({
       type: 'GET_COMBINED_UNIQUE_WRAPUPS',
       files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
       applyRules: combinerApplyRules,
       overrides: combinerOverrides,
     });
-  }, [combinerFiles, combinerApplyRules, combinerOverrides, showToast]);
+  }, [combinerFiles, combinerApplyRules, combinerOverrides, showToast, ensureWorker]);
 
   const handleCombineFiles = useCallback(
     async (opts: {
@@ -1542,7 +1548,8 @@ export default function App() {
       includeBom: boolean;
       applyRules: boolean;
     }) => {
-      if (!workerRef.current || combinerFiles.length === 0) return;
+      if (combinerFiles.length === 0) return;
+      const worker = ensureWorker();
       const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
       const startedAt = Date.now();
@@ -1597,7 +1604,7 @@ export default function App() {
         return;
       }
 
-      workerRef.current.postMessage({
+      worker.postMessage({
         type: 'COMBINE_FILES',
         files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
         format: opts.format,
@@ -1610,7 +1617,7 @@ export default function App() {
         wrapupMap: combinerWrapupMap,
       });
     },
-    [combinerFiles, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast]
+    [combinerFiles, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]
   );
 
   const handleChangeCombinerApplyRules = useCallback((val: boolean) => {
@@ -1619,7 +1626,8 @@ export default function App() {
   }, []);
 
   const handleBuildCustomerMapping = useCallback(() => {
-    if (!workerRef.current || combinerFiles.length === 0) return;
+    if (combinerFiles.length === 0) return;
+    const worker = ensureWorker();
     const startedAt = Date.now();
     customerMappingStartRef.current = performance.now();
     setCustomerMappingDurationMs(null);
@@ -1637,13 +1645,13 @@ export default function App() {
 
     // Always route through pooled engine so even 1 huge CSV splits across all CPU cores
     void loadCombinerPool().then(({ runPooledCustomerMapping }) => {
-      if (!workerRef.current) return;
+      if (workerRef.current !== worker) return;
       return runPooledCustomerMapping({
         files: combinerFiles,
         applyRules: combinerApplyRules,
         overrides: combinerOverrides,
         wrapupMap: combinerWrapupMap,
-        primaryWorker: workerRef.current,
+        primaryWorker: worker,
         onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
         onError: (message) => {
           setIsBuildingCustomerMapping(false);
@@ -1653,7 +1661,7 @@ export default function App() {
         },
       });
     });
-  }, [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, showToast]);
+  }, [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]);
 
   const handleRequestCustomerMappingPage = useCallback(
     (opts: {
