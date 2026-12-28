@@ -2530,24 +2530,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       {/* Bottom Edge-to-Edge Export Bar */}
       {subTab === 'customerMapping' ? (
         <div className="w-full border-t border-[#e2e8f0] bg-white px-6 py-3 shrink-0 space-y-2.5">
-          {isExportingCustomerMapping && customerMappingExportProgress && (
-            <div>
-              <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
-                <span className="font-semibold text-[#0f172a] truncate">
-                  {customerMappingExportProgress.phase}
-                </span>
-                <span className="font-mono font-bold tabular-nums text-[#15803d] whitespace-nowrap">
-                  {customerMappingExportProgress.percent}%
-                </span>
-              </div>
-              <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150"
-                  style={{ width: `${Math.max(3, customerMappingExportProgress.percent)}%` }}
-                />
-              </div>
-            </div>
-          )}
+
 
           {error && (
             <div
@@ -2683,42 +2666,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-4 w-4" />
-                {isExportingCustomerMapping
-                  ? 'Exporting…'
-                  : cmFormat === 'xlsx' && cmSheetCount > 1
-                    ? `Download Customer Mapping (${cmTotalCustomers.toLocaleString()} · ${cmSheetCount} Sheets)`
-                    : `Download Customer Mapping (${cmTotalCustomers.toLocaleString()})`}
+                {cmFormat === 'xlsx' && cmSheetCount > 1
+                  ? `Download Customer Mapping (${cmTotalCustomers.toLocaleString()} · ${cmSheetCount} Sheets)`
+                  : `Download Customer Mapping (${cmTotalCustomers.toLocaleString()})`}
               </button>
             </div>
           </div>
         </div>
       ) : (
         <div className="w-full border-t border-[#e2e8f0] bg-white px-6 py-3 shrink-0 space-y-2.5">
-          {isCombining && combineProgress && (
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-                <span className="font-semibold text-[#0f172a] truncate">
-                  {combineProgress.phase}
-                </span>
-                <div className="flex items-center gap-3 font-mono tabular-nums whitespace-nowrap">
-                  <span className="text-[#475569]">
-                    {combineProgress.rowsCombined.toLocaleString()} rows
-                  </span>
-                  <LiveElapsedTimer startedAt={combineProgress.startedAt} />
-                  <span className="font-bold text-[#15803d]">
-                    {combineProgress.percent}%
-                  </span>
-                </div>
-              </div>
-              <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150"
-                  style={{ width: `${Math.max(3, combineProgress.percent)}%` }}
-                />
-              </div>
-            </div>
-          )}
-
           {error && (
             <div
               role="alert"
@@ -2827,7 +2783,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-4 w-4" />
-                {isCombining ? 'Exporting…' : `Download (${files.length})`}
+                {`Download (${files.length})`}
               </button>
             </div>
           </div>

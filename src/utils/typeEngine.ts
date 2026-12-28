@@ -3078,4 +3078,21 @@ export function formatDuration(ms: number): string {
   return `${mins}m ${remSec.toFixed(1).padStart(4, '0')}s`;
 }
 
+const exportNameCounts = new Map<string, number>();
+
+export function getUniqueExportName(fileName: string, format: 'csv' | 'xlsx'): string {
+  const ext = `.${format}`;
+  const cleanName = fileName.replace(new RegExp(`\\${ext}$`, 'i'), '').trim() || 'data';
+  const baseName = cleanName.replace(/\s*\(\d+\)$/, '').trim();
+  const key = `${baseName.toLowerCase()}.${format}`;
+  
+  const count = exportNameCounts.get(key) || 0;
+  exportNameCounts.set(key, count + 1);
+
+  if (count === 0) {
+    return `${baseName}.${format}`;
+  }
+  return `${baseName} (${count}).${format}`;
+}
+
 

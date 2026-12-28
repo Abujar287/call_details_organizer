@@ -1159,7 +1159,7 @@ async function forEachSourceRow(
 
       byteOffset = end;
       const now = performance.now();
-      if (now - lastEmit > 150) {
+      if (now - lastEmit > 400) {
         postProgress(progressLabel, rowIndex, Math.round((byteOffset / csvFile.size) * 100));
         lastEmit = now;
       }
@@ -1184,7 +1184,7 @@ async function forEachSourceRow(
       if ((r & 32767) === 0) {
         if (onChunkBoundary) await onChunkBoundary();
         const now = performance.now();
-        if (now - lastEmit > 150) {
+        if (now - lastEmit > 400) {
           postProgress(progressLabel, r + 1, Math.round(((r + 1) / Math.max(1, total)) * 100));
           lastEmit = now;
         }
@@ -1279,7 +1279,7 @@ async function exportDataset(
           line += ',' + escapeCsvCell(outDisplay[c]);
         }
         buf.push(line);
-        if (buf.length >= 65_536) {
+        if (buf.length >= 131_072) {
           flushCsvBuffer();
         }
       },

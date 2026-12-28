@@ -39,13 +39,13 @@ import {
   saveOrderedCustomerFile,
 } from './utils/orderedCustomerStorage';
 import {
-  pickSaveTarget,
   triggerBlobDownload,
 } from './utils/saveFile';
 import {
   createOrganizerDefaultColumns,
   formatBytes,
   formatDuration,
+  getUniqueExportName,
   inferColumnType,
   normalizeHeaderKey,
 } from './utils/typeEngine';
@@ -920,16 +920,11 @@ export default function App() {
       includeBom: boolean;
     }) => {
       if (!workerRef.current || !meta) return;
-      const target = await pickSaveTarget(opts.fileName, opts.format);
-      if (target.mode === 'cancelled') return;
+      const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
       setIsExporting(true);
       setExportProgress({
-        phase: target.mode === 'handle'
-          ? 'Streaming to selected location…'
-          : opts.format === 'csv'
-            ? 'Exporting CSV…'
-            : 'Building Excel workbook…',
+        phase: opts.format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…',
         rowsLoaded: 0,
         percent: 2,
       });
@@ -939,14 +934,14 @@ export default function App() {
         columns,
         globalStrategy: globalErrorHandling,
         format: opts.format,
-        fileName: opts.fileName,
+        fileName: finalFileName,
         includeBom: opts.includeBom,
         overrides: singleOverrides,
-        fileHandle: target.fileHandle,
+        fileHandle: undefined,
         wrapupMap: singleWrapupMap,
       });
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap]
   );
 
   const handleLoadOrderedCustomerFile = useCallback((file: File) => {
@@ -1406,17 +1401,14 @@ export default function App() {
       applyRules: boolean;
     }) => {
       if (!workerRef.current || combinerFiles.length === 0) return;
-      const target = await pickSaveTarget(opts.fileName, opts.format);
-      if (target.mode === 'cancelled') return;
+      const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
       const startedAt = Date.now();
       combineStartRef.current = performance.now();
       setIsCombining(true);
       setCombineError(null);
       setCombineProgress({
-        phase: target.mode === 'handle'
-          ? 'Streaming combined file to selected location…'
-          : 'Preparing combined export…',
+        phase: 'Preparing combined export…',
         rowsCombined: 0,
         fileIndex: 0,
         totalFiles: combinerFiles.length,
@@ -1432,16 +1424,16 @@ export default function App() {
         void loadCombinerPool().then(({ runPooledCombineCsv }) =>
           runPooledCombineCsv({
             files: combinerFiles,
-            fileName: opts.fileName,
+            fileName: finalFileName,
             includeBom: opts.includeBom,
             applyRules: opts.applyRules,
             globalStrategy: globalErrorHandling,
             overrides: combinerOverrides,
-            fileHandle: target.fileHandle,
+            fileHandle: undefined,
             wrapupMap: combinerWrapupMap,
             onProgress: (prog) => setCombineProgress({ ...prog, startedAt }),
             onComplete: (res) => {
-              if (!res.streamedToDisk && res.blob) {
+              if (res.blob) {
                 triggerBlobDownload(res.blob, res.fileName);
               }
               const combineElapsed = Math.max(0, performance.now() - combineStartRef.current);
@@ -1449,9 +1441,7 @@ export default function App() {
               setCombineProgress(null);
               setCombineError(null);
               showToast(
-                res.streamedToDisk
-                  ? `Saved ${res.rowsCombined.toLocaleString()} rows to ${res.fileName} in ${formatDuration(combineElapsed)}`
-                  : `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows) in ${formatDuration(combineElapsed)}`
+                `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows) in ${formatDuration(combineElapsed)}`
               );
             },
             onError: (message) => {
@@ -1469,12 +1459,12 @@ export default function App() {
         type: 'COMBINE_FILES',
         files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
         format: opts.format,
-        fileName: opts.fileName,
+        fileName: finalFileName,
         includeBom: opts.includeBom,
         applyRules: opts.applyRules,
         globalStrategy: globalErrorHandling,
         overrides: combinerOverrides,
-        fileHandle: target.fileHandle,
+        fileHandle: undefined,
         wrapupMap: combinerWrapupMap,
       });
     },
@@ -1564,28 +1554,25 @@ export default function App() {
       sheetIndex?: number;
     }) => {
       if (!workerRef.current || !customerMappingStats) return;
-      const target = await pickSaveTarget(opts.fileName, opts.format);
-      if (target.mode === 'cancelled') return;
+      const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
       setIsExportingCustomerMapping(true);
       setCombineError(null);
       setCustomerMappingExportProgress({
         phase:
-          target.mode === 'handle'
-            ? 'Streaming Customer Mapping to selected location…'
-            : opts.format === 'csv'
-              ? 'Exporting Customer Mapping CSV…'
-              : opts.sheetIndex && opts.sheetIndex >= 1
-                ? `Building Sheet${opts.sheetIndex} Excel workbook…`
-                : 'Building Customer Mapping Excel workbook…',
+          opts.format === 'csv'
+            ? 'Exporting Customer Mapping CSV…'
+            : opts.sheetIndex && opts.sheetIndex >= 1
+              ? `Building Sheet${opts.sheetIndex} Excel workbook…`
+              : 'Building Customer Mapping Excel workbook…',
         percent: 2,
       });
       workerRef.current.postMessage({
         type: 'EXPORT_CUSTOMER_MAPPING',
         format: opts.format,
-        fileName: opts.fileName,
+        fileName: finalFileName,
         includeBom: opts.includeBom,
-        fileHandle: target.fileHandle,
+        fileHandle: undefined,
         sheetIndex: opts.sheetIndex,
       });
     },
