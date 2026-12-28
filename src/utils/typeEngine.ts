@@ -259,8 +259,37 @@ const EXACT_COLUMN_PRESETS: Record<string, ColumnPreset> = {
 
 export function isBlank(raw: string | undefined | null): boolean {
   if (raw === undefined || raw === null) return true;
-  if (raw.length === 0) return true;
+  const len = raw.length;
+  if (len === 0) return true;
+  if (raw.charCodeAt(0) > 32 && raw.charCodeAt(len - 1) > 32) return false;
   return raw.trim().length === 0;
+}
+
+function trimFast(s: string): string {
+  const len = s.length;
+  if (len === 0) return s;
+  if (s.charCodeAt(0) > 32 && s.charCodeAt(len - 1) > 32) return s;
+  return s.trim();
+}
+
+const WRAPUP_MAP_CACHE = new WeakMap<WrapupMapping, Map<string, string> | null>();
+
+function getWrapupLookupMap(wrapupMap?: WrapupMapping): Map<string, string> | null {
+  if (!wrapupMap) return null;
+  let cached = WRAPUP_MAP_CACHE.get(wrapupMap);
+  if (cached !== undefined) return cached;
+  const keys = Object.keys(wrapupMap);
+  if (keys.length === 0) {
+    WRAPUP_MAP_CACHE.set(wrapupMap, null);
+    return null;
+  }
+  const map = new Map<string, string>();
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    map.set(k, wrapupMap[k]);
+  }
+  WRAPUP_MAP_CACHE.set(wrapupMap, map);
+  return map;
 }
 
 export function hasSignificantLeadingZero(s: string): boolean {
@@ -277,7 +306,7 @@ function looksLikePhoneOrLongId(s: string): boolean {
 }
 
 function parseLocalizedNumber(input: string): { valid: boolean; value: number; isIntegerToken: boolean } {
-  let s = input.trim();
+  let s = trimFast(input);
   if (!s) return { valid: false, value: NaN, isIntegerToken: false };
 
   // Ultra-fast integer scan (no regex/replace allocation)
@@ -562,66 +591,196 @@ function fourDigitsAt(s: string, i: number): number {
   return a * 1000 + b * 100 + c * 10 + d;
 }
 
+function read1Or2Digits(s: string, pos: number, len: number): { val: number; next: number } | null {
+  if (pos >= len) return null;
+  const d1 = s.charCodeAt(pos) - 48;
+  if (d1 < 0 || d1 > 9) return null;
+  if (pos + 1 < len) {
+    const d2 = s.charCodeAt(pos + 1) - 48;
+    if (d2 >= 0 && d2 <= 9) {
+      return { val: d1 * 10 + d2, next: pos + 2 };
+    }
+  }
+  return { val: d1, next: pos + 1 };
+}
+
 /**
- * Zero-allocation fast parser for common YYYY-MM-DD[ HH:mm:ss] and DD/MM/YYYY[ HH:mm:ss] strings.
+ * Zero-allocation fast parser for ISO (YYYY[-/]M[M][-/]D[D][ ...]) and DMY/MDY
+ * (D[D][-/.]M[M][-/.]YY[YY][ H[H]:mm[:ss][ AM|PM]]) strings. Matches ISO_DATE_RE and DMY_DATE_RE identically.
  */
 function parseDatePartsFast(s: string, orderHint: 'DMY' | 'MDY'): ParsedDateParts | null {
   const len = s.length;
-  if (len < 10) return null;
+  if (len < 6) return null;
 
-  // Fast ISO: YYYY-MM-DD or YYYY/MM/DD [HH:mm[:ss]]
-  const sep4 = s.charCodeAt(4);
-  if ((sep4 === 45 || sep4 === 47) && (s.charCodeAt(7) === 45 || s.charCodeAt(7) === 47)) {
-    if (len === 10 || ((s.charCodeAt(10) === 32 || s.charCodeAt(10) === 84) && (len === 19 || len === 16))) {
+  // 1) Try ISO-order: 4-digit year followed by '-' or '/'
+  if (len >= 8) {
+    const c4 = s.charCodeAt(4);
+    if (c4 === 45 || c4 === 47) {
       const year = fourDigitsAt(s, 0);
-      const month = twoDigitsAt(s, 5);
-      const day = twoDigitsAt(s, 8);
-      if (year >= 1900 && isValidCalendarDate(year, month, day)) {
-        if (len === 10) {
-          return { year, month, day, hour: 0, minute: 0, second: 0, hasTime: false };
-        }
-        if (s.charCodeAt(13) === 58 && (len === 16 || s.charCodeAt(16) === 58)) {
-          const hour = twoDigitsAt(s, 11);
-          const minute = twoDigitsAt(s, 14);
-          const second = len === 19 ? twoDigitsAt(s, 17) : 0;
-          if (hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60) {
-            return { year, month, day, hour, minute, second, hasTime: true };
+      if (year >= 1900) {
+        const mInfo = read1Or2Digits(s, 5, len);
+        if (mInfo && mInfo.next < len) {
+          const sep2 = s.charCodeAt(mInfo.next);
+          if (sep2 === 45 || sep2 === 47) {
+            const dInfo = read1Or2Digits(s, mInfo.next + 1, len);
+            if (dInfo) {
+              const month = mInfo.val;
+              const day = dInfo.val;
+              let idx = dInfo.next;
+              if (idx === len) {
+                return isValidCalendarDate(year, month, day)
+                  ? { year, month, day, hour: 0, minute: 0, second: 0, hasTime: false }
+                  : null;
+              }
+              const tSep = s.charCodeAt(idx);
+              if (tSep === 84 || tSep === 116 || tSep === 32) {
+                idx++;
+                const hInfo = read1Or2Digits(s, idx, len);
+                if (hInfo && hInfo.next < len && s.charCodeAt(hInfo.next) === 58) {
+                  const minStart = hInfo.next + 1;
+                  if (minStart + 1 < len) {
+                    const minute = twoDigitsAt(s, minStart);
+                    if (minute >= 0 && minute < 60) {
+                      idx = minStart + 2;
+                      let second = 0;
+                      if (idx < len && s.charCodeAt(idx) === 58) {
+                        if (idx + 2 < len) {
+                          second = twoDigitsAt(s, idx + 1);
+                          if (second < 0 || second >= 60) return null;
+                          idx += 3;
+                        } else {
+                          return null;
+                        }
+                      }
+                      // Optional .fraction
+                      if (idx < len && s.charCodeAt(idx) === 46) {
+                        idx++;
+                        if (idx >= len || s.charCodeAt(idx) < 48 || s.charCodeAt(idx) > 57) return null;
+                        while (idx < len && s.charCodeAt(idx) >= 48 && s.charCodeAt(idx) <= 57) idx++;
+                      }
+                      // Optional Z or +/-HH:?MM
+                      if (idx < len) {
+                        const tz = s.charCodeAt(idx);
+                        if ((tz === 90 || tz === 122) && idx + 1 === len) {
+                          idx++;
+                        } else if ((tz === 43 || tz === 45) && idx + 4 < len) {
+                          const tzh = twoDigitsAt(s, idx + 1);
+                          if (tzh < 0) return null;
+                          const off = s.charCodeAt(idx + 3) === 58 ? idx + 4 : idx + 3;
+                          if (off + 2 !== len) return null;
+                          if (twoDigitsAt(s, off) < 0) return null;
+                          idx = len;
+                        }
+                      }
+                      if (
+                        idx === len &&
+                        hInfo.val >= 0 &&
+                        hInfo.val < 24 &&
+                        isValidCalendarDate(year, month, day)
+                      ) {
+                        return { year, month, day, hour: hInfo.val, minute, second, hasTime: true };
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
     }
   }
 
-  // Fast DMY / MDY with 4-digit year: DD/MM/YYYY or DD-MM-YYYY [HH:mm[:ss]]
-  const sep2 = s.charCodeAt(2);
-  if ((sep2 === 47 || sep2 === 45 || sep2 === 46) && s.charCodeAt(5) === sep2) {
-    if (len === 10 || (s.charCodeAt(10) === 32 && (len === 19 || len === 16))) {
-      const a = twoDigitsAt(s, 0);
-      const b = twoDigitsAt(s, 3);
-      const year = fourDigitsAt(s, 6);
-      if (a >= 1 && b >= 1 && year >= 1900) {
-        let day = a;
-        let month = b;
-        if (a > 12 && b <= 12) {
-          day = a;
-          month = b;
-        } else if (b > 12 && a <= 12) {
-          month = a;
-          day = b;
-        } else if (orderHint === 'MDY') {
-          month = a;
-          day = b;
-        }
-        if (isValidCalendarDate(year, month, day)) {
-          if (len === 10) {
-            return { year, month, day, hour: 0, minute: 0, second: 0, hasTime: false };
+  // 2) Try DMY / MDY: D[D][-/.]M[M][-/.](YY|YYYY)[ H[H]:mm[:ss][ AM|PM]]
+  const p1 = read1Or2Digits(s, 0, len);
+  if (p1 && p1.next < len) {
+    const sep1 = s.charCodeAt(p1.next);
+    if (sep1 === 47 || sep1 === 45 || sep1 === 46) {
+      const p2 = read1Or2Digits(s, p1.next + 1, len);
+      if (p2 && p2.next < len) {
+        const sep2 = s.charCodeAt(p2.next);
+        if (sep2 === 47 || sep2 === 45 || sep2 === 46) {
+          const yStart = p2.next + 1;
+          let year = -1;
+          let idx = yStart;
+          if (yStart + 4 <= len) {
+            const y4 = fourDigitsAt(s, yStart);
+            if (y4 >= 0) {
+              year = y4;
+              idx = yStart + 4;
+            }
           }
-          if (s.charCodeAt(13) === 58 && (len === 16 || s.charCodeAt(16) === 58)) {
-            const hour = twoDigitsAt(s, 11);
-            const minute = twoDigitsAt(s, 14);
-            const second = len === 19 ? twoDigitsAt(s, 17) : 0;
-            if (hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60) {
-              return { year, month, day, hour, minute, second, hasTime: true };
+          if (year < 0 && yStart + 2 <= len) {
+            const y2 = twoDigitsAt(s, yStart);
+            if (y2 >= 0) {
+              // Ensure 3rd char is not a digit
+              if (yStart + 2 === len || s.charCodeAt(yStart + 2) < 48 || s.charCodeAt(yStart + 2) > 57) {
+                year = y2 >= 70 ? 1900 + y2 : 2000 + y2;
+                idx = yStart + 2;
+              }
+            }
+          }
+          if (year >= 1900) {
+            const a = p1.val;
+            const b = p2.val;
+            let day = a;
+            let month = b;
+            if (a > 12 && b <= 12) {
+              day = a;
+              month = b;
+            } else if (b > 12 && a <= 12) {
+              month = a;
+              day = b;
+            } else if (orderHint === 'MDY') {
+              month = a;
+              day = b;
+            }
+
+            if (idx === len) {
+              return isValidCalendarDate(year, month, day)
+                ? { year, month, day, hour: 0, minute: 0, second: 0, hasTime: false }
+                : null;
+            }
+
+            if (s.charCodeAt(idx) <= 32) {
+              while (idx < len && s.charCodeAt(idx) <= 32) idx++;
+              const hInfo = read1Or2Digits(s, idx, len);
+              if (hInfo && hInfo.next < len && s.charCodeAt(hInfo.next) === 58) {
+                const minStart = hInfo.next + 1;
+                if (minStart + 1 < len) {
+                  const minute = twoDigitsAt(s, minStart);
+                  if (minute >= 0 && minute < 60) {
+                    idx = minStart + 2;
+                    let second = 0;
+                    if (idx < len && s.charCodeAt(idx) === 58) {
+                      if (idx + 2 < len) {
+                        second = twoDigitsAt(s, idx + 1);
+                        if (second < 0 || second >= 60) return null;
+                        idx += 3;
+                      } else {
+                        return null;
+                      }
+                    }
+                    let hour = hInfo.val;
+                    if (idx < len) {
+                      while (idx < len && s.charCodeAt(idx) <= 32) idx++;
+                      if (idx + 2 === len && (s.charCodeAt(idx + 1) === 77 || s.charCodeAt(idx + 1) === 109)) {
+                        const c0 = s.charCodeAt(idx);
+                        if (c0 === 80 || c0 === 112) {
+                          if (hour < 12) hour += 12;
+                          idx += 2;
+                        } else if (c0 === 65 || c0 === 97) {
+                          if (hour === 12) hour = 0;
+                          idx += 2;
+                        }
+                      }
+                    }
+                    if (idx === len && hour >= 0 && hour < 24 && isValidCalendarDate(year, month, day)) {
+                      return { year, month, day, hour, minute, second, hasTime: true };
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -633,7 +792,7 @@ function parseDatePartsFast(s: string, orderHint: 'DMY' | 'MDY'): ParsedDatePart
 }
 
 function parseDateParts(raw: string, orderHint: 'DMY' | 'MDY' = 'DMY'): ParsedDateParts | null {
-  const s = raw.trim();
+  const s = trimFast(raw);
   if (!s || s.length < 6) return null;
 
   const fast = parseDatePartsFast(s, orderHint);
@@ -728,19 +887,20 @@ function parseDatePartsSmart(
   expectedMonthKey?: string | null
 ): ParsedDateParts | null {
   if (isBlank(raw)) return null;
-  const trimmed = raw!.trim();
+  const trimmed = trimFast(raw!);
 
-  // Zero-cache fast path for standard YYYY-MM-DD / DD/MM/YYYY strings (avoids Map & template key churn on 10M+ timestamps)
+  // Zero-cache fast path for standard date/time strings (avoids Map & template key churn on 10M+ timestamps)
   const fast = parseDatePartsFast(trimmed, orderHint);
   if (fast) {
     if (expectedMonthKey) {
-      const sep2 = trimmed.charCodeAt(2);
-      if (sep2 === 47 || sep2 === 45 || sep2 === 46) {
-        const expY = fourDigitsAt(expectedMonthKey, 0);
-        const expM = twoDigitsAt(expectedMonthKey, 5);
-        if (fast.year !== expY || fast.month !== expM) {
+      const expYm = parseYearMonthInts(expectedMonthKey);
+      if (expYm && (fast.year !== expYm.year || fast.month !== expYm.month)) {
+        // Only swap DMY/MDY if input was DMY/MDY-ordered (first field <= 2 digits)
+        const c1 = trimmed.charCodeAt(1);
+        const c2 = trimmed.charCodeAt(2);
+        if (c1 === 47 || c1 === 45 || c1 === 46 || c2 === 47 || c2 === 45 || c2 === 46) {
           const alt = parseDatePartsFast(trimmed, orderHint === 'DMY' ? 'MDY' : 'DMY');
-          if (alt && alt.year === expY && alt.month === expM) {
+          if (alt && alt.year === expYm.year && alt.month === expYm.month) {
             return alt;
           }
         }
@@ -1225,6 +1385,8 @@ export function evaluateRow(
   const cells: CellConversionResult[] = new Array(columns.length);
   let hasError = false;
 
+  const wrapLookup = getWrapupLookupMap(wrapupMap);
+
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
 
@@ -1265,7 +1427,7 @@ export function evaluateRow(
 
     // Rule: Status strictly "Answered" or "-"
     if (timeCtx && col.index === timeCtx.statusColIndex) {
-      const trimmedStatus = (rawCell ?? '').trim().toLowerCase();
+      const trimmedStatus = trimFast(rawCell ?? '').toLowerCase();
       const statusOut =
         trimmedStatus === 'answered' || trimmedStatus === 'answer'
           ? 'Answered'
@@ -1295,12 +1457,11 @@ export function evaluateRow(
       const isMissingWrapup =
         talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
       const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
-      const hasMapped =
-        wrapupMap !== undefined &&
-        Object.prototype.hasOwnProperty.call(wrapupMap, baseWrapup);
+      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      const hasMapped = mappedVal !== undefined;
 
       if (isMissingWrapup || hasMapped) {
-        const finalWrapup = hasMapped ? wrapupMap![baseWrapup] : baseWrapup;
+        const finalWrapup = hasMapped ? mappedVal! : baseWrapup;
         cells[c] = {
           display: finalWrapup,
           exportValue: finalWrapup === '' ? null : finalWrapup,
@@ -1393,14 +1554,25 @@ export function evaluateRow(
   };
 }
 
+let lastYmKey = '';
+let lastYmVal: { year: number; month: number } | null = null;
+
 function parseYearMonthInts(ym: string | null | undefined): { year: number; month: number } | null {
   if (!ym || ym.length < 7) return null;
+  if (ym === lastYmKey) return lastYmVal;
   const dash = ym.indexOf('-');
   if (dash <= 0) return null;
   const year = Number(ym.slice(0, dash));
   const month = Number(ym.slice(dash + 1));
-  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return null;
-  return { year, month };
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    lastYmKey = ym;
+    lastYmVal = null;
+    return null;
+  }
+  const res = { year, month };
+  lastYmKey = ym;
+  lastYmVal = res;
+  return res;
 }
 
 /**
@@ -1415,7 +1587,7 @@ export function convertCellDisplayOnly(
   if (isBlank(original)) return '';
   if (col.type === 'string') return original;
 
-  const trimmed = original.trim();
+  const trimmed = trimFast(original);
   const strategy: ErrorHandlingStrategy =
     col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
 
@@ -1670,7 +1842,7 @@ export function evaluateRowToDisplayArray(
       if (isNullLikeValue(rawTalk)) {
         talktimeSec = 0;
       } else {
-        const parsedTalk = parseLocalizedNumber(rawTalk.trim());
+        const parsedTalk = parseLocalizedNumber(rawTalk);
         talktimeSec = parsedTalk.valid ? parsedTalk.value : null;
       }
     }
@@ -1690,6 +1862,8 @@ export function evaluateRowToDisplayArray(
       effectiveHour = colHour;
     }
   }
+
+  const wrapLookup = getWrapupLookupMap(wrapupMap);
 
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
@@ -1717,7 +1891,7 @@ export function evaluateRowToDisplayArray(
     const rawCell = col.index >= 0 ? srcRow[col.index] : '';
 
     if (timeCtx && col.index === timeCtx.statusColIndex) {
-      const trimmedStatus = (rawCell ?? '').trim().toLowerCase();
+      const trimmedStatus = trimFast(rawCell ?? '').toLowerCase();
       outDisplay[c] =
         trimmedStatus === 'answered' || trimmedStatus === 'answer'
           ? 'Answered'
@@ -1734,12 +1908,11 @@ export function evaluateRowToDisplayArray(
       const isMissingWrapup =
         talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
       const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
-      const hasMapped =
-        wrapupMap !== undefined &&
-        Object.prototype.hasOwnProperty.call(wrapupMap, baseWrapup);
+      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      const hasMapped = mappedVal !== undefined;
 
       if (isMissingWrapup || hasMapped) {
-        outDisplay[c] = hasMapped ? wrapupMap![baseWrapup] : baseWrapup;
+        outDisplay[c] = hasMapped ? mappedVal! : baseWrapup;
         continue;
       }
     }
@@ -1787,6 +1960,344 @@ export function evaluateRowToDisplayArray(
 
     outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
   }
+}
+
+export interface ExcelCellObjectLight {
+  t: 's' | 'n' | 'b' | 'z';
+  v: string | number | boolean;
+  z?: string;
+}
+
+export interface PreparedExcelColumnMeta {
+  col: ColumnConfig;
+  isNumericExport: boolean;
+  excelNumFmt: string;
+  precision: number;
+  strategy: ErrorHandlingStrategy;
+}
+
+function getExcelNumberFormatForCol(col: ColumnConfig): string {
+  const precision = Math.max(0, Math.min(8, col.decimalPlaces));
+  if (col.type === 'integer') return '0';
+  if (col.type === 'decimal') return precision > 0 ? `0.${'0'.repeat(precision)}` : '0';
+  if (col.type === 'currency') return precision > 0 ? `#,##0.${'0'.repeat(precision)}` : '#,##0';
+  if (col.type === 'duration') {
+    if (col.durationFormat === 'seconds') return '0';
+    return '0.00';
+  }
+  return '@';
+}
+
+function isNumericExportCol(col: ColumnConfig): boolean {
+  if (col.type === 'integer' || col.type === 'decimal' || col.type === 'currency') {
+    return true;
+  }
+  if (col.type === 'duration') {
+    return (
+      col.durationFormat === 'seconds' ||
+      col.durationFormat === 'minutes' ||
+      col.durationFormat === 'hours'
+    );
+  }
+  return false;
+}
+
+export function prepareExcelColumns(
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy
+): PreparedExcelColumnMeta[] {
+  return columns.map((col) => ({
+    col,
+    isNumericExport: isNumericExportCol(col),
+    excelNumFmt: getExcelNumberFormatForCol(col),
+    precision: Math.max(0, Math.min(8, col.decimalPlaces)),
+    strategy: col.errorHandling === 'global' ? globalStrategy : col.errorHandling,
+  }));
+}
+
+/**
+ * Direct zero-intermediate-object Excel cell row builder matching `evaluateRow` + `convertRowToExcelCells` identically.
+ */
+export function evaluateRowToExcelCells(
+  srcRow: string[],
+  preparedCols: PreparedExcelColumnMeta[],
+  timeCtx: TimeRuleContext | null,
+  wrapupMap?: WrapupMapping
+): ExcelCellObjectLight[] {
+  let dtParts: ParsedDateParts | null = null;
+  let colParts: ParsedDateParts | null = null;
+  let dateMismatch = false;
+  let autoFixDateFromDt = false;
+  let dtHour: number | null = null;
+  let colHour: number | null = null;
+  let hourMismatch = false;
+  let effectiveHour: number | null = null;
+  let talktimeSec: number | null = null;
+
+  if (timeCtx) {
+    const expMonthKey = timeCtx.expectedMonthKey ?? null;
+    if (timeCtx.dtColIndex !== null) {
+      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], timeCtx.dtDateOrderHint, expMonthKey);
+      if (dtParts) dtHour = dtParts.hour;
+    }
+    if (timeCtx.dateColIndex !== null) {
+      const rawDateCell = srcRow[timeCtx.dateColIndex];
+      colParts = parseDatePartsSmart(rawDateCell, timeCtx.dateDateOrderHint, expMonthKey);
+      if (dtParts) {
+        const expYm = parseYearMonthInts(expMonthKey);
+        const dtMatchesFile = !expYm || (dtParts.year === expYm.year && dtParts.month === expYm.month);
+        const colYm = colParts
+          ? { year: colParts.year, month: colParts.month }
+          : parseYearMonthInts(parseMonthYearToken(rawDateCell));
+        if (colYm) {
+          const dateDiffersByMonth = colYm.year !== dtParts.year || colYm.month !== dtParts.month;
+          const dateOffFileMonth = expYm !== null && (colYm.year !== expYm.year || colYm.month !== expYm.month);
+          if ((dateDiffersByMonth || dateOffFileMonth) && dtMatchesFile) {
+            autoFixDateFromDt = true;
+            colParts = dtParts;
+          }
+        }
+      }
+    }
+    if (timeCtx.hourColIndex !== null) {
+      colHour = extractHourSmart(
+        srcRow[timeCtx.hourColIndex],
+        timeCtx.dtDateOrderHint,
+        timeCtx.expectedMonthKey
+      );
+    }
+    if (timeCtx.talktimeColIndex !== null) {
+      const rawTalk = srcRow[timeCtx.talktimeColIndex];
+      if (isNullLikeValue(rawTalk)) {
+        talktimeSec = 0;
+      } else {
+        const parsedTalk = parseLocalizedNumber(rawTalk);
+        talktimeSec = parsedTalk.valid ? parsedTalk.value : null;
+      }
+    }
+    if (
+      dtParts !== null &&
+      colParts !== null &&
+      (dtParts.year !== colParts.year || dtParts.month !== colParts.month || dtParts.day !== colParts.day)
+    ) {
+      dateMismatch = true;
+    }
+    if (dtHour !== null && colHour !== null) {
+      if (dtHour !== colHour) hourMismatch = true;
+      effectiveHour = dtHour;
+    } else if (dtHour !== null) {
+      effectiveHour = dtHour;
+    } else if (colHour !== null) {
+      effectiveHour = colHour;
+    }
+  }
+
+  const wrapLookup = getWrapupLookupMap(wrapupMap);
+  const outRow: ExcelCellObjectLight[] = new Array(preparedCols.length);
+
+  for (let c = 0; c < preparedCols.length; c++) {
+    const meta = preparedCols[c];
+    const col = meta.col;
+
+    if (col.type === 'time_period') {
+      let period: string;
+      if (timeCtx && timeCtx.talktimeColIndex !== null) {
+        if (talktimeSec !== null && talktimeSec > 0) period = hourToTimePeriod(effectiveHour);
+        else if (talktimeSec !== null && talktimeSec < 1) period = 'Dial Only';
+        else period = '-';
+      } else {
+        period = hourToTimePeriod(effectiveHour);
+      }
+      outRow[c] = { t: 's', v: period, z: '@' };
+      continue;
+    }
+
+    if (col.type === 'talktime_mapping' && timeCtx && timeCtx.talktimeColIndex !== null) {
+      outRow[c] = { t: 's', v: computeTalktimeMapping(talktimeSec), z: '@' };
+      continue;
+    }
+
+    const rawCell = col.index >= 0 ? srcRow[col.index] : '';
+
+    if (timeCtx && col.index === timeCtx.statusColIndex) {
+      const trimmedStatus = trimFast(rawCell ?? '').toLowerCase();
+      outRow[c] = {
+        t: 's',
+        v: trimmedStatus === 'answered' || trimmedStatus === 'answer' ? 'Answered' : '-',
+        z: '@',
+      };
+      continue;
+    }
+
+    if (timeCtx && col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) {
+      outRow[c] = meta.isNumericExport
+        ? { t: 'n', v: 0, z: meta.excelNumFmt }
+        : { t: 's', v: '0', z: '@' };
+      continue;
+    }
+
+    if (timeCtx && col.index === timeCtx.wrapupColIndex) {
+      const isMissingWrapup =
+        talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
+      const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
+      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      if (isMissingWrapup || mappedVal !== undefined) {
+        const finalWrapup = mappedVal !== undefined ? mappedVal : baseWrapup;
+        outRow[c] =
+          finalWrapup === ''
+            ? { t: 'z', v: '' }
+            : { t: 's', v: finalWrapup, z: '@' };
+        continue;
+      }
+    }
+
+    if (timeCtx && col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) {
+      const formatted =
+        col.type === 'date'
+          ? formatDateParts(dtParts, col.dateFormat, col.customDateFormat)
+          : `${dtParts.year}-${pad2(dtParts.month)}-${pad2(dtParts.day)}`;
+      outRow[c] = { t: 's', v: formatted, z: '@' };
+      continue;
+    }
+
+    if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
+      if (meta.strategy === 'null') {
+        outRow[c] = { t: 'z', v: '' };
+        continue;
+      }
+      if (meta.strategy === 'zero') {
+        outRow[c] = { t: 'n', v: 0, z: '0' };
+        continue;
+      }
+    }
+
+    if (timeCtx && col.index === timeCtx.hourColIndex && hourMismatch) {
+      if (meta.strategy === 'null') {
+        outRow[c] = { t: 'z', v: '' };
+        continue;
+      }
+      if (meta.strategy === 'zero') {
+        outRow[c] = { t: 'n', v: 0, z: '0' };
+        continue;
+      }
+    }
+
+    if (
+      timeCtx &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer' &&
+      !isBlank(rawCell) &&
+      colHour !== null
+    ) {
+      outRow[c] = { t: 'n', v: colHour, z: meta.excelNumFmt };
+      continue;
+    }
+
+    const original = rawCell ?? '';
+    if (isBlank(original)) {
+      outRow[c] = { t: 'z', v: '' };
+      continue;
+    }
+    if (col.type === 'string') {
+      outRow[c] = { t: 's', v: original, z: '@' };
+      continue;
+    }
+
+    const trimmed = trimFast(original);
+    const strat = meta.strategy;
+    const errorCell = (): ExcelCellObjectLight =>
+      strat === 'null'
+        ? { t: 'z', v: '' }
+        : strat === 'zero'
+          ? { t: 'n', v: 0, z: '0' }
+          : { t: 's', v: original, z: '@' };
+
+    switch (col.type) {
+      case 'talktime_mapping': {
+        if (
+          trimmed === '30S' ||
+          trimmed === '30+ S' ||
+          trimmed === '45+ S' ||
+          trimmed === '80+ S' ||
+          trimmed === '-'
+        ) {
+          outRow[c] = { t: 's', v: trimmed, z: '@' };
+        } else {
+          const parsed = parseLocalizedNumber(trimmed);
+          outRow[c] = {
+            t: 's',
+            v: parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed,
+            z: '@',
+          };
+        }
+        break;
+      }
+      case 'duration': {
+        const secs = parseDurationSeconds(trimmed, true);
+        if (secs === null) {
+          outRow[c] = errorCell();
+        } else {
+          const fmt = formatDurationValue(secs, col.durationFormat);
+          outRow[c] = fmt.isNumeric
+            ? { t: 'n', v: Number(fmt.exportValue), z: meta.excelNumFmt }
+            : { t: 's', v: String(fmt.exportValue), z: '@' };
+        }
+        break;
+      }
+      case 'integer': {
+        const parsed = parseLocalizedNumber(trimmed);
+        if (!parsed.valid || !parsed.isIntegerToken || !Number.isInteger(parsed.value)) {
+          outRow[c] = errorCell();
+        } else {
+          outRow[c] = { t: 'n', v: Math.trunc(parsed.value), z: meta.excelNumFmt };
+        }
+        break;
+      }
+      case 'decimal': {
+        const parsed = parseLocalizedNumber(trimmed);
+        if (!parsed.valid) {
+          outRow[c] = errorCell();
+        } else {
+          const rounded = Number(parsed.value.toFixed(meta.precision));
+          outRow[c] = { t: 'n', v: rounded, z: meta.excelNumFmt };
+        }
+        break;
+      }
+      case 'currency': {
+        const { cleaned } = stripCurrency(trimmed);
+        const parsed = parseLocalizedNumber(cleaned);
+        if (!parsed.valid) {
+          outRow[c] = errorCell();
+        } else {
+          const rounded = Number(parsed.value.toFixed(meta.precision));
+          outRow[c] = { t: 'n', v: rounded, z: meta.excelNumFmt };
+        }
+        break;
+      }
+      case 'boolean': {
+        const lower = trimmed.toLowerCase();
+        if (TRUTH_VALUES.has(lower)) outRow[c] = { t: 'b', v: true };
+        else if (FALSE_VALUES.has(lower)) outRow[c] = { t: 'b', v: false };
+        else outRow[c] = errorCell();
+        break;
+      }
+      case 'date': {
+        const parts = parseDatePartsSmart(trimmed, col.dateOrderHint || 'DMY', col.expectedMonthKey);
+        if (!parts) {
+          outRow[c] = errorCell();
+        } else {
+          outRow[c] = {
+            t: 's',
+            v: formatDateParts(parts, col.dateFormat, col.customDateFormat),
+            z: '@',
+          };
+        }
+        break;
+      }
+    }
+  }
+
+  return outRow;
 }
 
 export function inferColumnType(

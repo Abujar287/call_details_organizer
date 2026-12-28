@@ -84,6 +84,7 @@ export default function App() {
   const workerRef = useRef<Worker | null>(null);
   const pageReqIdRef = useRef(0);
   const sampleRowsRef = useRef<string[][]>([]);
+  const singleFileRef = useRef<File | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('organizer');
@@ -746,6 +747,7 @@ export default function App() {
 
   const handleFileSelected = useCallback((file: File) => {
     if (!workerRef.current) return;
+    singleFileRef.current = file;
     setIsParsing(true);
     setParseError(null);
     setParseProgress({ phase: 'Opening file…', rowsLoaded: 0, percent: 2 });
@@ -754,6 +756,7 @@ export default function App() {
 
   const handleLoadSample = useCallback(() => {
     if (!workerRef.current) return;
+    singleFileRef.current = null;
     setIsParsing(true);
     setParseError(null);
     void import('./utils/sampleData').then(({ buildSamplePayload }) => {
@@ -778,6 +781,7 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     workerRef.current?.postMessage({ type: 'RESET' });
+    singleFileRef.current = null;
     sampleRowsRef.current = [];
     setMeta(null);
     setColumns([]);
@@ -930,6 +934,52 @@ export default function App() {
         percent: 2,
       });
 
+      const activeFile = singleFileRef.current;
+      const hasEmbeddedNewlines = sampleRowsRef.current.some((row) =>
+        row.some((cell) => cell && (cell.includes('\n') || cell.includes('\r')))
+      );
+      if (
+        opts.format === 'csv' &&
+        activeFile &&
+        activeFile.name.toLowerCase().endsWith('.csv') &&
+        activeFile.size > 12 * 1024 * 1024 &&
+        Object.keys(singleOverrides).length === 0 &&
+        !hasEmbeddedNewlines
+      ) {
+        void loadCombinerPool().then(({ runPooledSingleCsvExport }) =>
+          runPooledSingleCsvExport({
+            file: activeFile,
+            columns,
+            fileName: opts.fileName,
+            includeBom: opts.includeBom,
+            globalStrategy: globalErrorHandling,
+            fileHandle: target.fileHandle,
+            wrapupMap: singleWrapupMap,
+            onProgress: (prog) => setExportProgress(prog),
+            onComplete: (res) => {
+              if (!res.streamedToDisk && res.blob) {
+                triggerBlobDownload(res.blob, res.fileName);
+              }
+              setIsExporting(false);
+              setExportProgress(null);
+              setShowExportModal(false);
+              showToast(
+                res.streamedToDisk
+                  ? `Saved ${res.fileName} to selected folder`
+                  : `Downloaded ${res.fileName}`
+              );
+            },
+            onError: (message) => {
+              setIsExporting(false);
+              setExportProgress(null);
+              setParseError(message);
+              showToast(message);
+            },
+          })
+        );
+        return;
+      }
+
       workerRef.current.postMessage({
         type: 'EXPORT',
         columns,
@@ -942,7 +992,7 @@ export default function App() {
         wrapupMap: singleWrapupMap,
       });
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast]
   );
 
   const handleLoadOrderedCustomerFile = useCallback((file: File) => {
@@ -1420,7 +1470,11 @@ export default function App() {
         startedAt,
       });
 
-      if (opts.format === 'csv' && combinerFiles.length > 1) {
+      if (
+        opts.format === 'csv' &&
+        (combinerFiles.length > 1 ||
+          combinerFiles.some((f) => f.fileExt === 'csv' && f.file.size > 12 * 1024 * 1024))
+      ) {
         void loadCombinerPool().then(({ runPooledCombineCsv }) =>
           runPooledCombineCsv({
             files: combinerFiles,
