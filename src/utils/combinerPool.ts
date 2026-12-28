@@ -9,7 +9,11 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
-import { createColumnsFromSamples, normalizeHeaderKey } from './typeEngine';
+import {
+  canonicalizeUnifiedHeaders,
+  createColumnsFromSamples,
+  normalizeHeaderKey,
+} from './typeEngine';
 
 export interface CachedCombinerMeta {
   id: string;
@@ -207,8 +211,9 @@ async function buildUnifiedHeaderPlan(
   unifiedHeaders: string[];
   baseColumns: ColumnConfig[];
 }> {
-  const unifiedHeaders: string[] = [];
-  const unifiedKeyMap = new Map<string, number>();
+  const rawCollected: string[] = [];
+  const rawKeyMap = new Map<string, number>();
+  let firstFileHeaders: string[] = [];
   let firstSamples: string[][] = [];
 
   for (let i = 0; i < files.length; i++) {
@@ -231,17 +236,43 @@ async function buildUnifiedHeaderPlan(
       firstSamples = cached.sampleRows;
     }
 
+    if (i === 0) {
+      firstFileHeaders = headers;
+    }
+
     for (const h of headers) {
       const k = normalizeHeaderKey(h) || h.toLowerCase();
-      if (!unifiedKeyMap.has(k)) {
-        unifiedKeyMap.set(k, unifiedHeaders.length);
-        unifiedHeaders.push(h);
+      if (!rawKeyMap.has(k)) {
+        rawKeyMap.set(k, rawCollected.length);
+        rawCollected.push(h);
       }
     }
   }
 
+  const unifiedHeaders = canonicalizeUnifiedHeaders(rawCollected);
+  let alignedFirstSamples = firstSamples;
+  if (firstSamples.length > 0 && firstFileHeaders.length > 0) {
+    const unifiedKeyToIndex = new Map<string, number>();
+    unifiedHeaders.forEach((h, idx) => {
+      const k = normalizeHeaderKey(h) || h.toLowerCase();
+      if (!unifiedKeyToIndex.has(k)) unifiedKeyToIndex.set(k, idx);
+    });
+    const firstToUnified = firstFileHeaders.map(
+      (h) => unifiedKeyToIndex.get(normalizeHeaderKey(h) || h.toLowerCase()) ?? -1
+    );
+    const totalCols = unifiedHeaders.length;
+    alignedFirstSamples = firstSamples.map((row) => {
+      const out = new Array<string>(totalCols).fill('');
+      for (let c = 0; c < firstToUnified.length; c++) {
+        const t = firstToUnified[c];
+        if (t >= 0) out[t] = row[c] ?? '';
+      }
+      return out;
+    });
+  }
+
   const baseColumns: ColumnConfig[] = applyRules
-    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
+    ? createColumnsFromSamples(unifiedHeaders, alignedFirstSamples, files[0]?.file.name)
     : unifiedHeaders.map((name, index) => ({
         id: `col-${index}`,
         index,

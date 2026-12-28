@@ -13,11 +13,13 @@ import { normalizeHeaderKey } from '../utils/typeEngine';
 
 interface SchemaPanelProps {
   columns: ColumnConfig[];
+  sourceHeaders?: string[];
   selectedColumnId: string | null;
   wrapupMappedCount?: number;
   onOpenWrapupMapping?: () => void;
   onSelectColumn: (colId: string) => void;
   onUpdateColumn: (colId: string, patch: Partial<ColumnConfig>) => void;
+  onMapColumnSource?: (colId: string, sourceIndex: number) => void;
   onAutoDetectAll: () => void;
   onSetAllToText: () => void;
 }
@@ -31,15 +33,18 @@ const COLUMN_TYPE_OPTIONS: ColumnType[] = [
   'duration',
   'currency',
   'time_period',
+  'talktime_mapping',
 ];
 
 export const SchemaPanel: React.FC<SchemaPanelProps> = ({
   columns,
+  sourceHeaders = [],
   selectedColumnId,
   wrapupMappedCount = 0,
   onOpenWrapupMapping,
   onSelectColumn,
   onUpdateColumn,
+  onMapColumnSource,
   onAutoDetectAll,
   onSetAllToText,
 }) => {
@@ -75,14 +80,22 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
   const filteredColumns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return columns;
-    return columns.filter((col) => col.name.toLowerCase().includes(q));
-  }, [columns, searchQuery]);
+    return columns.filter((col) => {
+      const mappedSource = col.index >= 0 ? (sourceHeaders[col.index] ?? '').toLowerCase() : '';
+      return col.name.toLowerCase().includes(q) || mappedSource.includes(q);
+    });
+  }, [columns, sourceHeaders, searchQuery]);
+
+  const mappedCount = useMemo(
+    () => columns.filter((c) => c.index >= 0 || c.isComputed).length,
+    [columns]
+  );
 
   return (
-    <aside className="flex flex-col w-full lg:w-[340px] xl:w-[360px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[42vh] lg:max-h-none">
+    <aside className="flex flex-col w-full lg:w-[440px] xl:w-[470px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[45vh] lg:max-h-none">
       {/* Compact Search & Bulk Actions */}
-      <div className="px-3.5 py-2.5 border-b border-[#e2e8f0] space-y-2 shrink-0">
-        <div className="relative">
+      <div className="px-3 py-2 border-b border-[#e2e8f0] flex items-center gap-2 shrink-0">
+        <div className="relative flex-1 min-w-0">
           <Search className="pointer-events-none h-3.5 w-3.5 text-[#64748b] absolute left-2.5 top-1/2 -translate-y-1/2" />
           <input
             ref={searchInputRef}
@@ -91,7 +104,7 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search column…"
             aria-label="Search column"
-            className="w-full rounded-md border border-[#cbd5e1] bg-[#f8fafc] pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:bg-white focus:border-[#15803d] focus:outline-none"
+            className="w-full rounded-md border border-[#cbd5e1] bg-[#f8fafc] pl-8 pr-7 py-1 text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:bg-white focus:border-[#15803d] focus:outline-none"
           />
           {searchQuery && (
             <button
@@ -105,33 +118,37 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onAutoDetectAll}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#e2e8f0] bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RotateCcw className="h-3 w-3 text-[#15803d]" />
-            Auto-detect
-          </button>
-          <button
-            type="button"
-            onClick={onSetAllToText}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#e2e8f0] bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Type className="h-3 w-3 text-[#64748b]" />
-            All Text
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onAutoDetectAll}
+          className="inline-flex items-center justify-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[#e2e8f0] bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <RotateCcw className="h-3 w-3 text-[#15803d]" />
+          Auto
+        </button>
+        <button
+          type="button"
+          onClick={onSetAllToText}
+          className="inline-flex items-center justify-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[#e2e8f0] bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Type className="h-3 w-3 text-[#64748b]" />
+          Text
+        </button>
       </div>
 
-      {/* Minimal Header Row */}
-      <div className="flex items-center justify-between px-3.5 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] text-[11px] font-semibold text-[#475569] shrink-0">
-        <span>Column Name</span>
-        <span>Type</span>
+      {/* Header Row */}
+      <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] text-[11px] font-semibold text-[#475569] shrink-0">
+        <span className="w-[126px] shrink-0">
+          Column{' '}
+          <span className="font-mono font-normal text-[#64748b] tabular-nums">
+            ({mappedCount}/{columns.length})
+          </span>
+        </span>
+        <span className="flex-1 min-w-0">Select Option</span>
+        <span className="shrink-0">Format</span>
       </div>
 
-      {/* Ultra-Clean Column Name | Type List */}
+      {/* Single-Row Column | Source Selector | Format Controls */}
       <div className="flex-1 overflow-y-auto divide-y divide-[#f1f5f9]">
         {filteredColumns.length === 0 ? (
           <div className="px-4 py-8 text-center text-xs text-[#64748b]">
@@ -144,10 +161,14 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
             const needsDateFormat = col.type === 'date';
             const needsDurationFormat = col.type === 'duration';
             const normName = normalizeHeaderKey(col.name);
+            const isAutoComputedCol =
+              normName === 'timeperiod' || normName === 'talktimemapping';
             const isWrapupCol =
-              normName === 'wrapupdescription' ||
-              normName === 'wrapupdesc' ||
-              normName === 'wrapup';
+              col.index >= 0 &&
+              (normName === 'wrapupdescription' ||
+                normName === 'wrapupdesc' ||
+                normName === 'wrapup');
+            const isMapped = col.index >= 0 || col.isComputed;
 
             return (
               <div
@@ -156,97 +177,129 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                   rowRefs.current[col.id] = el;
                 }}
                 onClick={() => onSelectColumn(col.id)}
-                className={`px-3.5 py-2 transition-colors ${
+                className={`px-3 py-1.5 flex items-center gap-1.5 transition-colors ${
                   isSelected ? 'bg-[#ecfdf5]' : 'hover:bg-[#f8fafc]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2.5">
-                  <span
-                    title={col.name}
-                    className={`min-w-0 flex-1 text-[13px] truncate cursor-pointer ${
-                      isSelected ? 'font-semibold text-[#0f172a]' : 'font-medium text-[#334155]'
+                <span
+                  title={col.name}
+                  className={`w-[126px] shrink-0 text-[12px] truncate cursor-pointer ${
+                    isSelected
+                      ? 'font-semibold text-[#0f172a]'
+                      : isMapped
+                        ? 'font-medium text-[#334155]'
+                        : 'font-medium text-[#94a3b8]'
+                  }`}
+                >
+                  {col.name}
+                </span>
+
+                {sourceHeaders.length > 0 && (
+                  <select
+                    aria-label={`Source column for ${col.name}`}
+                    value={col.index}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      const nextIdx = Number(e.target.value);
+                      if (onMapColumnSource) {
+                        onMapColumnSource(col.id, nextIdx);
+                      } else {
+                        onUpdateColumn(col.id, { index: nextIdx });
+                      }
+                    }}
+                    className={`min-w-0 flex-1 rounded border px-1.5 py-1 text-[11px] focus:border-[#15803d] focus:outline-none cursor-pointer ${
+                      col.index >= 0
+                        ? 'border-[#cbd5e1] bg-white font-medium text-[#0f172a]'
+                        : col.isComputed
+                          ? 'border-[#bbf7d0] bg-[#f0fdf4] font-medium text-[#15803d]'
+                          : 'border-[#e2e8f0] bg-[#f8fafc] text-[#64748b]'
                     }`}
                   >
-                    {col.name}
-                  </span>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {needsPrecision && (
-                      <input
-                        type="number"
-                        min={0}
-                        max={8}
-                        value={col.decimalPlaces}
-                        title="Decimal places (0–8)"
-                        aria-label={`${col.name} decimal places`}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
-                          const parsed = Number.parseInt(e.target.value, 10);
-                          if (!Number.isNaN(parsed)) {
-                            onUpdateColumn(col.id, {
-                              decimalPlaces: Math.max(0, Math.min(8, parsed)),
-                            });
-                          }
-                        }}
-                        className="w-11 rounded border border-[#cbd5e1] bg-white px-1.5 py-1 text-center font-mono text-[11px] tabular-nums text-[#0f172a] focus:border-[#15803d] focus:outline-none"
-                      />
-                    )}
-
-                    <select
-                      aria-label={`Type for ${col.name}`}
-                      value={col.type}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        onUpdateColumn(col.id, { type: e.target.value as ColumnType })
-                      }
-                      className="w-[108px] rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs text-[#0f172a] focus:border-[#15803d] focus:outline-none cursor-pointer"
-                    >
-                      {COLUMN_TYPE_OPTIONS.map((t) => (
-                        <option key={t} value={t}>
-                          {COLUMN_TYPE_LABELS[t]}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {needsDateFormat && (
-                  <div className="mt-1.5 flex items-center justify-end gap-1.5">
-                    <select
-                      aria-label={`Date format for ${col.name}`}
-                      value={col.dateFormat}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        onUpdateColumn(col.id, {
-                          dateFormat: e.target.value as DateOutputFormat,
-                        })
-                      }
-                      className="rounded border border-[#cbd5e1] bg-white px-2 py-1 text-[11px] font-mono text-[#334155] focus:border-[#15803d] focus:outline-none cursor-pointer"
-                    >
-                      {DATE_FORMAT_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {col.dateFormat === 'custom' && (
-                      <input
-                        type="text"
-                        value={col.customDateFormat}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) =>
-                          onUpdateColumn(col.id, { customDateFormat: e.target.value })
-                        }
-                        placeholder="DD/MM/YYYY"
-                        aria-label={`Custom date format for ${col.name}`}
-                        className="w-28 rounded border border-[#cbd5e1] bg-white px-2 py-1 text-[11px] font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
-                      />
-                    )}
-                  </div>
+                    <option value={-1}>
+                      {isAutoComputedCol ? 'Auto' : '— Select —'}
+                    </option>
+                    {sourceHeaders.map((srcHeader, srcIdx) => (
+                      <option key={`${srcIdx}-${srcHeader}`} value={srcIdx}>
+                        {srcHeader}
+                      </option>
+                    ))}
+                  </select>
                 )}
 
-                {needsDurationFormat && (
-                  <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                <div className="flex items-center gap-1 shrink-0">
+                  <select
+                    aria-label={`Type for ${col.name}`}
+                    value={col.type}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      onUpdateColumn(col.id, { type: e.target.value as ColumnType })
+                    }
+                    className="w-[82px] rounded border border-[#cbd5e1] bg-white px-1.5 py-1 text-[11px] text-[#0f172a] focus:border-[#15803d] focus:outline-none cursor-pointer"
+                  >
+                    {COLUMN_TYPE_OPTIONS.map((t) => (
+                      <option key={t} value={t}>
+                        {COLUMN_TYPE_LABELS[t]}
+                      </option>
+                    ))}
+                  </select>
+
+                  {needsPrecision && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={8}
+                      value={col.decimalPlaces}
+                      title="Decimal places (0–8)"
+                      aria-label={`${col.name} decimal places`}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const parsed = Number.parseInt(e.target.value, 10);
+                        if (!Number.isNaN(parsed)) {
+                          onUpdateColumn(col.id, {
+                            decimalPlaces: Math.max(0, Math.min(8, parsed)),
+                          });
+                        }
+                      }}
+                      className="w-10 rounded border border-[#cbd5e1] bg-white px-1 py-1 text-center font-mono text-[11px] tabular-nums text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+                    />
+                  )}
+
+                  {needsDateFormat && (
+                    <>
+                      <select
+                        aria-label={`Date format for ${col.name}`}
+                        value={col.dateFormat}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          onUpdateColumn(col.id, {
+                            dateFormat: e.target.value as DateOutputFormat,
+                          })
+                        }
+                        className="w-[92px] rounded border border-[#cbd5e1] bg-white px-1 py-1 text-[11px] font-mono text-[#334155] focus:border-[#15803d] focus:outline-none cursor-pointer"
+                      >
+                        {DATE_FORMAT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {col.dateFormat === 'custom' && (
+                        <input
+                          type="text"
+                          value={col.customDateFormat}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            onUpdateColumn(col.id, { customDateFormat: e.target.value })
+                          }
+                          placeholder="DD/MM/YYYY"
+                          aria-label={`Custom date format for ${col.name}`}
+                          className="w-20 rounded border border-[#cbd5e1] bg-white px-1.5 py-1 text-[11px] font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+                        />
+                      )}
+                    </>
+                  )}
+
+                  {needsDurationFormat && (
                     <select
                       aria-label={`Duration format for ${col.name}`}
                       value={col.durationFormat}
@@ -256,7 +309,7 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                           durationFormat: e.target.value as DurationOutputFormat,
                         })
                       }
-                      className="rounded border border-[#cbd5e1] bg-white px-2 py-1 text-[11px] font-mono text-[#334155] focus:border-[#15803d] focus:outline-none cursor-pointer"
+                      className="w-[74px] rounded border border-[#cbd5e1] bg-white px-1 py-1 text-[11px] font-mono text-[#334155] focus:border-[#15803d] focus:outline-none cursor-pointer"
                     >
                       {DURATION_FORMAT_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -264,29 +317,28 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                         </option>
                       ))}
                     </select>
-                  </div>
-                )}
+                  )}
 
-                {isWrapupCol && onOpenWrapupMapping && (
-                  <div className="mt-1.5 flex items-center justify-end">
+                  {isWrapupCol && onOpenWrapupMapping && (
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenWrapupMapping();
                       }}
-                      className="inline-flex items-center gap-1.5 rounded border border-[#bbf7d0] bg-[#ecfdf5] hover:bg-[#dcfce7] px-2.5 py-1 text-[11px] font-semibold text-[#15803d] transition-colors cursor-pointer"
+                      title="Map Wrap-up values"
+                      className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#ecfdf5] hover:bg-[#dcfce7] px-1.5 py-1 text-[10px] font-semibold text-[#15803d] transition-colors cursor-pointer shrink-0"
                     >
                       <Tag className="h-3 w-3" />
-                      <span>Unique &amp; Map</span>
+                      <span>Map</span>
                       {wrapupMappedCount > 0 && (
                         <span className="font-mono text-[10px] text-[#14532d]">
                           ({wrapupMappedCount})
                         </span>
                       )}
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             );
           })

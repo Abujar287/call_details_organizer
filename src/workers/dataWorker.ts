@@ -20,11 +20,13 @@ import {
 } from '../types/schema';
 import {
   buildTimeRuleContext,
+  canonicalizeUnifiedHeaders,
   checkRowHasErrorFast,
   createColumnsFromSamples,
   evaluateRow,
   evaluateRowToDisplayArray,
   extractHourFromDateTime,
+  extractHourSmart,
   findMsisdnColIndex,
   hourToTimePeriod,
   isNullLikeValue,
@@ -37,10 +39,35 @@ import {
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
+const CUSTOMER_MAPPING_EXCEL_MAX_ROWS = 900_000;
 const CSV_INITIAL_SAMPLE_BYTES = 262_144; // 256 KB -> instant UI in < 30ms!
 const CSV_SCAN_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB raw byte scan
 const CSV_CHECKPOINT_INTERVAL = 10_000; // byte-offset checkpoint every 10k valid rows
 const MAX_DISPLAY_ERRORS = 5_000;
+
+function getDenseRows(sheet: XLSX.WorkSheet | undefined): (XLSX.CellObject | undefined)[][] {
+  if (!sheet) return [];
+  if (Array.isArray(sheet)) {
+    return sheet as unknown as (XLSX.CellObject | undefined)[][];
+  }
+  return (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })['!data'] ?? [];
+}
+
+function createDenseSheet(
+  rows: XLSX.CellObject[][],
+  colCount: number,
+  colWidths?: { wch: number }[]
+): XLSX.WorkSheet {
+  const ws = rows as unknown as XLSX.WorkSheet;
+  ws['!ref'] = XLSX.utils.encode_range({
+    s: { r: 0, c: 0 },
+    e: { r: Math.max(0, rows.length - 1), c: Math.max(0, colCount - 1) },
+  });
+  if (colWidths) {
+    ws['!cols'] = colWidths;
+  }
+  return ws;
+}
 
 type SourceMode = 'none' | 'csv' | 'excel' | 'sample';
 
@@ -275,8 +302,10 @@ function isValidMsisdnBytes(bytes: Uint8Array, start: number, end: number): bool
     while (start < end && bytes[start] <= 32) start++;
     while (end > start && bytes[end - 1] <= 32) end--;
   }
-  if (end - start > 2 && bytes[end - 2] === 46 && bytes[end - 1] === 48) {
-    end -= 2;
+  let dotCheck = end - 1;
+  while (dotCheck > start && bytes[dotCheck] === 48) dotCheck--;
+  if (dotCheck > start && dotCheck < end - 1 && bytes[dotCheck] === 46) {
+    end = dotCheck;
   }
   const len = end - start;
   if (len < 10) return false;
@@ -885,8 +914,7 @@ function loadExcelSheet(
   excelColCount = Math.max(0, range.e.c - range.s.c + 1);
   const rawRowCount = Math.max(0, range.e.r - range.s.r);
 
-  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })['!data'];
-  excelDenseData = dense ?? [];
+  excelDenseData = getDenseRows(sheet);
 
   const headerRow = excelDenseData[range.s.r] ?? [];
   currentHeaders = new Array<string>(excelColCount);
@@ -1193,13 +1221,11 @@ async function exportDataset(
 
   const flushSheet = () => {
     sheetIdx++;
-    const ws = XLSX.utils.aoa_to_sheet([]);
-    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = currentSheetRows;
-    ws['!ref'] = XLSX.utils.encode_range({
-      s: { r: 0, c: 0 },
-      e: { r: currentSheetRows.length - 1, c: Math.max(0, columns.length - 1) },
-    });
-    ws['!cols'] = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
+    const ws = createDenseSheet(
+      currentSheetRows,
+      Math.max(1, columns.length),
+      columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }))
+    );
     const sName =
       sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
         ? baseName
@@ -1287,7 +1313,7 @@ async function readFileHeaderFast(file: File): Promise<{ headers: string[]; deli
   });
   const firstSheet = wb.SheetNames[0];
   const sheet = wb.Sheets[firstSheet];
-  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+  const dense = getDenseRows(sheet);
   const headerDense = dense[0] ?? [];
   const headers = headerDense.map((cell, i) => cellToRawString(cell).replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
   const sampleRows: string[][] = [];
@@ -1430,7 +1456,7 @@ async function inspectSingleFileWithProgress(
 
   if (ref) {
     const rng = XLSX.utils.decode_range(ref);
-    const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+    const dense = getDenseRows(sheet);
     const headerDense = dense[rng.s.r] ?? [];
     const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
     headers = new Array(colCount);
@@ -1565,31 +1591,59 @@ async function buildUnifiedSchema(files: CombinerFileInput[]): Promise<{
   unifiedKeyMap: Map<string, number>;
   firstSamples: string[][];
 }> {
-  const unifiedHeaders: string[] = [];
-  const unifiedKeyMap = new Map<string, number>();
+  const rawCollected: string[] = [];
+  const rawKeyMap = new Map<string, number>();
+  let firstFileHeaders: string[] = [];
   let firstSamples: string[][] = [];
 
   for (let f = 0; f < files.length; f++) {
     const cached = combinerFileIndexCache.get(files[f].id);
-    const headers =
-      cached && cached.fileSize === files[f].file.size && cached.fileName === files[f].file.name
-        ? cached.headers
-        : (await readFileHeaderFast(files[f].file)).headers;
+    const hasFreshCache =
+      Boolean(cached) &&
+      cached!.fileSize === files[f].file.size &&
+      cached!.fileName === files[f].file.name;
+    const fastHead = hasFreshCache ? null : await readFileHeaderFast(files[f].file);
+    const headers = hasFreshCache ? cached!.headers : fastHead!.headers;
     if (f === 0) {
-      firstSamples =
-        cached && cached.fileSize === files[f].file.size && cached.fileName === files[f].file.name
-          ? cached.sampleRows
-          : (await readFileHeaderFast(files[f].file)).sampleRows;
+      firstFileHeaders = headers;
+      firstSamples = hasFreshCache ? cached!.sampleRows : fastHead!.sampleRows;
     }
     for (const h of headers) {
       const k = normKey(h) || h.toLowerCase();
-      if (!unifiedKeyMap.has(k)) {
-        unifiedKeyMap.set(k, unifiedHeaders.length);
-        unifiedHeaders.push(h);
+      if (!rawKeyMap.has(k)) {
+        rawKeyMap.set(k, rawCollected.length);
+        rawCollected.push(h);
       }
     }
   }
-  return { unifiedHeaders, unifiedKeyMap, firstSamples };
+
+  const unifiedHeaders = canonicalizeUnifiedHeaders(rawCollected);
+  const unifiedKeyMap = new Map<string, number>();
+  for (let i = 0; i < unifiedHeaders.length; i++) {
+    const h = unifiedHeaders[i];
+    const k = normKey(h) || h.toLowerCase();
+    if (!unifiedKeyMap.has(k)) {
+      unifiedKeyMap.set(k, i);
+    }
+  }
+
+  let alignedFirstSamples = firstSamples;
+  if (firstSamples.length > 0 && firstFileHeaders.length > 0) {
+    const firstToUnified = firstFileHeaders.map(
+      (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+    );
+    const totalCols = unifiedHeaders.length;
+    alignedFirstSamples = firstSamples.map((row) => {
+      const out = new Array<string>(totalCols).fill('');
+      for (let c = 0; c < firstToUnified.length; c++) {
+        const t = firstToUnified[c];
+        if (t >= 0) out[t] = row[c] ?? '';
+      }
+      return out;
+    });
+  }
+
+  return { unifiedHeaders, unifiedKeyMap, firstSamples: alignedFirstSamples };
 }
 
 function buildPerFileColumnsAndContext(
@@ -2078,13 +2132,11 @@ async function combineMultipleFiles(
   const flushExcelSheet = () => {
     if (!wb) return;
     sheetIdx++;
-    const ws = XLSX.utils.aoa_to_sheet([]);
-    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = currentSheetRows;
-    ws['!ref'] = XLSX.utils.encode_range({
-      s: { r: 0, c: 0 },
-      e: { r: currentSheetRows.length - 1, c: Math.max(0, columns.length - 1) },
-    });
-    ws['!cols'] = columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }));
+    const ws = createDenseSheet(
+      currentSheetRows,
+      Math.max(1, columns.length),
+      columns.map((c) => ({ wch: Math.max(12, Math.min(36, c.name.length + 4)) }))
+    );
     const sName =
       sheetIdx === 1 && currentSheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
         ? 'Combined'
@@ -2770,7 +2822,7 @@ async function ensureExcelLoadedForCombinerPreview(id: string, file: File) {
   const firstSheet = wb.SheetNames[0];
   const sheet = wb.Sheets[firstSheet];
   const ref = sheet?.['!ref'];
-  const dense = (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })?.['!data'] ?? [];
+  const dense = getDenseRows(sheet);
   let headers: string[] = [];
   let startRow = 0;
   let startCol = 0;
@@ -3478,6 +3530,187 @@ let customerMappingCache: CustomerMappingStore | null = null;
 let activeCustomerPageReqId = 0;
 let streamingCustomerBuckets: MutableCustomerBuckets | null = null;
 
+interface OrderedCustomerLookup {
+  fileName: string;
+  fileSize: number;
+  msisdnHeader: string;
+  extraHeaders: string[];
+  emptyExtraValues: string[];
+  hasOnlyMsisdn: boolean;
+  numLookup: Map<number, string[]>;
+  strLookup: Map<string, string[]>;
+  orderNumLookup: Map<number, number>;
+  orderStrLookup: Map<string, number>;
+  orderTailNumLookup: Map<number, number>;
+  totalRows: number;
+  uniqueMsisdns: number;
+}
+
+let orderedCustomerLookup: OrderedCustomerLookup | null = null;
+
+function normalizeJoinMsisdn(raw: string): {
+  numKey: number | null;
+  strKey: string | null;
+  tail10NumKey: number | null;
+} {
+  let s = raw.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+  if (!s) return { numKey: null, strKey: null, tail10NumKey: null };
+  s = s.replace(/^['"]+/, '').replace(/['"]+$/, '').trim();
+  if (!s) return { numKey: null, strKey: null, tail10NumKey: null };
+
+  if (/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(s)) {
+    const numSci = Number(s);
+    if (Number.isFinite(numSci) && numSci > 0) {
+      s = Math.round(numSci).toFixed(0);
+    }
+  }
+
+  s = s.replace(/\.0+$/, '');
+
+  const compact = s.replace(/[\s,\-_()+.]/g, '');
+  if (!compact) return { numKey: null, strKey: null, tail10NumKey: null };
+
+  if (/^\d+$/.test(compact)) {
+    let d = compact;
+    if (d.startsWith('0088') && d.length >= 14) d = d.slice(4);
+    else if (d.startsWith('880') && d.length >= 13) d = d.slice(3);
+    else if (d.startsWith('88') && d.length >= 12) d = d.slice(2);
+    while (d.length > 10 && d.charCodeAt(0) === 48) {
+      d = d.slice(1);
+    }
+
+    let numKey: number | null = null;
+    let strKey: string | null = null;
+    if (d.length <= 15) {
+      const num = Number(d);
+      if (Number.isInteger(num) && num > 0) {
+        numKey = num;
+      } else {
+        strKey = d;
+      }
+    } else {
+      strKey = d;
+    }
+
+    let tail10NumKey: number | null = null;
+    if (compact.length > 10) {
+      const tail = compact.slice(-10);
+      if (/^1[3-9]\d{8}$/.test(tail)) {
+        const tn = Number(tail);
+        if (Number.isInteger(tn) && tn > 0 && tn !== numKey) {
+          tail10NumKey = tn;
+        }
+      }
+    }
+    return { numKey, strKey, tail10NumKey };
+  }
+
+  return { numKey: null, strKey: compact, tail10NumKey: null };
+}
+
+function findOrderedMatchForStoreRow(
+  store: CustomerMappingStore,
+  idx: number
+): string[] | undefined {
+  if (!orderedCustomerLookup) return undefined;
+  const num = store.msisdnNums[idx];
+  if (!Number.isNaN(num)) {
+    const direct = orderedCustomerLookup.numLookup.get(num);
+    if (direct) return direct;
+  } else {
+    const str = store.msisdnStrs[idx] ?? '';
+    const directStr = orderedCustomerLookup.strLookup.get(str);
+    if (directStr) return directStr;
+  }
+  const rawStr = getStoreMsisdnStr(store, idx);
+  if (!rawStr) return undefined;
+  const norm = normalizeJoinMsisdn(rawStr);
+  if (norm.numKey !== null) {
+    const hit = orderedCustomerLookup.numLookup.get(norm.numKey);
+    if (hit) return hit;
+  }
+  if (norm.strKey !== null) {
+    const hit = orderedCustomerLookup.strLookup.get(norm.strKey);
+    if (hit) return hit;
+  }
+  if (norm.tail10NumKey !== null) {
+    const hit = orderedCustomerLookup.numLookup.get(norm.tail10NumKey);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function lookupOrderedOrderCount(store: CustomerMappingStore, idx: number): number {
+  if (!orderedCustomerLookup) return 0;
+  const num = store.msisdnNums[idx];
+  if (!Number.isNaN(num)) {
+    const direct = orderedCustomerLookup.orderNumLookup.get(num);
+    if (direct !== undefined) return direct;
+    const tailDirect = orderedCustomerLookup.orderTailNumLookup.get(num);
+    if (tailDirect !== undefined) return tailDirect;
+  } else {
+    const str = store.msisdnStrs[idx] ?? '';
+    const directStr = orderedCustomerLookup.orderStrLookup.get(str);
+    if (directStr !== undefined) return directStr;
+  }
+  const rawStr = getStoreMsisdnStr(store, idx);
+  if (!rawStr) return 0;
+  const norm = normalizeJoinMsisdn(rawStr);
+  if (norm.numKey !== null) {
+    const hit = orderedCustomerLookup.orderNumLookup.get(norm.numKey);
+    if (hit !== undefined) return hit;
+    const tailHit = orderedCustomerLookup.orderTailNumLookup.get(norm.numKey);
+    if (tailHit !== undefined) return tailHit;
+  }
+  if (norm.strKey !== null) {
+    const hit = orderedCustomerLookup.orderStrLookup.get(norm.strKey);
+    if (hit !== undefined) return hit;
+  }
+  if (norm.tail10NumKey !== null) {
+    const hit = orderedCustomerLookup.orderNumLookup.get(norm.tail10NumKey);
+    if (hit !== undefined) return hit;
+    const tailHit = orderedCustomerLookup.orderTailNumLookup.get(norm.tail10NumKey);
+    if (tailHit !== undefined) return tailHit;
+  }
+  return 0;
+}
+
+function lookupOrderedExtraValues(
+  store: CustomerMappingStore,
+  idx: number
+): string[] | undefined {
+  if (!orderedCustomerLookup) return undefined;
+  return findOrderedMatchForStoreRow(store, idx) ?? orderedCustomerLookup.emptyExtraValues;
+}
+
+function syncOrderedStatsOnStore(store: CustomerMappingStore) {
+  if (!orderedCustomerLookup) {
+    delete store.stats.orderedFileName;
+    delete store.stats.orderedJoinHeaders;
+    delete store.stats.orderedMatchedCount;
+    delete store.stats.orderedTotalRows;
+    if (store.sortBy === 'conversionRatio') {
+      store.sortBy = '__unsorted__';
+      sortCustomerStore(store, 'conversionRatio', store.sortDir);
+    }
+    return;
+  }
+  let matched = 0;
+  for (let i = 0; i < store.count; i++) {
+    if (findOrderedMatchForStoreRow(store, i) !== undefined) {
+      matched++;
+    }
+  }
+  store.stats.orderedFileName = orderedCustomerLookup.fileName;
+  store.stats.orderedJoinHeaders = orderedCustomerLookup.extraHeaders;
+  store.stats.orderedMatchedCount = matched;
+  store.stats.orderedTotalRows = orderedCustomerLookup.totalRows;
+  if (store.sortBy === 'conversionRatio') {
+    store.sortBy = '__unsorted__';
+    sortCustomerStore(store, 'conversionRatio', store.sortDir);
+  }
+}
+
 function growUint32(arr: Uint32Array<ArrayBuffer>, newCap: number): Uint32Array<ArrayBuffer> {
   const next = new Uint32Array(newCap);
   next.set(arr);
@@ -3517,11 +3750,13 @@ function compareStoreMsisdns(store: CustomerMappingStore, a: number, b: number):
 function computeDndStatus(store: CustomerMappingStore, idx: number): string {
   const a = store.neverCallAgain[idx];
   const b = store.outOfArea[idx];
-  const c = store.notTargetedCustomer[idx];
-  if (a + b + c <= 0) return '';
-  if (a >= b && a >= c) return 'Never_Call_Again';
-  if (b >= c) return 'Out_Of_Area';
-  return 'Not_targeted_customer';
+  if (a + b > 0) {
+    return a >= b ? 'Never_Call_Again' : 'Out_Of_Area';
+  }
+  if (store.ans[idx] === 0 && store.dialed[idx] > 15) {
+    return 'Never_Answer';
+  }
+  return 'Non DND';
 }
 
 function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): string {
@@ -3580,6 +3815,10 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
   const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
   const notRequiredNowRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
   const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
+  const orders = lookupOrderedOrderCount(store, idx);
+  const conversionRatio = ans > 0 ? Number((orders / ans).toFixed(6)) : 0;
+
+  const extraValues = lookupOrderedExtraValues(store, idx);
 
   return {
     msisdn: getStoreMsisdnStr(store, idx),
@@ -3603,7 +3842,9 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
     ansRatio,
     notRequiredNowRatio,
     disconnectedCallRatio,
+    conversionRatio,
     finalCallStatus: computeFinalCallStatus(store, idx),
+    ...(extraValues ? { extraValues } : {}),
   };
 }
 
@@ -3623,6 +3864,12 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         const ra = store.dialed[a] > 0 ? store.ans[a] / store.dialed[a] : 0;
         const rb = store.dialed[b] > 0 ? store.ans[b] / store.dialed[b] : 0;
         cmp = ra - rb;
+        break;
+      }
+      case 'conversionRatio': {
+        const ca = store.ans[a] > 0 ? lookupOrderedOrderCount(store, a) / store.ans[a] : 0;
+        const cb = store.ans[b] > 0 ? lookupOrderedOrderCount(store, b) / store.ans[b] : 0;
+        cmp = ca - cb;
         break;
       }
       case 'finalCallStatus': {
@@ -3686,8 +3933,10 @@ function extractTrimmedMsisdnKey(raw: string | undefined): string | null {
   let end = raw.length;
   while (start < end && raw.charCodeAt(start) <= 32) start++;
   while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
-  if (end - start > 2 && raw.charCodeAt(end - 2) === 46 && raw.charCodeAt(end - 1) === 48) {
-    end -= 2;
+  let dotCheck = end - 1;
+  while (dotCheck > start && raw.charCodeAt(dotCheck) === 48) dotCheck--;
+  if (dotCheck > start && dotCheck < end - 1 && raw.charCodeAt(dotCheck) === 46) {
+    end = dotCheck;
   }
   const len = end - start;
   if (len < 10) return null;
@@ -3831,8 +4080,10 @@ function ensureStringBucketSlot(b: MutableCustomerBuckets, msisdnKey: string): n
 function parseValidMsisdnBytesFast(bytes: Uint8Array, start: number, end: number): number {
   while (start < end && bytes[start] <= 32) start++;
   while (end > start && bytes[end - 1] <= 32) end--;
-  if (end - start > 2 && bytes[end - 2] === 46 && bytes[end - 1] === 48) {
-    end -= 2;
+  let dotCheck = end - 1;
+  while (dotCheck > start && bytes[dotCheck] === 48) dotCheck--;
+  if (dotCheck > start && dotCheck < end - 1 && bytes[dotCheck] === 46) {
+    end = dotCheck;
   }
   const len = end - start;
   if (len < 10) return -1;
@@ -4430,8 +4681,13 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     }
 
-    // talktime_mapping
-    if (idxInfo.talkMapCol >= 0) {
+    // talktime_mapping (auto-computed from Talktime_In_Sec > 0 when rules enabled)
+    if (applyRules && idxInfo.talkSecCol >= 0 && Number.isFinite(talkSec)) {
+      if (talkSec > 80) buckets.s80Plus[slot]++;
+      else if (talkSec > 45) buckets.s45Plus[slot]++;
+      else if (talkSec > 30) buckets.s30Plus[slot]++;
+      else if (talkSec > 0) buckets.s30[slot]++;
+    } else if (idxInfo.talkMapCol >= 0) {
       const tm = (rawRow[idxInfo.talkMapCol] ?? '').trim();
       if (tm === '30S') buckets.s30[slot]++;
       else if (tm === '30+ S') buckets.s30Plus[slot]++;
@@ -4452,7 +4708,7 @@ async function accumulateCustomerMappingSingleFile(params: {
             dtH !== null
               ? dtH
               : idxInfo.hourCol >= 0
-                ? parseHourValue(rawRow[idxInfo.hourCol])
+                ? extractHourSmart(rawRow[idxInfo.hourCol], idxInfo.dtHint, idxInfo.expMonthKey)
                 : null;
           periodBucket = hourToPeriodBucket(h);
         }
@@ -4465,7 +4721,7 @@ async function accumulateCustomerMappingSingleFile(params: {
           dtH !== null
             ? dtH
             : idxInfo.hourCol >= 0
-              ? parseHourValue(rawRow[idxInfo.hourCol])
+              ? extractHourSmart(rawRow[idxInfo.hourCol], idxInfo.dtHint, idxInfo.expMonthKey)
               : null;
         periodBucket = hourToPeriodBucket(h);
       } else if (idxInfo.periodCol >= 0) {
@@ -4618,8 +4874,13 @@ async function accumulateCustomerMappingSingleFile(params: {
           }
         }
 
-        // talktime_mapping
-        if (talkMapC >= 0) {
+        // talktime_mapping (auto-computed from Talktime_In_Sec > 0 when rules enabled)
+        if (applyRules && talkSecC >= 0 && Number.isFinite(talkSec)) {
+          if (talkSec > 80) buckets.s80Plus[slot]++;
+          else if (talkSec > 45) buckets.s45Plus[slot]++;
+          else if (talkSec > 30) buckets.s30Plus[slot]++;
+          else if (talkSec > 0) buckets.s30[slot]++;
+        } else if (talkMapC >= 0) {
           const tm = matchTalktimeMapBytes(bytes, colStarts[talkMapC], colEnds[talkMapC]);
           if (tm === 0) buckets.s30[slot]++;
           else if (tm === 1) buckets.s30Plus[slot]++;
@@ -4646,7 +4907,7 @@ async function accumulateCustomerMappingSingleFile(params: {
                 if (fh >= 0) h = fh;
                 else if (fh === -2) {
                   const sh = decodeByteSlice(utf8Decoder, bytes, colStarts[hourC], colEnds[hourC]);
-                  h = parseHourValue(sh) ?? -1;
+                  h = extractHourSmart(sh, dtHint, expMonthKey) ?? -1;
                 }
               }
               periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
@@ -4666,7 +4927,7 @@ async function accumulateCustomerMappingSingleFile(params: {
               if (fh >= 0) h = fh;
               else if (fh === -2) {
                 const sh = decodeByteSlice(utf8Decoder, bytes, colStarts[hourC], colEnds[hourC]);
-                h = parseHourValue(sh) ?? -1;
+                h = extractHourSmart(sh, dtHint, expMonthKey) ?? -1;
               }
             }
             periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
@@ -4973,7 +5234,8 @@ function finalizeCustomerStoreFromBuckets(
     totalDialed += buckets.dialed[i];
     totalAnswered += buckets.ans[i];
     if (
-      buckets.neverCallAgain[i] + buckets.outOfArea[i] + buckets.notTargetedCustomer[i] > 0
+      buckets.neverCallAgain[i] + buckets.outOfArea[i] > 0 ||
+      (buckets.ans[i] === 0 && buckets.dialed[i] > 15)
     ) {
       dndCount++;
     }
@@ -5012,13 +5274,14 @@ function finalizeCustomerStoreFromBuckets(
     },
   };
 
+  syncOrderedStatsOnStore(store);
   sortCustomerStore(store, 'msisdn', 'asc');
   customerMappingCache = store;
 
   self.postMessage({
     type: 'CUSTOMER_MAPPING_READY',
     stats: store.stats,
-    headers: CUSTOMER_MAPPING_HEADERS,
+    headers: [...CUSTOMER_MAPPING_HEADERS, ...(orderedCustomerLookup?.extraHeaders ?? [])],
   });
 }
 
@@ -5103,8 +5366,9 @@ function getCustomerMappingPage(params: {
   search: string;
   sortBy: string;
   sortDir: 'asc' | 'desc';
+  sheetIndex?: number;
 }) {
-  const { requestId, start, count, search, sortBy, sortDir } = params;
+  const { requestId, start, count, search, sortBy, sortDir, sheetIndex } = params;
   activeCustomerPageReqId = requestId;
 
   if (!customerMappingCache) {
@@ -5120,36 +5384,52 @@ function getCustomerMappingPage(params: {
   const store = customerMappingCache;
   sortCustomerStore(store, sortBy, sortDir);
 
+  const rangeStart =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, (sheetIndex - 1) * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : 0;
+  const rangeEnd =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : store.count;
+
   const q = search.trim().toLowerCase();
   const rows: CustomerMappingRow[] = [];
 
   if (!q) {
-    const end = Math.min(store.count, start + count);
-    for (let pos = start; pos < end; pos++) {
+    const totalInSlice = Math.max(0, rangeEnd - rangeStart);
+    const absStart = Math.min(rangeEnd, rangeStart + Math.max(0, start));
+    const absEnd = Math.min(rangeEnd, absStart + count);
+    for (let pos = absStart; pos < absEnd; pos++) {
       rows.push(materializeCustomerRow(store, store.sortedIndices[pos]));
     }
     self.postMessage({
       type: 'CUSTOMER_MAPPING_PAGE',
       requestId,
       rows,
-      totalFiltered: store.count,
+      totalFiltered: totalInSlice,
     });
     return;
   }
 
   let matched = 0;
-  for (let pos = 0; pos < store.count; pos++) {
+  for (let pos = rangeStart; pos < rangeEnd; pos++) {
     if (requestId !== activeCustomerPageReqId) return;
     const idx = store.sortedIndices[pos];
     const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
     const dnd = computeDndStatus(store, idx);
     const tp = computeTimePeriodSummary(store, idx);
     const fcs = computeFinalCallStatus(store, idx);
+    const extra = lookupOrderedExtraValues(store, idx);
+    const extraHit = extra
+      ? extra.some((v) => v && v.toLowerCase().includes(q))
+      : false;
     if (
       msisdnLower.includes(q) ||
       dnd.toLowerCase().includes(q) ||
       tp.toLowerCase().includes(q) ||
-      fcs.toLowerCase().includes(q)
+      fcs.toLowerCase().includes(q) ||
+      extraHit
     ) {
       if (matched >= start && rows.length < count) {
         rows.push(materializeCustomerRow(store, idx));
@@ -5167,11 +5447,308 @@ function getCustomerMappingPage(params: {
   });
 }
 
+function findOrderedMsisdnColumn(headers: string[]): number {
+  const exact = findMsisdnColIndex(headers);
+  if (exact >= 0) return exact;
+  for (let i = 0; i < headers.length; i++) {
+    if (normKey(headers[i]).includes('msisdn')) return i;
+  }
+  const aliases = new Set([
+    'mobile',
+    'mobileno',
+    'mobilenumber',
+    'phone',
+    'phoneno',
+    'phonenumber',
+    'contact',
+    'contactno',
+    'contactnumber',
+    'customermsisdn',
+    'customernumber',
+    'customerphone',
+    'customermobile',
+    'custmsisdn',
+    'custphone',
+    'custmobile',
+    'msisdnno',
+    'number',
+    'cli',
+    'ani',
+    'subscriber',
+    'subscriberid',
+  ]);
+  for (let i = 0; i < headers.length; i++) {
+    if (aliases.has(normKey(headers[i]))) return i;
+  }
+  for (let i = 0; i < headers.length; i++) {
+    const k = normKey(headers[i]);
+    if (k.includes('phone') || k.includes('mobile')) return i;
+  }
+  return -1;
+}
+
+function cellToMsisdnString(cell: XLSX.CellObject | undefined): string {
+  if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) {
+    return '';
+  }
+  if (cell.t === 'n' && typeof cell.v === 'number') {
+    return Number.isFinite(cell.v) ? Math.round(cell.v).toFixed(0) : '';
+  }
+  return String(cell.v);
+}
+
+async function loadOrderedCustomerFile(file: File) {
+  const lower = file.name.toLowerCase();
+  const isCsv = lower.endsWith('.csv');
+  const isExcel = lower.endsWith('.xlsx') || lower.endsWith('.xls');
+  if (!isCsv && !isExcel) {
+    throw new Error('Ordered customer file must be .xlsx, .xls, or .csv.');
+  }
+
+  let headers: string[] = [];
+  let msisdnColIdx = -1;
+  let orderCountColIdx = -1;
+  let extraIndices: number[] = [];
+  let extraHeaders: string[] = [];
+  let hasOnlyMsisdn = false;
+  const numLookup = new Map<number, string[]>();
+  const strLookup = new Map<string, string[]>();
+  const orderNumLookup = new Map<number, number>();
+  const orderStrLookup = new Map<string, number>();
+  const orderTailNumLookup = new Map<number, number>();
+  let totalRows = 0;
+  let uniqueMsisdns = 0;
+
+  const baseHeaderKeys = new Set(
+    CUSTOMER_MAPPING_HEADERS.map((h) => normKey(h) || h.toLowerCase())
+  );
+  const orderCountHeaderKeys = new Set([
+    'orders',
+    'ordercount',
+    'orderscount',
+    'totalorders',
+    'totalorder',
+    'nooforders',
+    'numberoforders',
+    'orderqty',
+  ]);
+
+  const setupSchema = (rawHeaders: string[]) => {
+    headers = rawHeaders.map((h, i) => h.replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
+    msisdnColIdx = findOrderedMsisdnColumn(headers);
+    if (msisdnColIdx < 0) {
+      throw new Error(
+        `No MSISDN column found in "${file.name}". Columns found: ${headers.slice(0, 8).join(', ')}`
+      );
+    }
+    orderCountColIdx = -1;
+    extraIndices = [];
+    extraHeaders = [];
+    const usedKeys = new Set(baseHeaderKeys);
+    for (let c = 0; c < headers.length; c++) {
+      if (c === msisdnColIdx) continue;
+      let colName = headers[c];
+      const k = normKey(colName) || colName.toLowerCase();
+      if (orderCountColIdx < 0 && orderCountHeaderKeys.has(k)) {
+        orderCountColIdx = c;
+      }
+      if (usedKeys.has(k)) {
+        colName = `${colName} (Ordered)`;
+      }
+      usedKeys.add(normKey(colName) || colName.toLowerCase());
+      extraIndices.push(c);
+      extraHeaders.push(colName);
+    }
+    if (extraHeaders.length === 0) {
+      hasOnlyMsisdn = true;
+      extraHeaders = ['Ordered_Status'];
+    }
+  };
+
+  const matchedMarker = ['Matched'];
+  const parseRowOrderCount = (rawVal: string): number => {
+    const s = rawVal.replace(/,/g, '').trim();
+    if (!s || isNullLikeValue(s)) return 0;
+    const n = Number(s);
+    if (Number.isFinite(n)) return n > 0 ? n : 0;
+    const lower = s.toLowerCase();
+    if (lower === 'false' || lower === 'no' || lower === 'n') return 0;
+    return 1;
+  };
+
+  const insertRowValues = (rawMsisdn: string, getCell: (colIdx: number) => string) => {
+    const { numKey, strKey, tail10NumKey } = normalizeJoinMsisdn(rawMsisdn);
+    if (numKey === null && strKey === null) return;
+    totalRows++;
+    const rowOrders = orderCountColIdx >= 0 ? parseRowOrderCount(getCell(orderCountColIdx)) : 1;
+    let rowVals: string[] | null = null;
+    const getVals = () => {
+      if (!rowVals) {
+        rowVals = hasOnlyMsisdn ? matchedMarker : extraIndices.map((c) => getCell(c));
+      }
+      return rowVals;
+    };
+    if (numKey !== null) {
+      if (!numLookup.has(numKey)) {
+        uniqueMsisdns++;
+        numLookup.set(numKey, getVals());
+      }
+      orderNumLookup.set(numKey, (orderNumLookup.get(numKey) ?? 0) + rowOrders);
+    } else if (strKey !== null) {
+      if (!strLookup.has(strKey)) {
+        uniqueMsisdns++;
+        strLookup.set(strKey, getVals());
+      }
+      orderStrLookup.set(strKey, (orderStrLookup.get(strKey) ?? 0) + rowOrders);
+    }
+    if (tail10NumKey !== null) {
+      if (!numLookup.has(tail10NumKey)) {
+        numLookup.set(tail10NumKey, getVals());
+      }
+      orderTailNumLookup.set(
+        tail10NumKey,
+        (orderTailNumLookup.get(tail10NumKey) ?? 0) + rowOrders
+      );
+    }
+  };
+
+  if (isCsv) {
+    const text = await file.text();
+    const parsed = Papa.parse<string[]>(text, {
+      skipEmptyLines: true,
+    });
+    const rows = parsed.data ?? [];
+    if (rows.length === 0) {
+      throw new Error(`"${file.name}" is empty.`);
+    }
+    setupSchema(rows[0].map((v) => String(v ?? '')));
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r];
+      if (!row || row.length === 0) continue;
+      insertRowValues(String(row[msisdnColIdx] ?? ''), (c) => String(row[c] ?? '').trim());
+    }
+  } else {
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(new Uint8Array(buf), {
+      type: 'array',
+      dense: true,
+      cellDates: false,
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+      cellText: false,
+      cellNF: true,
+      raw: true,
+    });
+    if (!wb.SheetNames || wb.SheetNames.length === 0) {
+      throw new Error(`"${file.name}" has no worksheets.`);
+    }
+    let schemaReady = false;
+    let lastSchemaError: Error | null = null;
+    for (let s = 0; s < wb.SheetNames.length; s++) {
+      const sheet = wb.Sheets[wb.SheetNames[s]];
+      const ref = sheet?.['!ref'];
+      if (!ref) continue;
+      const rng = XLSX.utils.decode_range(ref);
+      const dense = getDenseRows(sheet);
+      const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+
+      let headerRowIdx = rng.s.r;
+      const maxHeaderProbe = Math.min(rng.e.r, rng.s.r + 10);
+      let sheetHeaders: string[] = [];
+      for (let hr = rng.s.r; hr <= maxHeaderProbe; hr++) {
+        const candidateRow = dense[hr] ?? [];
+        const candidateHeaders: string[] = new Array(colCount);
+        for (let c = 0; c < colCount; c++) {
+          candidateHeaders[c] = cellToRawString(candidateRow[rng.s.c + c]);
+        }
+        if (hr === rng.s.r) {
+          sheetHeaders = candidateHeaders;
+        }
+        if (findOrderedMsisdnColumn(candidateHeaders) >= 0) {
+          headerRowIdx = hr;
+          sheetHeaders = candidateHeaders;
+          break;
+        }
+      }
+
+      if (!schemaReady) {
+        try {
+          setupSchema(sheetHeaders);
+          schemaReady = true;
+        } catch (err) {
+          lastSchemaError = err instanceof Error ? err : new Error(String(err));
+          continue;
+        }
+      } else {
+        const nextMsisdnIdx = findOrderedMsisdnColumn(sheetHeaders);
+        if (nextMsisdnIdx !== msisdnColIdx || colCount !== headers.length) continue;
+      }
+      for (let r = headerRowIdx + 1; r <= rng.e.r; r++) {
+        const sRow = dense[r];
+        if (!sRow) continue;
+        insertRowValues(cellToMsisdnString(sRow[rng.s.c + msisdnColIdx]), (c) =>
+          cellToRawString(sRow[rng.s.c + c]).trim()
+        );
+      }
+    }
+    if (!schemaReady) {
+      if (lastSchemaError) throw lastSchemaError;
+      throw new Error(`"${file.name}" contains no readable data.`);
+    }
+  }
+
+  orderedCustomerLookup = {
+    fileName: file.name,
+    fileSize: file.size,
+    msisdnHeader: headers[msisdnColIdx],
+    extraHeaders,
+    emptyExtraValues: new Array(extraHeaders.length).fill(''),
+    hasOnlyMsisdn,
+    numLookup,
+    strLookup,
+    orderNumLookup,
+    orderStrLookup,
+    orderTailNumLookup,
+    totalRows,
+    uniqueMsisdns,
+  };
+
+  if (customerMappingCache) {
+    syncOrderedStatsOnStore(customerMappingCache);
+  }
+
+  self.postMessage({
+    type: 'ORDERED_CUSTOMER_READY',
+    refMeta: {
+      fileName: orderedCustomerLookup.fileName,
+      fileSize: orderedCustomerLookup.fileSize,
+      msisdnHeader: orderedCustomerLookup.msisdnHeader,
+      extraHeaders: orderedCustomerLookup.extraHeaders,
+      totalRows: orderedCustomerLookup.totalRows,
+      uniqueMsisdns: orderedCustomerLookup.uniqueMsisdns,
+    },
+    stats: customerMappingCache?.stats ?? null,
+  });
+}
+
+function clearOrderedCustomerFile() {
+  orderedCustomerLookup = null;
+  if (customerMappingCache) {
+    syncOrderedStatsOnStore(customerMappingCache);
+  }
+  self.postMessage({
+    type: 'ORDERED_CUSTOMER_CLEARED',
+    stats: customerMappingCache?.stats ?? null,
+  });
+}
+
 async function exportCustomerMapping(
   format: ExportFormat,
   fileName: string,
   includeBom: boolean,
-  fileHandle?: FileSystemFileHandle
+  fileHandle?: FileSystemFileHandle,
+  sheetIndex?: number
 ) {
   if (!customerMappingCache) {
     throw new Error('Generate Customer Mapping Data first before exporting.');
@@ -5181,6 +5758,9 @@ async function exportCustomerMapping(
     ? fileName
     : `${fileName}.${format}`;
 
+  const extraHeaders = orderedCustomerLookup?.extraHeaders ?? [];
+  const exportHeaders = [...CUSTOMER_MAPPING_HEADERS, ...extraHeaders];
+
   if (format === 'csv') {
     const encoder = new TextEncoder();
     let writable: FileSystemWritableFileStream | null = null;
@@ -5188,7 +5768,7 @@ async function exportCustomerMapping(
     if (fileHandle) writable = await fileHandle.createWritable();
 
     const headerBytes = encoder.encode(
-      CUSTOMER_MAPPING_HEADERS.map((h) => escapeCsvCell(h)).join(',') + '\r\n'
+      exportHeaders.map((h) => escapeCsvCell(h)).join(',') + '\r\n'
     );
     if (writable) {
       if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
@@ -5202,7 +5782,7 @@ async function exportCustomerMapping(
     let lastEmit = performance.now();
     for (let pos = 0; pos < store.count; pos++) {
       const r = materializeCustomerRow(store, store.sortedIndices[pos]);
-      const line = [
+      const baseCols = [
         escapeCsvCell(r.msisdn),
         String(r.dialed),
         String(r.ans),
@@ -5224,9 +5804,15 @@ async function exportCustomerMapping(
         String(r.ansRatio),
         String(r.notRequiredNowRatio),
         String(r.disconnectedCallRatio),
+        String(r.conversionRatio),
         escapeCsvCell(r.finalCallStatus),
-      ].join(',');
-      buf.push(line);
+      ];
+      if (r.extraValues && r.extraValues.length > 0) {
+        for (let e = 0; e < r.extraValues.length; e++) {
+          baseCols.push(escapeCsvCell(r.extraValues[e]));
+        }
+      }
+      buf.push(baseCols.join(','));
 
       if (buf.length >= 20_000) {
         const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
@@ -5274,41 +5860,59 @@ async function exportCustomerMapping(
     return;
   }
 
-  // Excel (.xlsx) export with auto-split every 1,000,000 rows
+  // Excel (.xlsx) export with auto-split every 900,000 rows (Sheet1, Sheet2, Sheet3, ...)
+  const exportStart =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, (sheetIndex - 1) * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : 0;
+  const exportEnd =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : store.count;
+  const exportTotal = Math.max(0, exportEnd - exportStart);
+
   const wb = XLSX.utils.book_new();
-  const headerCells: XLSX.CellObject[] = CUSTOMER_MAPPING_HEADERS.map((h) => ({
+  const headerCells: XLSX.CellObject[] = exportHeaders.map((h) => ({
     t: 's',
     v: h,
     z: '@',
+  }));
+  const colWidths = exportHeaders.map((h) => ({
+    wch: Math.max(12, Math.min(34, h.length + 4)),
   }));
   let sheetRows: XLSX.CellObject[][] = [headerCells];
   let sheetIdx = 0;
 
   const flushSheet = () => {
     sheetIdx++;
-    const ws = XLSX.utils.aoa_to_sheet([]);
-    (ws as unknown as { '!data': XLSX.CellObject[][] })['!data'] = sheetRows;
-    ws['!ref'] = XLSX.utils.encode_range({
-      s: { r: 0, c: 0 },
-      e: { r: sheetRows.length - 1, c: CUSTOMER_MAPPING_HEADERS.length - 1 },
-    });
-    ws['!cols'] = CUSTOMER_MAPPING_HEADERS.map((h) => ({
-      wch: Math.max(12, Math.min(34, h.length + 4)),
-    }));
+    const ws = createDenseSheet(sheetRows, exportHeaders.length, colWidths);
     const sName =
-      sheetIdx === 1 && sheetRows.length - 1 < EXCEL_MAX_DATA_ROWS
-        ? 'Customer_Mapping'
-        : `Customer_Mapping_${sheetIdx}`;
+      sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : `Sheet${sheetIdx}`;
     XLSX.utils.book_append_sheet(wb, ws, sName);
     sheetRows = [headerCells];
   };
 
+  const toExcelJoinedCell = (val: string): XLSX.CellObject => {
+    if (!val) return { t: 's', v: '', z: '@' };
+    if (
+      /^-?\d+(?:\.\d+)?$/.test(val) &&
+      val.length <= 15 &&
+      !hasZeroPrefix(val)
+    ) {
+      const n = Number(val);
+      if (Number.isFinite(n)) {
+        return { t: 'n', v: n, z: val.includes('.') ? '0.00' : '0' };
+      }
+    }
+    return { t: 's', v: val, z: '@' };
+  };
+
   let lastXlsxEmit = performance.now();
-  for (let pos = 0; pos < store.count; pos++) {
+  for (let pos = exportStart; pos < exportEnd; pos++) {
     const r = materializeCustomerRow(store, store.sortedIndices[pos]);
     const isShortIntMsisdn =
       /^\d+$/.test(r.msisdn) && r.msisdn.length <= 15 && !hasZeroPrefix(r.msisdn);
-    sheetRows.push([
+    const rowCells: XLSX.CellObject[] = [
       isShortIntMsisdn
         ? { t: 'n', v: Number(r.msisdn), z: '0' }
         : { t: 's', v: r.msisdn, z: '@' },
@@ -5332,18 +5936,26 @@ async function exportCustomerMapping(
       { t: 'n', v: r.ansRatio, z: '0.0000' },
       { t: 'n', v: r.notRequiredNowRatio, z: '0.0000' },
       { t: 'n', v: r.disconnectedCallRatio, z: '0.0000' },
+      { t: 'n', v: r.conversionRatio, z: '0.0000' },
       { t: 's', v: r.finalCallStatus, z: '@' },
-    ]);
-    if (sheetRows.length - 1 >= EXCEL_MAX_DATA_ROWS) {
+    ];
+    if (r.extraValues && r.extraValues.length > 0) {
+      for (let e = 0; e < r.extraValues.length; e++) {
+        rowCells.push(toExcelJoinedCell(r.extraValues[e]));
+      }
+    }
+    sheetRows.push(rowCells);
+    if (sheetRows.length - 1 >= CUSTOMER_MAPPING_EXCEL_MAX_ROWS) {
       flushSheet();
     }
-    if ((pos & 8191) === 0) {
+    const doneCount = pos - exportStart + 1;
+    if ((doneCount & 8191) === 0) {
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
         self.postMessage({
           type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-          phase: `Building Excel (${(pos + 1).toLocaleString()} / ${store.count.toLocaleString()})…`,
-          percent: Math.min(95, Math.round(((pos + 1) / Math.max(1, store.count)) * 95)),
+          phase: `Building Excel (${doneCount.toLocaleString()} / ${exportTotal.toLocaleString()})…`,
+          percent: Math.min(95, Math.round((doneCount / Math.max(1, exportTotal)) * 95)),
         });
         lastXlsxEmit = now;
       }
@@ -5373,7 +5985,7 @@ async function exportCustomerMapping(
       type: 'CUSTOMER_MAPPING_EXPORT_READY',
       streamedToDisk: true,
       fileName: finalName,
-      totalRows: store.count,
+      totalRows: exportTotal,
       splitSheets: sheetIdx,
     });
     return;
@@ -5383,7 +5995,7 @@ async function exportCustomerMapping(
     type: 'CUSTOMER_MAPPING_EXPORT_READY',
     blob,
     fileName: finalName,
-    totalRows: store.count,
+    totalRows: exportTotal,
     splitSheets: sheetIdx,
   });
 }
@@ -6326,6 +6938,7 @@ self.onmessage = async (e: MessageEvent) => {
           search: msg.search ?? '',
           sortBy: msg.sortBy ?? 'msisdn',
           sortDir: msg.sortDir ?? 'asc',
+          sheetIndex: msg.sheetIndex,
         });
         break;
       }
@@ -6335,8 +6948,19 @@ self.onmessage = async (e: MessageEvent) => {
           msg.format,
           msg.fileName,
           Boolean(msg.includeBom),
-          msg.fileHandle
+          msg.fileHandle,
+          msg.sheetIndex
         );
+        break;
+      }
+
+      case 'LOAD_ORDERED_CUSTOMER_FILE': {
+        await loadOrderedCustomerFile(msg.file);
+        break;
+      }
+
+      case 'CLEAR_ORDERED_CUSTOMER_FILE': {
+        clearOrderedCustomerFile();
         break;
       }
 

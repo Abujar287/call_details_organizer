@@ -14,15 +14,8 @@ import type {
   InspectBatchProgressState,
 } from './components/CombinerView';
 import { DropzoneView } from './components/DropzoneView';
-import { ExportModal } from './components/ExportModal';
-import { PreviewRowItem, PreviewTable } from './components/PreviewTable';
-import { SchemaPanel } from './components/SchemaPanel';
-import { SheetPickerModal } from './components/SheetPickerModal';
-import {
-  UploadCompleteModal,
-  UploadSummaryModalData,
-} from './components/UploadCompleteModal';
-import { WrapupMappingModal } from './components/WrapupMappingModal';
+import type { PreviewRowItem } from './components/PreviewTable';
+import type { UploadSummaryModalData } from './components/UploadCompleteModal';
 import {
   AppTab,
   ColumnConfig,
@@ -34,35 +27,58 @@ import {
   DatasetMeta,
   ErrorHandlingStrategy,
   ExportFormat,
+  OrderedCustomerRefMeta,
   ParseProgress,
   RowOverrideMap,
   UniqueWrapupItem,
   WrapupMapping,
 } from './types/schema';
-import { buildSamplePayload } from './utils/sampleData';
 import {
-  clearCombinerPoolCache,
-  destroyCombinerPool,
-  runPooledCombineCsv,
-  runPooledCustomerMapping,
-  runPooledInspect,
-  runPooledScanErrors,
-  runPooledWrapups,
-} from './utils/combinerPool';
+  clearSavedOrderedCustomerFile,
+  loadSavedOrderedCustomerFile,
+  saveOrderedCustomerFile,
+} from './utils/orderedCustomerStorage';
 import {
   pickSaveTarget,
   triggerBlobDownload,
 } from './utils/saveFile';
 import {
-  createColumnsFromSamples,
+  createOrganizerDefaultColumns,
   formatBytes,
   formatDuration,
+  inferColumnType,
   normalizeHeaderKey,
 } from './utils/typeEngine';
 
 const CombinerView = lazy(() =>
   import('./components/CombinerView').then((m) => ({ default: m.CombinerView }))
 );
+const PreviewTable = lazy(() =>
+  import('./components/PreviewTable').then((m) => ({ default: m.PreviewTable }))
+);
+const SchemaPanel = lazy(() =>
+  import('./components/SchemaPanel').then((m) => ({ default: m.SchemaPanel }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const SheetPickerModal = lazy(() =>
+  import('./components/SheetPickerModal').then((m) => ({ default: m.SheetPickerModal }))
+);
+const UploadCompleteModal = lazy(() =>
+  import('./components/UploadCompleteModal').then((m) => ({ default: m.UploadCompleteModal }))
+);
+const WrapupMappingModal = lazy(() =>
+  import('./components/WrapupMappingModal').then((m) => ({ default: m.WrapupMappingModal }))
+);
+
+let combinerPoolModulePromise: Promise<typeof import('./utils/combinerPool')> | null = null;
+function loadCombinerPool() {
+  if (!combinerPoolModulePromise) {
+    combinerPoolModulePromise = import('./utils/combinerPool');
+  }
+  return combinerPoolModulePromise;
+}
 
 export default function App() {
   const workerRef = useRef<Worker | null>(null);
@@ -151,11 +167,13 @@ export default function App() {
     search: string;
     sortBy: CustomerMappingSortField;
     sortDir: 'asc' | 'desc';
+    sheetIndex?: number;
   }>({
     count: 50,
     search: '',
     sortBy: 'msisdn',
     sortDir: 'asc',
+    sheetIndex: 0,
   });
   const [customerMappingStats, setCustomerMappingStats] =
     useState<CustomerMappingSummaryStats | null>(null);
@@ -171,6 +189,10 @@ export default function App() {
   const [isExportingCustomerMapping, setIsExportingCustomerMapping] = useState(false);
   const [customerMappingExportProgress, setCustomerMappingExportProgress] =
     useState<CustomerMappingExportProgressState | null>(null);
+  const [orderedCustomerRef, setOrderedCustomerRef] =
+    useState<OrderedCustomerRefMeta | null>(null);
+  const [isLoadingOrderedCustomer, setIsLoadingOrderedCustomer] = useState(false);
+  const [orderedCustomerError, setOrderedCustomerError] = useState<string | null>(null);
 
   // Wrap-up Description unique values & mapping state
   const [singleWrapupMap, setSingleWrapupMap] = useState<WrapupMapping>({});
@@ -216,11 +238,12 @@ export default function App() {
   pageSizeRef.current = pageSize;
   pageRowsCountRef.current = pageRows.length;
 
-  // Idle-preload CombinerView chunk so tab switching is instant
+  // Idle-preload secondary chunks after initial paint so workspace/tab switching stays instant
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void import('./components/CombinerView');
-    }, 150);
+      void loadCombinerPool();
+    }, 350);
     return () => window.clearTimeout(timer);
   }, []);
 
@@ -230,6 +253,13 @@ export default function App() {
       type: 'module',
     });
     workerRef.current = worker;
+
+    void loadSavedOrderedCustomerFile().then((savedFile) => {
+      if (savedFile && workerRef.current === worker) {
+        setIsLoadingOrderedCustomer(true);
+        worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
+      }
+    });
 
     worker.onmessage = (e: MessageEvent) => {
       const msg = e.data;
@@ -264,7 +294,7 @@ export default function App() {
           const samples: string[][] = msg.sampleRows ?? [];
           sampleRowsRef.current = samples;
 
-          const nextCols = createColumnsFromSamples(
+          const nextCols = createOrganizerDefaultColumns(
             nextMeta.headers,
             samples,
             nextMeta.fileName
@@ -526,6 +556,7 @@ export default function App() {
             search: qState.search,
             sortBy: qState.sortBy,
             sortDir: qState.sortDir,
+            sheetIndex: qState.sheetIndex ?? 0,
           });
           break;
         }
@@ -559,6 +590,55 @@ export default function App() {
           );
           break;
         }
+        case 'ORDERED_CUSTOMER_READY': {
+          setOrderedCustomerRef(msg.refMeta ?? null);
+          setIsLoadingOrderedCustomer(false);
+          setOrderedCustomerError(null);
+          if (msg.stats) {
+            setCustomerMappingStats(msg.stats);
+            const qState = customerMappingQueryRef.current;
+            const reqId = ++customerMappingPageReqIdRef.current;
+            setIsLoadingCustomerMappingPage(true);
+            worker.postMessage({
+              type: 'GET_CUSTOMER_MAPPING_PAGE',
+              requestId: reqId,
+              start: 0,
+              count: qState.count,
+              search: qState.search,
+              sortBy: qState.sortBy,
+              sortDir: qState.sortDir,
+              sheetIndex: qState.sheetIndex ?? 0,
+            });
+          }
+          if (msg.refMeta) {
+            showToast(
+              `Loaded ${msg.refMeta.fileName} (${msg.refMeta.uniqueMsisdns.toLocaleString()} MSISDNs for Left Join)`
+            );
+          }
+          break;
+        }
+        case 'ORDERED_CUSTOMER_CLEARED': {
+          setOrderedCustomerRef(null);
+          setIsLoadingOrderedCustomer(false);
+          setOrderedCustomerError(null);
+          if (msg.stats) {
+            setCustomerMappingStats(msg.stats);
+            const qState = customerMappingQueryRef.current;
+            const reqId = ++customerMappingPageReqIdRef.current;
+            setIsLoadingCustomerMappingPage(true);
+            worker.postMessage({
+              type: 'GET_CUSTOMER_MAPPING_PAGE',
+              requestId: reqId,
+              start: 0,
+              count: qState.count,
+              search: qState.search,
+              sortBy: qState.sortBy,
+              sortDir: qState.sortDir,
+              sheetIndex: qState.sheetIndex ?? 0,
+            });
+          }
+          break;
+        }
         case 'ERROR': {
           const message = msg.message || 'Could not process file.';
           setIsParsing(false);
@@ -576,9 +656,11 @@ export default function App() {
           setIsLoadingCustomerMappingPage(false);
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
+          setIsLoadingOrderedCustomer(false);
           setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
           if (activeTabRef.current === 'combiner') {
             setCombineError(message);
+            setOrderedCustomerError(message);
           } else {
             setParseError(message);
           }
@@ -590,7 +672,9 @@ export default function App() {
 
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      destroyCombinerPool();
+      if (combinerPoolModulePromise) {
+        void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
+      }
       worker.terminate();
       workerRef.current = null;
     };
@@ -661,12 +745,15 @@ export default function App() {
     if (!workerRef.current) return;
     setIsParsing(true);
     setParseError(null);
-    const payload = buildSamplePayload();
-    workerRef.current.postMessage({
-      type: 'LOAD_SAMPLE',
-      meta: payload.meta,
-      headers: payload.headers,
-      rows: payload.rows,
+    void import('./utils/sampleData').then(({ buildSamplePayload }) => {
+      if (!workerRef.current) return;
+      const payload = buildSamplePayload();
+      workerRef.current.postMessage({
+        type: 'LOAD_SAMPLE',
+        meta: payload.meta,
+        headers: payload.headers,
+        rows: payload.rows,
+      });
     });
   }, []);
 
@@ -706,9 +793,71 @@ export default function App() {
 
   const handleAutoDetectAll = useCallback(() => {
     if (!meta) return;
-    setColumns(createColumnsFromSamples(meta.headers, sampleRowsRef.current, meta.fileName));
+    setColumns(createOrganizerDefaultColumns(meta.headers, sampleRowsRef.current, meta.fileName));
     showToast('Auto-detected column types');
   }, [meta, showToast]);
+
+  const handleMapColumnSource = useCallback(
+    (colId: string, sourceIndex: number) => {
+      if (!meta) return;
+      const samples = sampleRowsRef.current;
+      setColumns((prev) =>
+        prev.map((col) => {
+          if (col.id !== colId) return col;
+          const isTimePeriod = normalizeHeaderKey(col.name) === 'timeperiod';
+          const isTalktimeMapping = normalizeHeaderKey(col.name) === 'talktimemapping';
+          const isAutoComputedField = isTimePeriod || isTalktimeMapping;
+          if (sourceIndex < 0) {
+            return {
+              ...col,
+              index: -1,
+              isComputed: isAutoComputedField,
+              type: isTimePeriod
+                ? 'time_period'
+                : isTalktimeMapping
+                  ? 'talktime_mapping'
+                  : col.type,
+            };
+          }
+          const srcHeader = meta.headers[sourceIndex] ?? '';
+          const colSamples = samples.map((r) => r[sourceIndex] ?? '');
+          const inf = inferColumnType(colSamples, srcHeader);
+          if (isTimePeriod) {
+            const isMatchingTimePeriod = normalizeHeaderKey(srcHeader) === 'timeperiod';
+            return {
+              ...col,
+              index: sourceIndex,
+              isComputed: false,
+              type: isMatchingTimePeriod ? 'time_period' : 'string',
+              dateOrderHint: inf.dateOrderHint,
+            };
+          }
+          if (isTalktimeMapping) {
+            const srcKey = normalizeHeaderKey(srcHeader);
+            const isMatchingTalkMap =
+              srcKey === 'talktimemapping' ||
+              srcKey === 'talktimeinsec' ||
+              srcKey === 'talktimesec' ||
+              srcKey === 'talktime';
+            return {
+              ...col,
+              index: sourceIndex,
+              isComputed: false,
+              type: isMatchingTalkMap ? 'talktime_mapping' : 'string',
+              dateOrderHint: inf.dateOrderHint,
+            };
+          }
+          return {
+            ...col,
+            index: sourceIndex,
+            isComputed: false,
+            dateOrderHint: inf.dateOrderHint,
+          };
+        })
+      );
+    },
+    [meta]
+  );
 
   const handleSetAllToText = useCallback(() => {
     setColumns((prev) =>
@@ -785,6 +934,24 @@ export default function App() {
     [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap]
   );
 
+  const handleLoadOrderedCustomerFile = useCallback((file: File) => {
+    if (!workerRef.current) return;
+    setIsLoadingOrderedCustomer(true);
+    setOrderedCustomerError(null);
+    void saveOrderedCustomerFile(file);
+    workerRef.current.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file });
+  }, []);
+
+  const handleClearOrderedCustomerFile = useCallback(() => {
+    void clearSavedOrderedCustomerFile();
+    setOrderedCustomerError(null);
+    if (!workerRef.current) {
+      setOrderedCustomerRef(null);
+      return;
+    }
+    workerRef.current.postMessage({ type: 'CLEAR_ORDERED_CUSTOMER_FILE' });
+  }, []);
+
   // Combined Organized File handlers
   const handleAddCombinerFiles = useCallback(
     (fileList: FileList | File[]) => {
@@ -795,10 +962,27 @@ export default function App() {
         setCombineError('Please select .xlsx, .xls, or .csv files.');
         return;
       }
+
+      const isOrderedRefFile = (name: string) =>
+        /(?:^|[^a-z0-9])(ts[_\s-]*ordered|ordered[_\s-]*customer)/i.test(name);
+
+      const orderedCandidates = incoming.filter((f) => isOrderedRefFile(f.name));
+      const regularFiles = incoming.filter((f) => !isOrderedRefFile(f.name));
+
+      if (orderedCandidates.length > 0) {
+        const latestOrderedFile = orderedCandidates[orderedCandidates.length - 1];
+        handleLoadOrderedCustomerFile(latestOrderedFile);
+      }
+
+      if (regularFiles.length === 0) {
+        setCombineError(null);
+        return;
+      }
+
       setCombineError(null);
       setHasScannedErrors(false);
       setCustomerMappingStale(true);
-      const newItems: CombinerFileItem[] = incoming.map((file) => {
+      const newItems: CombinerFileItem[] = regularFiles.map((file) => {
         const lower = file.name.toLowerCase();
         const fileExt: 'xlsx' | 'xls' | 'csv' = lower.endsWith('.csv')
           ? 'csv'
@@ -813,7 +997,10 @@ export default function App() {
           progress: 0,
         };
       });
-      setCombinerFiles((prev) => [...prev, ...newItems]);
+      setCombinerFiles((prev) => [
+        ...prev.filter((it) => !isOrderedRefFile(it.file.name)),
+        ...newItems,
+      ]);
 
       if (newItems.length > 1) {
         const inspectStartedAt = Date.now();
@@ -824,8 +1011,9 @@ export default function App() {
           percent: 2,
           startedAt: inspectStartedAt,
         });
-        void runPooledInspect(
-          newItems.map((it) => ({ id: it.id, file: it.file })),
+        void loadCombinerPool().then(({ runPooledInspect }) =>
+          runPooledInspect(
+            newItems.map((it) => ({ id: it.id, file: it.file })),
           {
             onFileProgress: (upd) => {
               setCombinerFiles((prev) =>
@@ -894,7 +1082,7 @@ export default function App() {
               showToast(message);
             },
           }
-        );
+        ));
       } else {
         setInspectBatchProgress({
           completedFiles: 0,
@@ -909,11 +1097,13 @@ export default function App() {
         });
       }
     },
-    [showToast]
+    [showToast, handleLoadOrderedCustomerFile]
   );
 
   const handleRemoveCombinerFile = useCallback((id: string) => {
-    clearCombinerPoolCache(id);
+    if (combinerPoolModulePromise) {
+      void combinerPoolModulePromise.then((pool) => pool.clearCombinerPoolCache(id));
+    }
     workerRef.current?.postMessage({ type: 'REMOVE_COMBINER_FILE', id });
     setCombinerFiles((prev) => prev.filter((it) => it.id !== id));
     setHasScannedErrors(false);
@@ -950,8 +1140,12 @@ export default function App() {
   }, []);
 
   const handleClearCombinerFiles = useCallback(() => {
-    destroyCombinerPool();
-    clearCombinerPoolCache();
+    if (combinerPoolModulePromise) {
+      void combinerPoolModulePromise.then((pool) => {
+        pool.destroyCombinerPool();
+        pool.clearCombinerPoolCache();
+      });
+    }
     setInspectBatchProgress(null);
     workerRef.current?.postMessage({ type: 'CLEAR_COMBINER_CACHE' });
     setCombinerFiles([]);
@@ -1039,33 +1233,35 @@ export default function App() {
     });
 
     if (combinerFiles.length > 1) {
-      void runPooledScanErrors({
-        files: combinerFiles,
-        applyRules: combinerApplyRules,
-        globalStrategy: globalErrorHandling,
-        overrides: combinerOverrides,
-        wrapupMap: combinerWrapupMap,
-        onProgress: (prog) => setErrorScanProgress({ ...prog, startedAt }),
-        onComplete: (res) => {
-          const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
-          setErrorHeaders(res.headers);
-          setErrorColumns(res.columns);
-          setErrorRows(res.errorRows);
-          setTotalErrors(res.totalErrors);
-          setTotalRowsScanned(res.totalRowsScanned);
-          setErrorsCapped(res.capped);
-          setHasScannedErrors(true);
-          setIsScanningErrors(false);
-          setErrorScanProgress(null);
-          setErrorScanDurationMs(errElapsed);
-        },
-        onError: (message) => {
-          setIsScanningErrors(false);
-          setErrorScanProgress(null);
-          setCombineError(message);
-          showToast(message);
-        },
-      });
+      void loadCombinerPool().then(({ runPooledScanErrors }) =>
+        runPooledScanErrors({
+          files: combinerFiles,
+          applyRules: combinerApplyRules,
+          globalStrategy: globalErrorHandling,
+          overrides: combinerOverrides,
+          wrapupMap: combinerWrapupMap,
+          onProgress: (prog) => setErrorScanProgress({ ...prog, startedAt }),
+          onComplete: (res) => {
+            const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
+            setErrorHeaders(res.headers);
+            setErrorColumns(res.columns);
+            setErrorRows(res.errorRows);
+            setTotalErrors(res.totalErrors);
+            setTotalRowsScanned(res.totalRowsScanned);
+            setErrorsCapped(res.capped);
+            setHasScannedErrors(true);
+            setIsScanningErrors(false);
+            setErrorScanProgress(null);
+            setErrorScanDurationMs(errElapsed);
+          },
+          onError: (message) => {
+            setIsScanningErrors(false);
+            setErrorScanProgress(null);
+            setCombineError(message);
+            showToast(message);
+          },
+        })
+      );
       return;
     }
 
@@ -1148,32 +1344,34 @@ export default function App() {
     });
 
     if (combinerFiles.length > 1) {
-      void runPooledWrapups({
-        files: combinerFiles,
-        applyRules: combinerApplyRules,
-        overrides: combinerOverrides,
-        onProgress: (prog) => {
-          setWrapupModal((prev) =>
-            prev.isOpen && prev.isLoading ? { ...prev, progress: prog } : prev
-          );
-        },
-        onComplete: (res) => {
-          setWrapupModal((prev) => ({
-            ...prev,
-            scope: res.scope,
-            columnName: res.columnName,
-            totalRows: res.totalRows,
-            items: res.items,
-            isLoading: false,
-            progress: null,
-          }));
-        },
-        onError: (message) => {
-          setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
-          setCombineError(message);
-          showToast(message);
-        },
-      });
+      void loadCombinerPool().then(({ runPooledWrapups }) =>
+        runPooledWrapups({
+          files: combinerFiles,
+          applyRules: combinerApplyRules,
+          overrides: combinerOverrides,
+          onProgress: (prog) => {
+            setWrapupModal((prev) =>
+              prev.isOpen && prev.isLoading ? { ...prev, progress: prog } : prev
+            );
+          },
+          onComplete: (res) => {
+            setWrapupModal((prev) => ({
+              ...prev,
+              scope: res.scope,
+              columnName: res.columnName,
+              totalRows: res.totalRows,
+              items: res.items,
+              isLoading: false,
+              progress: null,
+            }));
+          },
+          onError: (message) => {
+            setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
+            setCombineError(message);
+            showToast(message);
+          },
+        })
+      );
       return;
     }
 
@@ -1212,37 +1410,39 @@ export default function App() {
       });
 
       if (opts.format === 'csv' && combinerFiles.length > 1) {
-        void runPooledCombineCsv({
-          files: combinerFiles,
-          fileName: opts.fileName,
-          includeBom: opts.includeBom,
-          applyRules: opts.applyRules,
-          globalStrategy: globalErrorHandling,
-          overrides: combinerOverrides,
-          fileHandle: target.fileHandle,
-          wrapupMap: combinerWrapupMap,
-          onProgress: (prog) => setCombineProgress({ ...prog, startedAt }),
-          onComplete: (res) => {
-            if (!res.streamedToDisk && res.blob) {
-              triggerBlobDownload(res.blob, res.fileName);
-            }
-            const combineElapsed = Math.max(0, performance.now() - combineStartRef.current);
-            setIsCombining(false);
-            setCombineProgress(null);
-            setCombineError(null);
-            showToast(
-              res.streamedToDisk
-                ? `Saved ${res.rowsCombined.toLocaleString()} rows to ${res.fileName} in ${formatDuration(combineElapsed)}`
-                : `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows) in ${formatDuration(combineElapsed)}`
-            );
-          },
-          onError: (message) => {
-            setIsCombining(false);
-            setCombineProgress(null);
-            setCombineError(message);
-            showToast(message);
-          },
-        });
+        void loadCombinerPool().then(({ runPooledCombineCsv }) =>
+          runPooledCombineCsv({
+            files: combinerFiles,
+            fileName: opts.fileName,
+            includeBom: opts.includeBom,
+            applyRules: opts.applyRules,
+            globalStrategy: globalErrorHandling,
+            overrides: combinerOverrides,
+            fileHandle: target.fileHandle,
+            wrapupMap: combinerWrapupMap,
+            onProgress: (prog) => setCombineProgress({ ...prog, startedAt }),
+            onComplete: (res) => {
+              if (!res.streamedToDisk && res.blob) {
+                triggerBlobDownload(res.blob, res.fileName);
+              }
+              const combineElapsed = Math.max(0, performance.now() - combineStartRef.current);
+              setIsCombining(false);
+              setCombineProgress(null);
+              setCombineError(null);
+              showToast(
+                res.streamedToDisk
+                  ? `Saved ${res.rowsCombined.toLocaleString()} rows to ${res.fileName} in ${formatDuration(combineElapsed)}`
+                  : `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows) in ${formatDuration(combineElapsed)}`
+              );
+            },
+            onError: (message) => {
+              setIsCombining(false);
+              setCombineProgress(null);
+              setCombineError(message);
+              showToast(message);
+            },
+          })
+        );
         return;
       }
 
@@ -1285,19 +1485,22 @@ export default function App() {
     });
 
     // Always route through pooled engine so even 1 huge CSV splits across all CPU cores
-    void runPooledCustomerMapping({
-      files: combinerFiles,
-      applyRules: combinerApplyRules,
-      overrides: combinerOverrides,
-      wrapupMap: combinerWrapupMap,
-      primaryWorker: workerRef.current,
-      onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
-      onError: (message) => {
-        setIsBuildingCustomerMapping(false);
-        setCustomerMappingProgress(null);
-        setCombineError(message);
-        showToast(message);
-      },
+    void loadCombinerPool().then(({ runPooledCustomerMapping }) => {
+      if (!workerRef.current) return;
+      return runPooledCustomerMapping({
+        files: combinerFiles,
+        applyRules: combinerApplyRules,
+        overrides: combinerOverrides,
+        wrapupMap: combinerWrapupMap,
+        primaryWorker: workerRef.current,
+        onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
+        onError: (message) => {
+          setIsBuildingCustomerMapping(false);
+          setCustomerMappingProgress(null);
+          setCombineError(message);
+          showToast(message);
+        },
+      });
     });
   }, [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, showToast]);
 
@@ -1308,12 +1511,14 @@ export default function App() {
       search: string;
       sortBy: CustomerMappingSortField;
       sortDir: 'asc' | 'desc';
+      sheetIndex?: number;
     }) => {
       customerMappingQueryRef.current = {
         count: opts.count,
         search: opts.search,
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
+        sheetIndex: opts.sheetIndex ?? 0,
       };
       if (!workerRef.current || !customerMappingStats) return;
       const reqId = ++customerMappingPageReqIdRef.current;
@@ -1326,13 +1531,19 @@ export default function App() {
         search: opts.search,
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
+        sheetIndex: opts.sheetIndex ?? 0,
       });
     },
     [customerMappingStats]
   );
 
   const handleExportCustomerMapping = useCallback(
-    async (opts: { format: ExportFormat; fileName: string; includeBom: boolean }) => {
+    async (opts: {
+      format: ExportFormat;
+      fileName: string;
+      includeBom: boolean;
+      sheetIndex?: number;
+    }) => {
       if (!workerRef.current || !customerMappingStats) return;
       const target = await pickSaveTarget(opts.fileName, opts.format);
       if (target.mode === 'cancelled') return;
@@ -1345,7 +1556,9 @@ export default function App() {
             ? 'Streaming Customer Mapping to selected location…'
             : opts.format === 'csv'
               ? 'Exporting Customer Mapping CSV…'
-              : 'Building Customer Mapping Excel workbook…',
+              : opts.sheetIndex && opts.sheetIndex >= 1
+                ? `Building Sheet${opts.sheetIndex} Excel workbook…`
+                : 'Building Customer Mapping Excel workbook…',
         percent: 2,
       });
       workerRef.current.postMessage({
@@ -1354,6 +1567,7 @@ export default function App() {
         fileName: opts.fileName,
         includeBom: opts.includeBom,
         fileHandle: target.fileHandle,
+        sheetIndex: opts.sheetIndex,
       });
     },
     [customerMappingStats]
@@ -1362,6 +1576,7 @@ export default function App() {
   const hasWrapupColumn = useMemo(
     () =>
       columns.some((col) => {
+        if (col.index < 0) return false;
         const k = normalizeHeaderKey(col.name);
         return k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup';
       }),
@@ -1477,6 +1692,11 @@ export default function App() {
             onBuildCustomerMapping={handleBuildCustomerMapping}
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
+            orderedCustomerRef={orderedCustomerRef}
+            isLoadingOrderedCustomer={isLoadingOrderedCustomer}
+            orderedCustomerError={orderedCustomerError}
+            onUploadOrderedCustomer={handleLoadOrderedCustomerFile}
+            onClearOrderedCustomer={handleClearOrderedCustomerFile}
             onCombine={handleCombineFiles}
             isCombining={isCombining}
             combineProgress={combineProgress}
@@ -1538,108 +1758,130 @@ export default function App() {
           </div>
 
           {/* Edge-to-Edge Split Workspace */}
-          <main className="w-full flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-            <SchemaPanel
-              columns={columns}
-              selectedColumnId={selectedColumnId}
-              wrapupMappedCount={singleWrapupMappedCount}
-              onOpenWrapupMapping={handleOpenSingleWrapupModal}
-              onSelectColumn={setSelectedColumnId}
-              onUpdateColumn={handleUpdateColumn}
-              onAutoDetectAll={handleAutoDetectAll}
-              onSetAllToText={handleSetAllToText}
-            />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
+                Loading workspace…
+              </div>
+            }
+          >
+            <main className="w-full flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+              <SchemaPanel
+                columns={columns}
+                sourceHeaders={meta.headers}
+                selectedColumnId={selectedColumnId}
+                wrapupMappedCount={singleWrapupMappedCount}
+                onOpenWrapupMapping={handleOpenSingleWrapupModal}
+                onSelectColumn={setSelectedColumnId}
+                onUpdateColumn={handleUpdateColumn}
+                onMapColumnSource={handleMapColumnSource}
+                onAutoDetectAll={handleAutoDetectAll}
+                onSetAllToText={handleSetAllToText}
+              />
 
-            <PreviewTable
-              totalRows={meta.rowCount}
-              totalFiltered={totalFiltered}
-              pageRows={pageRows}
-              page={page}
-              pageSize={pageSize}
-              searchQuery={searchQuery}
-              errorsOnly={errorsOnly}
-              isLoadingPage={isLoadingPage}
-              columns={columns}
-              globalErrorHandling={globalErrorHandling}
-              selectedColumnId={selectedColumnId}
-              overrides={singleOverrides}
-              wrapupMap={singleWrapupMap}
-              hasWrapupColumn={hasWrapupColumn}
-              wrapupMappedCount={singleWrapupMappedCount}
-              onOpenWrapupMapping={handleOpenSingleWrapupModal}
-              onUpdateOverride={handleUpdateSingleOverride}
-              onBulkUpdateOverrides={handleBulkUpdateSingleOverrides}
-              onSelectColumn={setSelectedColumnId}
-              onChangePage={setPage}
-              onChangePageSize={(size) => {
-                setPageSize(size);
-                setPage(1);
-              }}
-              onChangeSearch={(q) => {
-                setSearchQuery(q);
-                setPage(1);
-              }}
-              onToggleErrorsOnly={() => {
-                setErrorsOnly((prev) => !prev);
-                setPage(1);
-              }}
-              onChangeGlobalErrorHandling={setGlobalErrorHandling}
-            />
-          </main>
+              <PreviewTable
+                totalRows={meta.rowCount}
+                totalFiltered={totalFiltered}
+                pageRows={pageRows}
+                page={page}
+                pageSize={pageSize}
+                searchQuery={searchQuery}
+                errorsOnly={errorsOnly}
+                isLoadingPage={isLoadingPage}
+                columns={columns}
+                globalErrorHandling={globalErrorHandling}
+                selectedColumnId={selectedColumnId}
+                overrides={singleOverrides}
+                wrapupMap={singleWrapupMap}
+                hasWrapupColumn={hasWrapupColumn}
+                wrapupMappedCount={singleWrapupMappedCount}
+                onOpenWrapupMapping={handleOpenSingleWrapupModal}
+                onUpdateOverride={handleUpdateSingleOverride}
+                onBulkUpdateOverrides={handleBulkUpdateSingleOverrides}
+                onSelectColumn={setSelectedColumnId}
+                onChangePage={setPage}
+                onChangePageSize={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+                onChangeSearch={(q) => {
+                  setSearchQuery(q);
+                  setPage(1);
+                }}
+                onToggleErrorsOnly={() => {
+                  setErrorsOnly((prev) => !prev);
+                  setPage(1);
+                }}
+                onChangeGlobalErrorHandling={setGlobalErrorHandling}
+              />
+            </main>
 
-          <SheetPickerModal
-            isOpen={showSheetPicker}
-            fileName={meta.fileName}
-            sheets={meta.sheetSummaries}
-            activeSheet={meta.activeSheet}
-            onSelectSheet={handleSelectSheet}
-            onClose={() => setShowSheetPicker(false)}
-          />
+            {showSheetPicker && (
+              <SheetPickerModal
+                isOpen={showSheetPicker}
+                fileName={meta.fileName}
+                sheets={meta.sheetSummaries}
+                activeSheet={meta.activeSheet}
+                onSelectSheet={handleSelectSheet}
+                onClose={() => setShowSheetPicker(false)}
+              />
+            )}
 
-          <ExportModal
-            isOpen={showExportModal}
-            meta={meta}
-            columns={columns}
-            globalErrorHandling={globalErrorHandling}
-            isExporting={isExporting}
-            exportProgress={exportProgress}
-            onExport={handleExport}
-            onClose={() => setShowExportModal(false)}
-          />
+            {showExportModal && (
+              <ExportModal
+                isOpen={showExportModal}
+                meta={meta}
+                columns={columns}
+                globalErrorHandling={globalErrorHandling}
+                isExporting={isExporting}
+                exportProgress={exportProgress}
+                onExport={handleExport}
+                onClose={() => setShowExportModal(false)}
+              />
+            )}
+          </Suspense>
         </>
       )}
 
-      <WrapupMappingModal
-        isOpen={wrapupModal.isOpen}
-        columnName={wrapupModal.columnName}
-        totalRows={wrapupModal.totalRows}
-        items={wrapupModal.items}
-        isLoading={wrapupModal.isLoading}
-        progress={wrapupModal.progress}
-        activeMapping={
-          wrapupModal.scope === 'combiner' ? combinerWrapupMap : singleWrapupMap
-        }
-        onApply={(nextMap) => {
-          if (wrapupModal.scope === 'combiner') {
-            setCombinerWrapupMap(nextMap);
-            setCustomerMappingStale(true);
-          } else {
-            setSingleWrapupMap(nextMap);
-          }
-          const cnt = Object.keys(nextMap).length;
-          showToast(
-            cnt === 0
-              ? 'Wrap-up values kept as original'
-              : `Applied ${cnt} Wrap-up mapping${cnt === 1 ? '' : 's'}`
-          );
-        }}
-        onClose={() => setWrapupModal((prev) => ({ ...prev, isOpen: false }))}
-      />
+      {wrapupModal.isOpen && (
+        <Suspense fallback={null}>
+          <WrapupMappingModal
+            isOpen={wrapupModal.isOpen}
+            columnName={wrapupModal.columnName}
+            totalRows={wrapupModal.totalRows}
+            items={wrapupModal.items}
+            isLoading={wrapupModal.isLoading}
+            progress={wrapupModal.progress}
+            activeMapping={
+              wrapupModal.scope === 'combiner' ? combinerWrapupMap : singleWrapupMap
+            }
+            onApply={(nextMap) => {
+              if (wrapupModal.scope === 'combiner') {
+                setCombinerWrapupMap(nextMap);
+                setCustomerMappingStale(true);
+              } else {
+                setSingleWrapupMap(nextMap);
+              }
+              const cnt = Object.keys(nextMap).length;
+              showToast(
+                cnt === 0
+                  ? 'Wrap-up values kept as original'
+                  : `Applied ${cnt} Wrap-up mapping${cnt === 1 ? '' : 's'}`
+              );
+            }}
+            onClose={() => setWrapupModal((prev) => ({ ...prev, isOpen: false }))}
+          />
+        </Suspense>
+      )}
 
-      <UploadCompleteModal
-        summary={uploadSummaryModal}
-        onClose={() => setUploadSummaryModal(null)}
-      />
+      {uploadSummaryModal && (
+        <Suspense fallback={null}>
+          <UploadCompleteModal
+            summary={uploadSummaryModal}
+            onClose={() => setUploadSummaryModal(null)}
+          />
+        </Suspense>
+      )}
 
       {toastMessage && (
         <div

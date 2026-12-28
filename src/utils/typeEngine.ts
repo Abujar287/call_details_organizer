@@ -165,8 +165,10 @@ export function isValidMsisdn(raw: string | undefined | null): boolean {
   let end = raw.length;
   while (start < end && raw.charCodeAt(start) <= 32) start++;
   while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
-  if (end - start > 2 && raw.charCodeAt(end - 2) === 46 && raw.charCodeAt(end - 1) === 48) {
-    end -= 2;
+  let dotCheck = end - 1;
+  while (dotCheck > start && raw.charCodeAt(dotCheck) === 48) dotCheck--;
+  if (dotCheck > start && dotCheck < end - 1 && raw.charCodeAt(dotCheck) === 46) {
+    end = dotCheck;
   }
   const len = end - start;
   if (len < 10) return false;
@@ -210,6 +212,24 @@ export function hourToTimePeriod(hour: number | null): string {
   return '-';
 }
 
+/**
+ * Maps Talktime_In_Sec (> 0) to duration bucket labels:
+ *   1..30      -> "30S"
+ *   31..45     -> "30+ S"
+ *   46..80     -> "45+ S"
+ *   > 80       -> "80+ S"
+ *   <= 0/null  -> "-"
+ */
+export function computeTalktimeMapping(talktimeSec: number | null): string {
+  if (talktimeSec === null || !Number.isFinite(talktimeSec) || talktimeSec <= 0) {
+    return '-';
+  }
+  if (talktimeSec <= 30) return '30S';
+  if (talktimeSec <= 45) return '30+ S';
+  if (talktimeSec <= 80) return '45+ S';
+  return '80+ S';
+}
+
 interface ColumnPreset {
   type: ColumnType;
   dateFormat?: DateOutputFormat;
@@ -230,7 +250,7 @@ const EXACT_COLUMN_PRESETS: Record<string, ColumnPreset> = {
   agentname: { type: 'string' },
   talktimeinsec: { type: 'integer' },
   wrapupdescription: { type: 'string' },
-  talktimemapping: { type: 'string' },
+  talktimemapping: { type: 'talktime_mapping' },
   timeperiod: { type: 'time_period' },
   talktimehis: { type: 'duration', durationFormat: 'HH:mm:ss' },
   leadstatus: { type: 'string' },
@@ -289,7 +309,7 @@ function parseLocalizedNumber(input: string): { valid: boolean; value: number; i
   if (/^[+-]?\d+\.\d+$/.test(s)) {
     const num = Number(s);
     if (Number.isFinite(num)) {
-      return { valid: true, value: num, isIntegerToken: false };
+      return { valid: true, value: num, isIntegerToken: Number.isInteger(num) };
     }
   }
 
@@ -862,6 +882,52 @@ export function parseHourValue(raw: string | undefined | null): number | null {
 }
 
 /**
+ * Extracts integer hour (0–23) from any selected Hour source cell:
+ * plain integer (0..23), standalone time (HH:mm[:ss] AM/PM), Excel time fraction,
+ * or full date/datetime string.
+ */
+export function extractHourSmart(
+  raw: string | undefined | null,
+  orderHint: 'DMY' | 'MDY' = 'DMY',
+  expectedMonthKey?: string | null
+): number | null {
+  if (isBlank(raw)) return null;
+  const trimmed = raw!.trim();
+
+  const directHour = parseHourValue(trimmed);
+  if (directHour !== null) return directHour;
+
+  const timeMatch = trimmed.match(/^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(AM|PM)?$/i);
+  if (timeMatch) {
+    let h = Number(timeMatch[1]);
+    const m = Number(timeMatch[2]);
+    const sec = timeMatch[3] ? Number(timeMatch[3]) : 0;
+    const ampm = timeMatch[4]?.toUpperCase();
+    if (m >= 0 && m <= 59 && sec >= 0 && sec <= 59) {
+      if (ampm) {
+        if (h >= 1 && h <= 12) {
+          if (ampm === 'AM' && h === 12) h = 0;
+          else if (ampm === 'PM' && h < 12) h += 12;
+          return h;
+        }
+      } else if (h >= 0 && h <= 23) {
+        return h;
+      }
+    }
+  }
+
+  if (/^0?\.\d+$/.test(trimmed)) {
+    const frac = Number(trimmed);
+    if (Number.isFinite(frac) && frac >= 0 && frac < 1) {
+      const totalSec = Math.round(frac * 86400);
+      return Math.floor(totalSec / 3600) % 24;
+    }
+  }
+
+  return extractHourFromDateTime(trimmed, orderHint, expectedMonthKey);
+}
+
+/**
  * Infers the dominant YYYY-MM from a sample array of Universal_Date_time strings.
  */
 export function inferDominantMonthKey(
@@ -914,6 +980,12 @@ export function buildTimeRuleContext(
       continue;
     }
     const key = normalizeHeaderKey(col.name);
+    if (col.index < 0) {
+      if (!periodCol && (key === 'timeperiod' || col.type === 'time_period')) {
+        periodCol = col;
+      }
+      continue;
+    }
     if (
       !dtCol &&
       (key === 'universaldatetime' ||
@@ -940,14 +1012,14 @@ export function buildTimeRuleContext(
     return null;
   }
   return {
-    dtColIndex: dtCol ? dtCol.index : null,
+    dtColIndex: dtCol && dtCol.index >= 0 ? dtCol.index : null,
     dtDateOrderHint: dtCol?.dateOrderHint || 'DMY',
-    dateColIndex: dateCol ? dateCol.index : null,
+    dateColIndex: dateCol && dateCol.index >= 0 ? dateCol.index : null,
     dateDateOrderHint: dateCol?.dateOrderHint || 'DMY',
-    hourColIndex: hourCol ? hourCol.index : null,
-    talktimeColIndex: talktimeCol ? talktimeCol.index : null,
-    statusColIndex: statusCol ? statusCol.index : null,
-    wrapupColIndex: wrapupCol ? wrapupCol.index : null,
+    hourColIndex: hourCol && hourCol.index >= 0 ? hourCol.index : null,
+    talktimeColIndex: talktimeCol && talktimeCol.index >= 0 ? talktimeCol.index : null,
+    statusColIndex: statusCol && statusCol.index >= 0 ? statusCol.index : null,
+    wrapupColIndex: wrapupCol && wrapupCol.index >= 0 ? wrapupCol.index : null,
     timePeriodColId: periodCol ? periodCol.id : null,
     expectedMonthKey,
   };
@@ -1120,7 +1192,11 @@ export function evaluateRow(
       }
     }
     if (timeCtx.hourColIndex !== null) {
-      colHour = parseHourValue(srcRow[timeCtx.hourColIndex]);
+      colHour = extractHourSmart(
+        srcRow[timeCtx.hourColIndex],
+        timeCtx.dtDateOrderHint,
+        timeCtx.expectedMonthKey
+      );
     }
     if (timeCtx.talktimeColIndex !== null) {
       const rawTalk = srcRow[timeCtx.talktimeColIndex];
@@ -1168,6 +1244,17 @@ export function evaluateRow(
       cells[c] = {
         display: period,
         exportValue: period,
+        status: 'ok',
+        original: col.index >= 0 ? (srcRow[col.index] ?? '') : '',
+      };
+      continue;
+    }
+
+    if (col.type === 'talktime_mapping' && timeCtx && timeCtx.talktimeColIndex !== null) {
+      const mapped = computeTalktimeMapping(talktimeSec);
+      cells[c] = {
+        display: mapped,
+        exportValue: mapped,
         status: 'ok',
         original: col.index >= 0 ? (srcRow[col.index] ?? '') : '',
       };
@@ -1244,7 +1331,19 @@ export function evaluateRow(
       continue;
     }
 
-    const base = convertCell(rawCell, col, globalStrategy);
+    const base: CellConversionResult =
+      timeCtx &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer' &&
+      !isBlank(rawCell) &&
+      colHour !== null
+        ? {
+            display: String(colHour),
+            exportValue: colHour,
+            status: 'ok',
+            original: rawCell ?? '',
+          }
+        : convertCell(rawCell, col, globalStrategy);
 
     if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
       const strategy: ErrorHandlingStrategy =
@@ -1322,8 +1421,21 @@ export function convertCellDisplayOnly(
 
   switch (col.type) {
     case 'time_period': {
-      const h = parseHourValue(trimmed) ?? extractHourFromDateTime(trimmed, col.dateOrderHint);
+      const h = extractHourSmart(trimmed, col.dateOrderHint, col.expectedMonthKey);
       return h !== null ? hourToTimePeriod(h) : trimmed;
+    }
+    case 'talktime_mapping': {
+      if (
+        trimmed === '30S' ||
+        trimmed === '30+ S' ||
+        trimmed === '45+ S' ||
+        trimmed === '80+ S' ||
+        trimmed === '-'
+      ) {
+        return trimmed;
+      }
+      const parsed = parseLocalizedNumber(trimmed);
+      return parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed;
     }
     case 'duration': {
       const secs = parseDurationSeconds(trimmed, true);
@@ -1424,7 +1536,11 @@ export function checkRowHasErrorFast(
     if (dateMismatch) return true;
 
     if (timeCtx.hourColIndex !== null) {
-      colHour = parseHourValue(srcRow[timeCtx.hourColIndex]);
+      colHour = extractHourSmart(
+        srcRow[timeCtx.hourColIndex],
+        timeCtx.dtDateOrderHint,
+        timeCtx.expectedMonthKey
+      );
       if (dtHour !== null && colHour !== null && dtHour !== colHour) {
         hourMismatch = true;
       }
@@ -1434,7 +1550,14 @@ export function checkRowHasErrorFast(
 
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
-    if (col.type === 'time_period' || col.type === 'string' || col.index < 0) continue;
+    if (
+      col.type === 'time_period' ||
+      col.type === 'talktime_mapping' ||
+      col.type === 'string' ||
+      col.index < 0
+    ) {
+      continue;
+    }
 
     const rawCell = srcRow[col.index];
     if (timeCtx) {
@@ -1452,6 +1575,9 @@ export function checkRowHasErrorFast(
         if (parseDurationSeconds(trimmed, true) === null) return true;
         break;
       case 'integer': {
+        if (timeCtx && col.index === timeCtx.hourColIndex && colHour !== null) {
+          break;
+        }
         const parsed = parseLocalizedNumber(trimmed);
         if (!parsed.valid || !parsed.isIntegerToken || !Number.isInteger(parsed.value)) return true;
         break;
@@ -1533,7 +1659,11 @@ export function evaluateRowToDisplayArray(
       }
     }
     if (timeCtx.hourColIndex !== null) {
-      colHour = parseHourValue(srcRow[timeCtx.hourColIndex]);
+      colHour = extractHourSmart(
+        srcRow[timeCtx.hourColIndex],
+        timeCtx.dtDateOrderHint,
+        timeCtx.expectedMonthKey
+      );
     }
     if (timeCtx.talktimeColIndex !== null) {
       const rawTalk = srcRow[timeCtx.talktimeColIndex];
@@ -1576,6 +1706,11 @@ export function evaluateRowToDisplayArray(
       } else {
         outDisplay[c] = hourToTimePeriod(effectiveHour);
       }
+      continue;
+    }
+
+    if (col.type === 'talktime_mapping' && timeCtx && timeCtx.talktimeColIndex !== null) {
+      outDisplay[c] = computeTalktimeMapping(talktimeSec);
       continue;
     }
 
@@ -1631,7 +1766,22 @@ export function evaluateRowToDisplayArray(
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       if (strategy === 'null') outDisplay[c] = '';
       else if (strategy === 'zero') outDisplay[c] = '0';
-      else outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
+      else if (col.type === 'integer' && !isBlank(rawCell) && colHour !== null) {
+        outDisplay[c] = String(colHour);
+      } else {
+        outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
+      }
+      continue;
+    }
+
+    if (
+      timeCtx &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer' &&
+      !isBlank(rawCell) &&
+      colHour !== null
+    ) {
+      outDisplay[c] = String(colHour);
       continue;
     }
 
@@ -1674,6 +1824,9 @@ export function inferColumnType(
 
   if (key === 'timeperiod') {
     return { inferred: 'time_period', dateOrderHint, hasTimeComponent: false };
+  }
+  if (key === 'talktimemapping') {
+    return { inferred: 'talktime_mapping', dateOrderHint, hasTimeComponent: false };
   }
 
   if (nonEmpty.length === 0) {
@@ -1802,8 +1955,22 @@ export function convertCell(
   switch (col.type) {
     case 'time_period': {
       // Direct fallback when Time Period column has no row context
-      const h = parseHourValue(trimmed) ?? extractHourFromDateTime(trimmed, col.dateOrderHint);
+      const h = extractHourSmart(trimmed, col.dateOrderHint, col.expectedMonthKey);
       const val = h !== null ? hourToTimePeriod(h) : trimmed;
+      return { display: val, exportValue: val, status: 'ok', original };
+    }
+    case 'talktime_mapping': {
+      if (
+        trimmed === '30S' ||
+        trimmed === '30+ S' ||
+        trimmed === '45+ S' ||
+        trimmed === '80+ S' ||
+        trimmed === '-'
+      ) {
+        return { display: trimmed, exportValue: trimmed, status: 'ok', original };
+      }
+      const parsed = parseLocalizedNumber(trimmed);
+      const val = parsed.valid ? computeTalktimeMapping(parsed.value) : trimmed;
       return { display: val, exportValue: val, status: 'ok', original };
     }
     case 'duration': {
@@ -1972,6 +2139,101 @@ export function createColumnsFromSamples(
   return cols;
 }
 
+const DEFAULT_ORGANIZER_ALIASES: Record<string, string[]> = {
+  universaldatetime: ['universaldate', 'datetime', 'calldatetime'],
+  hour: ['hr', 'callhour'],
+  date: ['calldate', 'recorddate'],
+  msisdn: ['mobile', 'mobileno', 'phonenumber', 'phone', 'customer'],
+  campaignid: ['campaign'],
+  agentid: ['agentcode'],
+  talktimeinsec: ['talktimesec', 'talktimeseconds', 'talktime'],
+  wrapupdescription: ['wrapupdesc', 'wrapup', 'disposition'],
+  talktimehis: ['talktimehms', 'duration'],
+};
+
+/**
+ * Builds the fixed 15-column default schema in exact canonical order for File Data Organizer,
+ * automatically mapping matching columns from the imported file while keeping unmapped columns
+ * selectable via source dropdown.
+ */
+export function createOrganizerDefaultColumns(
+  headers: string[],
+  sampleRows: string[][],
+  fileName?: string
+): ColumnConfig[] {
+  const fileMonth = parseMonthYearFromFileName(fileName);
+  const normSourceKeys = headers.map((h) => normalizeHeaderKey(h));
+
+  // Resolve exact match first, then alias match
+  const exactIndexByKey = new Map<string, number>();
+  normSourceKeys.forEach((k, idx) => {
+    if (k && !exactIndexByKey.has(k)) {
+      exactIndexByKey.set(k, idx);
+    }
+  });
+
+  const findSourceIndex = (fieldKey: string): number => {
+    const exact = exactIndexByKey.get(fieldKey);
+    if (exact !== undefined) return exact;
+    const aliases = DEFAULT_ORGANIZER_ALIASES[fieldKey];
+    if (aliases) {
+      for (const alias of aliases) {
+        const hit = exactIndexByKey.get(alias);
+        if (hit !== undefined) return hit;
+      }
+    }
+    return -1;
+  };
+
+  const dtIdx = findSourceIndex('universaldatetime');
+  let expectedMonthKey: string | null = fileMonth ? fileMonth.key : null;
+  if (!expectedMonthKey && dtIdx >= 0) {
+    const dtSamples = sampleRows.map((r) => r[dtIdx] ?? '');
+    const dtInfo = inferColumnType(dtSamples, headers[dtIdx]);
+    expectedMonthKey = inferDominantMonthKey(dtSamples, dtInfo.dateOrderHint);
+  }
+  const expectedMonthNum = expectedMonthKey
+    ? Number(expectedMonthKey.split('-')[1])
+    : undefined;
+
+  return STANDARD_ORGANIZED_SCHEMA.map((field, orderIdx) => {
+    const srcIdx = findSourceIndex(field.key);
+    const preset = EXACT_COLUMN_PRESETS[field.key];
+    let dateOrderHint: 'DMY' | 'MDY' = 'DMY';
+
+    if (srcIdx >= 0 && sampleRows.length > 0) {
+      const colSamples = new Array<string>(sampleRows.length);
+      for (let r = 0; r < sampleRows.length; r++) {
+        colSamples[r] = sampleRows[r][srcIdx] ?? '';
+      }
+      const inf = inferColumnType(colSamples, headers[srcIdx], expectedMonthNum);
+      dateOrderHint = inf.dateOrderHint;
+    }
+
+    const targetType: ColumnType = preset ? preset.type : 'string';
+    const targetDateFormat: DateOutputFormat = preset?.dateFormat ?? 'YYYY-MM-DD';
+    const targetDurationFormat: DurationOutputFormat = preset?.durationFormat ?? 'HH:mm:ss';
+    const isComputed =
+      (field.key === 'timeperiod' || field.key === 'talktimemapping') && srcIdx === -1;
+
+    return {
+      id: `default-col-${orderIdx}`,
+      index: srcIdx,
+      name: field.name,
+      type: targetType,
+      inferredType: targetType,
+      decimalPlaces: 2,
+      dateFormat: targetDateFormat,
+      customDateFormat: 'YYYY-MM-DD HH:mm:ss',
+      durationFormat: targetDurationFormat,
+      errorHandling: 'global',
+      dateOrderHint,
+      expectedMonthKey: targetType === 'date' ? expectedMonthKey : null,
+      isComputed,
+    };
+  });
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -2009,6 +2271,45 @@ export const STANDARD_ORGANIZED_SCHEMA: readonly StandardSchemaField[] = [
   { name: 'Lead_Status', key: 'leadstatus', expectedTypeLabel: 'str', kind: 'str' },
   { name: 'Final', key: 'final', expectedTypeLabel: 'str', kind: 'str' },
 ];
+
+const STANDARD_SCHEMA_KEYS = new Set(STANDARD_ORGANIZED_SCHEMA.map((f) => f.key));
+
+/**
+ * Enforces canonical 15-column order and exact header naming whenever the combined
+ * headers belong to the standard call-details format, while preserving any extra columns
+ * afterward (and leaving non-standard arbitrary files in their original header order).
+ */
+export function canonicalizeUnifiedHeaders(rawHeaders: string[]): string[] {
+  const deduped: string[] = [];
+  const seenKeys = new Set<string>();
+  let standardMatches = 0;
+
+  for (let i = 0; i < rawHeaders.length; i++) {
+    const h = rawHeaders[i];
+    const k = normalizeHeaderKey(h) || h.toLowerCase();
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      deduped.push(h);
+      if (STANDARD_SCHEMA_KEYS.has(k)) standardMatches++;
+    }
+  }
+
+  const isCallDetailsSchema =
+    standardMatches >= 3 || (seenKeys.has('msisdn') && standardMatches >= 2);
+  if (!isCallDetailsSchema) {
+    return deduped;
+  }
+
+  const ordered = STANDARD_ORGANIZED_SCHEMA.map((f) => f.name);
+  for (let i = 0; i < deduped.length; i++) {
+    const h = deduped[i];
+    const k = normalizeHeaderKey(h) || h.toLowerCase();
+    if (!STANDARD_SCHEMA_KEYS.has(k)) {
+      ordered.push(h);
+    }
+  }
+  return ordered;
+}
 
 function detectFieldSamplesLabel(
   samples: string[],

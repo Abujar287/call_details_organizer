@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronLeft, ChevronRight, Search, Tag, X } from 'lucide-react';
 import {
-  COLUMN_TYPE_SHORT_LABELS,
   CellConversionResult,
   ColumnConfig,
   ERROR_HANDLING_LABELS,
@@ -377,26 +376,15 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                         headerRefs.current[col.id] = el;
                       }}
                       onClick={() => onSelectColumn(col.id)}
-                      className={`min-w-[130px] max-w-[260px] border-b border-r border-[#e2e8f0] px-3 py-2 transition-colors cursor-pointer select-none ${
+                      className={`max-w-[240px] border-b border-r border-[#e2e8f0] px-2.5 py-2 whitespace-nowrap transition-colors cursor-pointer select-none ${
+                        alignRight ? 'text-right' : 'text-left'
+                      } ${
                         isSelected
                           ? 'bg-[#ecfdf5] text-[#0f172a]'
                           : 'hover:bg-[#f1f5f9] text-[#334155]'
                       }`}
                     >
-                      <div
-                        className={`flex items-center justify-between gap-2 ${
-                          alignRight ? 'flex-row-reverse' : ''
-                        }`}
-                      >
-                        <span className="text-xs font-semibold truncate">{col.name}</span>
-                        <span
-                          className={`text-[10px] font-mono shrink-0 ${
-                            isSelected ? 'text-[#15803d]' : 'text-[#64748b]'
-                          }`}
-                        >
-                          {COLUMN_TYPE_SHORT_LABELS[col.type]}
-                        </span>
-                      </div>
+                      <span className="text-xs font-semibold">{col.name}</span>
                     </th>
                   );
                 })}
@@ -499,7 +487,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                           onBlur={() => {
                             if (isError) setTooltip(null);
                           }}
-                          className={`max-w-[260px] border-r border-[#f1f5f9] px-3 py-1.5 font-mono text-[12px] tabular-nums whitespace-nowrap overflow-hidden text-ellipsis ${
+                          className={`max-w-[240px] border-r border-[#f1f5f9] px-2.5 py-1.5 font-mono text-[12px] tabular-nums whitespace-nowrap overflow-hidden text-ellipsis ${
                             alignRight ? 'text-right' : 'text-left'
                           } ${
                             isEdited || isAutoFixed

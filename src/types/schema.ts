@@ -6,7 +6,8 @@ export type ColumnType =
   | 'date'
   | 'duration'
   | 'currency'
-  | 'time_period';
+  | 'time_period'
+  | 'talktime_mapping';
 
 export type ErrorHandlingStrategy = 'keep' | 'null' | 'zero';
 
@@ -178,6 +179,7 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Ans_Ratio',
   'not_required_now_ratio',
   'Disconnected_Call_ratio',
+  'Conversion_Ratio',
   'Final Call Status',
 ] as const;
 
@@ -203,7 +205,18 @@ export interface CustomerMappingRow {
   ansRatio: number;
   notRequiredNowRatio: number;
   disconnectedCallRatio: number;
+  conversionRatio: number;
   finalCallStatus: string;
+  extraValues?: string[];
+}
+
+export interface OrderedCustomerRefMeta {
+  fileName: string;
+  fileSize: number;
+  msisdnHeader: string;
+  extraHeaders: string[];
+  totalRows: number;
+  uniqueMsisdns: number;
 }
 
 export interface CustomerMappingSummaryStats {
@@ -211,6 +224,10 @@ export interface CustomerMappingSummaryStats {
   totalDialed: number;
   totalAnswered: number;
   dndCount: number;
+  orderedFileName?: string;
+  orderedJoinHeaders?: string[];
+  orderedMatchedCount?: number;
+  orderedTotalRows?: number;
 }
 
 export interface CombinedErrorRow {
@@ -247,6 +264,7 @@ export const COLUMN_TYPE_LABELS: Record<ColumnType, string> = {
   duration: 'Duration',
   currency: 'Currency',
   time_period: 'Time Period',
+  talktime_mapping: 'Talktime Map',
 };
 
 export const COLUMN_TYPE_SHORT_LABELS: Record<ColumnType, string> = {
@@ -258,6 +276,7 @@ export const COLUMN_TYPE_SHORT_LABELS: Record<ColumnType, string> = {
   duration: 'Duration',
   currency: 'Currency',
   time_period: 'Period',
+  talktime_mapping: 'Map',
 };
 
 export const ERROR_HANDLING_LABELS: Record<ErrorHandlingStrategy, string> = {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Download, X } from 'lucide-react';
 import {
   ColumnConfig,
@@ -38,10 +38,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [format, setFormat] = useState<ExportFormat>('csv');
   const [fileName, setFileName] = useState(buildDefaultOutputName(meta.fileName, 'csv'));
   const [includeBom, setIncludeBom] = useState(true);
+  const fileNameInputRef = useRef<HTMLInputElement | null>(null);
+  const mouseDownOnBackdropRef = useRef(false);
 
   useEffect(() => {
     if (isOpen) {
-      setFileName(buildDefaultOutputName(meta.fileName, format));
+      const nextName = buildDefaultOutputName(meta.fileName, format);
+      setFileName(nextName);
+      requestAnimationFrame(() => {
+        const input = fileNameInputRef.current;
+        if (!input) return;
+        input.focus();
+        const dotIdx = nextName.lastIndexOf('.');
+        input.setSelectionRange(0, dotIdx > 0 ? dotIdx : nextName.length);
+      });
     }
   }, [isOpen, meta.fileName]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -74,10 +84,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-modal-title"
-      onClick={() => !isExporting && onClose()}
+      onMouseDown={(e) => {
+        mouseDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const shouldClose =
+          !isExporting &&
+          mouseDownOnBackdropRef.current &&
+          e.target === e.currentTarget;
+        mouseDownOnBackdropRef.current = false;
+        if (shouldClose) onClose();
+      }}
     >
       <div
         className="w-full max-w-md rounded-xl border border-[#e2e8f0] bg-white shadow-xl overflow-hidden"
+        onMouseDown={(e) => {
+          mouseDownOnBackdropRef.current = false;
+          e.stopPropagation();
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-4">
@@ -133,11 +157,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               File name
             </label>
             <input
+              ref={fileNameInputRef}
               id="export-file-name"
               type="text"
               disabled={isExporting}
               value={fileName}
               onChange={(e) => setFileName(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+                  e.stopPropagation();
+                } else if (e.key === 'Enter' && !isExporting) {
+                  e.preventDefault();
+                  onExport({
+                    format,
+                    fileName: fileName.trim() || `converted_data.${format}`,
+                    includeBom,
+                  });
+                }
+              }}
               className="w-full rounded-lg border border-[#cbd5e1] bg-white px-3 py-2 text-sm font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none disabled:opacity-60"
             />
           </div>
