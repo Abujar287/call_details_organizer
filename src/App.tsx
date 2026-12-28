@@ -240,10 +240,21 @@ export default function App() {
 
   // Idle-preload secondary chunks after initial paint so workspace/tab switching stays instant
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    const preload = () => {
+      void import('./components/SchemaPanel');
+      void import('./components/PreviewTable');
       void import('./components/CombinerView');
       void loadCombinerPool();
-    }, 350);
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(preload, { timeout: 1200 });
+      return () => w.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(preload, 250);
     return () => window.clearTimeout(timer);
   }, []);
 

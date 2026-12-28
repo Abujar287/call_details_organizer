@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 import Papa from 'papaparse';
-import * as XLSX from 'xlsx';
+import type * as XLSXTypes from 'xlsx';
 import {
   CUSTOMER_MAPPING_HEADERS,
   type ColumnConfig,
@@ -45,20 +45,35 @@ const CSV_SCAN_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB raw byte scan
 const CSV_CHECKPOINT_INTERVAL = 10_000; // byte-offset checkpoint every 10k valid rows
 const MAX_DISPLAY_ERRORS = 5_000;
 
-function getDenseRows(sheet: XLSX.WorkSheet | undefined): (XLSX.CellObject | undefined)[][] {
+let XLSX!: typeof XLSXTypes;
+let xlsxLoadPromise: Promise<typeof XLSXTypes> | null = null;
+
+async function ensureXlsx(): Promise<typeof XLSXTypes> {
+  if (XLSX) return XLSX;
+  if (!xlsxLoadPromise) {
+    xlsxLoadPromise = import('xlsx').then((m) => {
+      const mod = m as unknown as typeof XLSXTypes & { default?: typeof XLSXTypes };
+      XLSX = mod.utils ? mod : (mod.default ?? mod);
+      return XLSX;
+    });
+  }
+  return xlsxLoadPromise;
+}
+
+function getDenseRows(sheet: XLSXTypes.WorkSheet | undefined): (XLSXTypes.CellObject | undefined)[][] {
   if (!sheet) return [];
   if (Array.isArray(sheet)) {
-    return sheet as unknown as (XLSX.CellObject | undefined)[][];
+    return sheet as unknown as (XLSXTypes.CellObject | undefined)[][];
   }
-  return (sheet as unknown as { '!data'?: (XLSX.CellObject | undefined)[][] })['!data'] ?? [];
+  return (sheet as unknown as { '!data'?: (XLSXTypes.CellObject | undefined)[][] })['!data'] ?? [];
 }
 
 function createDenseSheet(
-  rows: XLSX.CellObject[][],
+  rows: XLSXTypes.CellObject[][],
   colCount: number,
   colWidths?: { wch: number }[]
-): XLSX.WorkSheet {
-  const ws = rows as unknown as XLSX.WorkSheet;
+): XLSXTypes.WorkSheet {
+  const ws = rows as unknown as XLSXTypes.WorkSheet;
   ws['!ref'] = XLSX.utils.encode_range({
     s: { r: 0, c: 0 },
     e: { r: Math.max(0, rows.length - 1), c: Math.max(0, colCount - 1) },
@@ -86,8 +101,8 @@ let csvTotalRows = 0;
 let csvCountSessionId = 0;
 
 // Excel: zero-copy dense matrix held directly inside worker
-let excelWorkbook: XLSX.WorkBook | null = null;
-let excelDenseData: (XLSX.CellObject | undefined)[][] = [];
+let excelWorkbook: XLSXTypes.WorkBook | null = null;
+let excelDenseData: (XLSXTypes.CellObject | undefined)[][] = [];
 let excelStartRow = 0; // first data row index (after header)
 let excelStartCol = 0;
 let excelRowCount = 0; // valid row count (filtered by MSISDN if MSISDN col exists)
@@ -124,7 +139,7 @@ let lastExcelCombinerCache: {
   fileName: string;
   fileSize: number;
   headers: string[];
-  dense: (XLSX.CellObject | undefined)[][];
+  dense: (XLSXTypes.CellObject | undefined)[][];
   startRow: number;
   startCol: number;
   colCount: number;
@@ -170,7 +185,7 @@ function formatExcelDurationSerial(serial: number): string {
   return `${sign}${pad2(h)}:${pad2(m)}:${pad2(s)}`;
 }
 
-function cellToRawString(cell: XLSX.CellObject | undefined): string {
+function cellToRawString(cell: XLSXTypes.CellObject | undefined): string {
   if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) {
     return '';
   }
@@ -863,7 +878,7 @@ async function filterCsvPage(
 }
 
 function loadExcelSheet(
-  wb: XLSX.WorkBook,
+  wb: XLSXTypes.WorkBook,
   sheetName: string | undefined,
   fileName: string,
   fileSize: number,
@@ -998,9 +1013,9 @@ function convertRowToExcelCells(
   globalStrategy: ErrorHandlingStrategy,
   timeCtx: ReturnType<typeof buildTimeRuleContext>,
   wrapupMap?: WrapupMapping
-): XLSX.CellObject[] {
+): XLSXTypes.CellObject[] {
   const { cells } = evaluateRow(srcRow, columns, globalStrategy, timeCtx, wrapupMap);
-  const outRow: XLSX.CellObject[] = new Array(columns.length);
+  const outRow: XLSXTypes.CellObject[] = new Array(columns.length);
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
     const res = cells[c];
@@ -1213,10 +1228,11 @@ async function exportDataset(
   }
 
   // Excel (.xlsx) with dense sheets + auto split every 1,000,000 data rows
+  await ensureXlsx();
   const wb = XLSX.utils.book_new();
   const baseName =
     ((currentMeta?.activeSheet || 'Data').replace(/[:\\/?*[\]]/g, '_').slice(0, 26)) || 'Data';
-  let currentSheetRows: XLSX.CellObject[][] = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
+  let currentSheetRows: XLSXTypes.CellObject[][] = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
   let sheetIdx = 0;
 
   const flushSheet = () => {
@@ -1298,6 +1314,7 @@ async function readFileHeaderFast(file: File): Promise<{ headers: string[]; deli
   }
 
   // Excel: read only first 100 rows for instant header inspection
+  await ensureXlsx();
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, {
     type: 'array',
@@ -1430,6 +1447,7 @@ async function inspectSingleFileWithProgress(
   }
 
   // Excel: read header, sampleRows, formatReport & MSISDN-filtered row count
+  await ensureXlsx();
   self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 25 });
   const buf = await file.arrayBuffer();
   self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 65 });
@@ -2108,8 +2126,8 @@ async function combineMultipleFiles(
   const csvParts: BlobPart[] = [];
   let csvBuf: string[] = [];
 
-  let wb: XLSX.WorkBook | null = null;
-  let currentSheetRows: XLSX.CellObject[][] = [];
+  let wb: XLSXTypes.WorkBook | null = null;
+  let currentSheetRows: XLSXTypes.CellObject[][] = [];
   let sheetIdx = 0;
 
   if (format === 'csv') {
@@ -2125,6 +2143,7 @@ async function combineMultipleFiles(
       csvParts.push(headerBytes);
     }
   } else {
+    await ensureXlsx();
     wb = XLSX.utils.book_new();
     currentSheetRows = [columns.map((c) => ({ t: 's', v: c.name, z: '@' }))];
   }
@@ -2807,6 +2826,7 @@ async function ensureExcelLoadedForCombinerPreview(id: string, file: File) {
   ) {
     return lastExcelCombinerCache;
   }
+  await ensureXlsx();
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, {
     type: 'array',
@@ -5487,7 +5507,7 @@ function findOrderedMsisdnColumn(headers: string[]): number {
   return -1;
 }
 
-function cellToMsisdnString(cell: XLSX.CellObject | undefined): string {
+function cellToMsisdnString(cell: XLSXTypes.CellObject | undefined): string {
   if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) {
     return '';
   }
@@ -5628,6 +5648,7 @@ async function loadOrderedCustomerFile(file: File) {
       insertRowValues(String(row[msisdnColIdx] ?? ''), (c) => String(row[c] ?? '').trim());
     }
   } else {
+    await ensureXlsx();
     const buf = await file.arrayBuffer();
     const wb = XLSX.read(new Uint8Array(buf), {
       type: 'array',
@@ -5871,8 +5892,9 @@ async function exportCustomerMapping(
       : store.count;
   const exportTotal = Math.max(0, exportEnd - exportStart);
 
+  await ensureXlsx();
   const wb = XLSX.utils.book_new();
-  const headerCells: XLSX.CellObject[] = exportHeaders.map((h) => ({
+  const headerCells: XLSXTypes.CellObject[] = exportHeaders.map((h) => ({
     t: 's',
     v: h,
     z: '@',
@@ -5880,7 +5902,7 @@ async function exportCustomerMapping(
   const colWidths = exportHeaders.map((h) => ({
     wch: Math.max(12, Math.min(34, h.length + 4)),
   }));
-  let sheetRows: XLSX.CellObject[][] = [headerCells];
+  let sheetRows: XLSXTypes.CellObject[][] = [headerCells];
   let sheetIdx = 0;
 
   const flushSheet = () => {
@@ -5892,7 +5914,7 @@ async function exportCustomerMapping(
     sheetRows = [headerCells];
   };
 
-  const toExcelJoinedCell = (val: string): XLSX.CellObject => {
+  const toExcelJoinedCell = (val: string): XLSXTypes.CellObject => {
     if (!val) return { t: 's', v: '', z: '@' };
     if (
       /^-?\d+(?:\.\d+)?$/.test(val) &&
@@ -5912,7 +5934,7 @@ async function exportCustomerMapping(
     const r = materializeCustomerRow(store, store.sortedIndices[pos]);
     const isShortIntMsisdn =
       /^\d+$/.test(r.msisdn) && r.msisdn.length <= 15 && !hasZeroPrefix(r.msisdn);
-    const rowCells: XLSX.CellObject[] = [
+    const rowCells: XLSXTypes.CellObject[] = [
       isShortIntMsisdn
         ? { t: 'n', v: Number(r.msisdn), z: '0' }
         : { t: 's', v: r.msisdn, z: '@' },
@@ -6019,6 +6041,7 @@ self.onmessage = async (e: MessageEvent) => {
         if (fileExt === 'csv') {
           await parseCsvInstant(file);
         } else {
+          await ensureXlsx();
           csvCountSessionId++;
           csvFile = null;
           sourceMode = 'excel';

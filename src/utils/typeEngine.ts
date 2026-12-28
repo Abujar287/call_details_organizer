@@ -2243,7 +2243,7 @@ export function formatBytes(bytes: number): string {
 
 export function buildDefaultOutputName(sourceName: string, format: 'xlsx' | 'csv'): string {
   const base = sourceName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'converted_data';
-  return `${base}_formatted.${format}`;
+  return `${base}.${format}`;
 }
 
 export interface StandardSchemaField {
