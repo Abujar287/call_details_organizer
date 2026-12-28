@@ -934,52 +934,6 @@ export default function App() {
         percent: 2,
       });
 
-      const activeFile = singleFileRef.current;
-      const hasEmbeddedNewlines = sampleRowsRef.current.some((row) =>
-        row.some((cell) => cell && (cell.includes('\n') || cell.includes('\r')))
-      );
-      if (
-        opts.format === 'csv' &&
-        activeFile &&
-        activeFile.name.toLowerCase().endsWith('.csv') &&
-        activeFile.size > 12 * 1024 * 1024 &&
-        Object.keys(singleOverrides).length === 0 &&
-        !hasEmbeddedNewlines
-      ) {
-        void loadCombinerPool().then(({ runPooledSingleCsvExport }) =>
-          runPooledSingleCsvExport({
-            file: activeFile,
-            columns,
-            fileName: opts.fileName,
-            includeBom: opts.includeBom,
-            globalStrategy: globalErrorHandling,
-            fileHandle: target.fileHandle,
-            wrapupMap: singleWrapupMap,
-            onProgress: (prog) => setExportProgress(prog),
-            onComplete: (res) => {
-              if (!res.streamedToDisk && res.blob) {
-                triggerBlobDownload(res.blob, res.fileName);
-              }
-              setIsExporting(false);
-              setExportProgress(null);
-              setShowExportModal(false);
-              showToast(
-                res.streamedToDisk
-                  ? `Saved ${res.fileName} to selected folder`
-                  : `Downloaded ${res.fileName}`
-              );
-            },
-            onError: (message) => {
-              setIsExporting(false);
-              setExportProgress(null);
-              setParseError(message);
-              showToast(message);
-            },
-          })
-        );
-        return;
-      }
-
       workerRef.current.postMessage({
         type: 'EXPORT',
         columns,
