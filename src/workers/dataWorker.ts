@@ -8,7 +8,6 @@ import {
   type CombinedErrorRow,
   type CombinerPreviewCell,
   type CombinerPreviewRow,
-  type CustomerMappingCategoryCounts,
   type CustomerMappingLeadSourceCounts,
   type CustomerMappingRow,
   type CustomerMappingSummaryStats,
@@ -27,9 +26,10 @@ import {
   type WrapupMapping,
 } from '../types/schema';
 import {
+  classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
-  computeCategory,
   computeCustomerLevel,
+  getFinalLeadMappingOriginCode,
   isZeroServeColdCohort,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
@@ -5747,8 +5747,8 @@ interface CustomerMappingStore {
   neverCallAgain: Uint32Array<ArrayBuffer>;
   outOfArea: Uint32Array<ArrayBuffer>;
   notTargetedCustomer: Uint32Array<ArrayBuffer>;
-  lastDialDateArr: (string | undefined)[];
   lastTalkingDateArr: (string | undefined)[];
+  lastTalkingDateMsArr: Float64Array; // NaN = no answered call
   foundMonthCountArr: Uint32Array;
   neverAnswerThreshold: number;
   sortedIndices: Int32Array;
@@ -5763,41 +5763,18 @@ interface CustomerMappingStore {
   tsOrderArr: Float64Array; // NaN = missing/null
   lifetimeServedArr: Float64Array; // NaN = missing/null
   statusDetailsIdArr: Uint32Array; // index into joinedStrTable (0 = '')
-  categoryCodeArr: Uint8Array; // 0='', 1=regular_poor, 2=cold_poor, 3=super, 4=avg
-  leadOriginArr: Uint8Array; // 0=allCityCold, 1=mainCohort, 2=notFound
-  leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Created=0')
-  customerLevelIdArr: Uint32Array; // index into joinedStrTable
+  leadOriginArr: Uint8Array; // 0=External Lead, 1=Regular Lead, 2=Internal Lead, 3=other
+  leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Internal Lead')
+  categoryIdArr: Uint32Array; // index into joinedStrTable
   dndIdArr: Uint32Array; // index into joinedStrTable
 }
-
-const CATEGORY_LABELS = [
-  '',
-  'regular_lead_but_too_much_poor_connected',
-  'cold_lead_but_too_much_poor_connected',
-  'super_connected_customer',
-  'avg_connected_customer',
-] as const;
 
 const ORIGIN_LABELS: readonly ('allCityCold' | 'mainCohort' | 'notFound')[] = [
   'allCityCold',
   'mainCohort',
   'notFound',
+  'mainCohort',
 ];
-
-function categoryLabelToCode(cat: string): number {
-  switch (cat) {
-    case 'regular_lead_but_too_much_poor_connected':
-      return 1;
-    case 'cold_lead_but_too_much_poor_connected':
-      return 2;
-    case 'super_connected_customer':
-      return 3;
-    case 'avg_connected_customer':
-      return 4;
-    default:
-      return 0;
-  }
-}
 
 function buildStringRankById(table: string[]): Uint32Array {
   const len = table.length;
@@ -5823,7 +5800,6 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   category: string;
   finalDndStatus: string;
   finalLeadMapping: string;
-  customerLevel: string;
   finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound';
   leadStatusRaw: string;
   leadStatusMatched: boolean;
@@ -5836,7 +5812,7 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   const ls = store.lifetimeServedArr[idx];
   const originCode = store.leadOriginArr[idx];
   const origin = ORIGIN_LABELS[originCode] ?? 'notFound';
-  const finalLeadMapping = store.joinedStrTable[store.leadMappingIdArr[idx]] ?? 'Created=0';
+  const finalLeadMapping = store.joinedStrTable[store.leadMappingIdArr[idx]] ?? 'Internal Lead';
   const leadStatusRaw = originCode === 2 ? '' : finalLeadMapping;
   const leadRes = leadStatusRaw ? resolveLeadStatusCached(leadStatusRaw) : { mapped: '', matched: true };
   return {
@@ -5844,10 +5820,9 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
     tsOrder: Number.isNaN(ts) ? '' : String(ts),
     lifetimeServed: Number.isNaN(ls) ? null : ls,
     customerStatusDetails: store.joinedStrTable[store.statusDetailsIdArr[idx]] ?? '',
-    category: CATEGORY_LABELS[store.categoryCodeArr[idx]] ?? '',
+    category: store.joinedStrTable[store.categoryIdArr[idx]] ?? 'No Answer',
     finalDndStatus: store.joinedStrTable[store.dndIdArr[idx]] ?? 'Non DND',
     finalLeadMapping,
-    customerLevel: store.joinedStrTable[store.customerLevelIdArr[idx]] ?? 'No Answer',
     finalLeadSourceOrigin: origin,
     leadStatusRaw,
     leadStatusMatched: leadStatusRaw ? leadRes.matched : true,
@@ -6084,7 +6059,7 @@ function resolveJoinedFieldsForRow(
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   let orderCountNum: number | null = null;
   let tsOrderNum: number | null = null;
-  let customerStatusDetails = 'Created=0';
+  let customerStatusDetails = 'Create Zero';
   let mcStatusDetails = '';
   let mcLeadSource = '';
   let coldLeadSource = '';
@@ -6093,13 +6068,12 @@ function resolveJoinedFieldsForRow(
   if (hasAnyRef) {
     const keys = getLookupKeysForStoreRow(store, idx);
 
-    // Order_Count: strictly from Main Cohort (Lifetime_Placed column) when Main Cohort is loaded
-    if (mcRef) {
-      if (mcRef.orderCountNums.size > 0 || mcRef.orderCountStrs.size > 0) {
-        const v = lookupNumFromRef(mcRef.orderCountNums, mcRef.orderCountStrs, keys);
-        if (v !== undefined) orderCountNum = v;
-      }
-    } else {
+    // Order_Count: 1st check Main Cohort, fallback to Ordered or All City Cold
+    if (mcRef && (mcRef.orderCountNums.size > 0 || mcRef.orderCountStrs.size > 0)) {
+      const v = lookupNumFromRef(mcRef.orderCountNums, mcRef.orderCountStrs, keys);
+      if (v !== undefined) orderCountNum = v;
+    }
+    if (orderCountNum === null) {
       const fallbackRefs = [ordRef, accRef];
       for (let i = 0; i < fallbackRefs.length; i++) {
         const ref = fallbackRefs[i];
@@ -6112,15 +6086,22 @@ function resolveJoinedFieldsForRow(
       }
     }
 
-    // TS_Order: strictly from Main Cohort (TS_Placed) when Main Cohort is loaded
-    if (mcRef) {
-      if (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0) {
-        const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
-        if (v !== undefined) tsOrderNum = v;
-      }
-    } else if (ordRef && (ordRef.tsOrderNums.size > 0 || ordRef.tsOrderStrs.size > 0)) {
-      const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+    // TS_Order: 1st check Main Cohort, fallback to Ordered or All City Cold
+    if (mcRef && (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0)) {
+      const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
       if (v !== undefined) tsOrderNum = v;
+    }
+    if (tsOrderNum === null) {
+      const fallbackRefs = [ordRef, accRef];
+      for (let i = 0; i < fallbackRefs.length; i++) {
+        const ref = fallbackRefs[i];
+        if (!ref || (ref.tsOrderNums.size === 0 && ref.tsOrderStrs.size === 0)) continue;
+        const v = lookupNumFromRef(ref.tsOrderNums, ref.tsOrderStrs, keys);
+        if (v !== undefined) {
+          tsOrderNum = v;
+          break;
+        }
+      }
     }
 
     // Main Cohort Customer_Status_Details & Lead_Source
@@ -6146,15 +6127,22 @@ function resolveJoinedFieldsForRow(
       }
     }
 
-    // Customer_Status_Details column: 1st check Main Cohort, 2nd All City Cold Lead Source, otherwise 'Created=0'
-    if (mcStatusDetails) {
-      customerStatusDetails = mcStatusDetails;
-    } else if (mcLeadSource) {
-      customerStatusDetails = mcLeadSource;
-    } else if (coldLeadSource) {
-      customerStatusDetails = coldLeadSource;
+    const cleanCold = coldLeadSource.trim();
+    const cleanMcStatus = mcStatusDetails.trim();
+    const cleanMcLead = mcLeadSource.trim();
+
+    // Customer_Status_Details column:
+    // 1st check All City Cold Lead Source
+    // 2nd fallback to Main Cohort status/details
+    // Otherwise 'Create Zero'
+    if (cleanCold && !isNullLikeValue(cleanCold)) {
+      customerStatusDetails = cleanCold;
+    } else if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+      customerStatusDetails = cleanMcStatus;
+    } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+      customerStatusDetails = cleanMcLead;
     } else {
-      customerStatusDetails = 'Created=0';
+      customerStatusDetails = 'Create Zero';
     }
 
     // DND fallback from reference files
@@ -6173,29 +6161,27 @@ function resolveJoinedFieldsForRow(
   const orderCountStr = orderCountNum !== null ? String(orderCountNum) : '';
   const tsOrderStr = tsOrderNum !== null ? String(tsOrderNum) : '';
 
-  const category = computeCategory(dialed, ansRatio, customerStatusDetails, orderCountNum);
+  const category = computeCustomerLevel(dialed, ans, {
+    leadSourceLabel:
+      customerStatusDetails !== 'Create Zero' && customerStatusDetails !== 'Created=0'
+        ? customerStatusDetails
+        : '',
+  });
 
   const computedDnd = computeDndStatus(store, idx);
   const finalDndStatus = computedDnd === 'Non DND' && refDndStatus ? refDndStatus : computedDnd;
 
-  // Final_Lead_Mapping rule:
-  // 1st check Main Cohort -> Customer_Status_Details (existing/Old Customer takes priority over cold leads)
-  // 2nd check All City Cold -> Lead_Source (15 AQN labels normalized to 'AQN')
-  // Otherwise -> 'Created=0'
-  let finalLeadMapping = 'Created=0';
-  let finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' = 'notFound';
-  if (mcStatusDetails) {
-    finalLeadMapping = mcStatusDetails;
-    finalLeadSourceOrigin = 'mainCohort';
-  } else if (mcLeadSource) {
-    finalLeadMapping = mcLeadSource;
-    finalLeadSourceOrigin = 'mainCohort';
-  } else if (coldLeadSource) {
-    finalLeadMapping = normalizeFinalLeadSource(coldLeadSource);
-    finalLeadSourceOrigin = 'allCityCold';
-  }
+  // Derive Final_Lead_Mapping directly from the resolved Customer_Status_Details
+  const rawFinalLead = normalizeFinalLeadSource(customerStatusDetails);
+  const finalLeadMapping = classifyFinalLeadMapping(rawFinalLead);
+  const originCode = getFinalLeadMappingOriginCode(finalLeadMapping);
+  const finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' =
+    ORIGIN_LABELS[originCode] ?? 'notFound';
 
-  const leadStatusRaw = finalLeadSourceOrigin === 'notFound' ? '' : finalLeadMapping;
+  const leadStatusRaw =
+    customerStatusDetails === 'Create Zero' || customerStatusDetails === 'Created=0'
+      ? ''
+      : rawFinalLead;
   const leadRes = resolveLeadStatusCached(leadStatusRaw);
 
   return {
@@ -6277,15 +6263,6 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   let mcMatched = 0;
   let accMatched = 0;
 
-  const categoryCounts: CustomerMappingCategoryCounts = {
-    all: store.count,
-    regular_lead_but_too_much_poor_connected: 0,
-    cold_lead_but_too_much_poor_connected: 0,
-    super_connected_customer: 0,
-    avg_connected_customer: 0,
-    __empty__: 0,
-  };
-
   const leadSourceCounts: CustomerMappingLeadSourceCounts = {
     all: store.count,
     allCityCold: 0,
@@ -6299,17 +6276,18 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.tsOrderArr = new Float64Array(n);
     store.lifetimeServedArr = new Float64Array(n);
     store.statusDetailsIdArr = new Uint32Array(n);
-    store.categoryCodeArr = new Uint8Array(n);
     store.leadOriginArr = new Uint8Array(n);
     store.leadMappingIdArr = new Uint32Array(n);
-    store.customerLevelIdArr = new Uint32Array(n);
+    store.categoryIdArr = new Uint32Array(n);
     store.dndIdArr = new Uint32Array(n);
   }
 
-  const joinedStrTable: string[] = ['', 'Created=0'];
+  const joinedStrTable: string[] = ['', 'Internal Lead', 'Regular Lead', 'External Lead'];
   const joinedStrToId = new Map<string, number>([
     ['', 0],
-    ['Created=0', 1],
+    ['Internal Lead', 1],
+    ['Regular Lead', 2],
+    ['External Lead', 3],
   ]);
   const internJoined = (s: string): number => {
     if (!s) return 0;
@@ -6325,10 +6303,9 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const tsArr = store.tsOrderArr;
   const lservArr = store.lifetimeServedArr;
   const sdArr = store.statusDetailsIdArr;
-  const catArr = store.categoryCodeArr;
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
-  const clArr = store.customerLevelIdArr;
+  const catIdArr = store.categoryIdArr;
   const dndArr = store.dndIdArr;
 
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
@@ -6343,7 +6320,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
     let lifetimeServedNum: number | null = null;
-    let customerStatusDetails = 'Created=0';
+    let customerStatusDetails = 'Create Zero';
     let mcStatusDetails = '';
     let mcLeadSource = '';
     let coldLeadSource = '';
@@ -6355,13 +6332,12 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       if (mcRef && hasMsisdnInRef(mcRef, keys)) mcMatched++;
       if (accRef && hasMsisdnInRef(accRef, keys)) accMatched++;
 
-      // Order_Count: strictly from Main Cohort (Lifetime_Placed) when Main Cohort is loaded
-      if (mcRef) {
-        if (mcHasOrderCount) {
-          const v = lookupNumFromRef(mcRef.orderCountNums, mcRef.orderCountStrs, keys);
-          if (v !== undefined) orderCountNum = v;
-        }
-      } else {
+      // Order_Count: 1st check Main Cohort, fallback to Ordered or All City Cold
+      if (mcRef && mcHasOrderCount) {
+        const v = lookupNumFromRef(mcRef.orderCountNums, mcRef.orderCountStrs, keys);
+        if (v !== undefined) orderCountNum = v;
+      }
+      if (orderCountNum === null) {
         const fallbackRefs = [ordRef, accRef];
         for (let r = 0; r < 2; r++) {
           const ref = fallbackRefs[r];
@@ -6374,15 +6350,22 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         }
       }
 
-      // TS_Order: strictly from Main Cohort (TS_Placed) when Main Cohort is loaded
-      if (mcRef) {
-        if (mcHasTsOrder) {
-          const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
-          if (v !== undefined) tsOrderNum = v;
-        }
-      } else if (ordRef && ordHasTsOrder) {
-        const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+      // TS_Order: 1st check Main Cohort, fallback to Ordered or All City Cold
+      if (mcRef && mcHasTsOrder) {
+        const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
         if (v !== undefined) tsOrderNum = v;
+      }
+      if (tsOrderNum === null) {
+        const fallbackRefs = [ordRef, accRef];
+        for (let r = 0; r < 2; r++) {
+          const ref = fallbackRefs[r];
+          if (!ref || (ref.tsOrderNums.size === 0 && ref.tsOrderStrs.size === 0)) continue;
+          const v = lookupNumFromRef(ref.tsOrderNums, ref.tsOrderStrs, keys);
+          if (v !== undefined) {
+            tsOrderNum = v;
+            break;
+          }
+        }
       }
 
       // Lifetime Served: from Main Cohort (Lifetime_Served)
@@ -6412,18 +6395,22 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         }
       }
 
+      const cleanCold = coldLeadSource.trim();
+      const cleanMcStatus = mcStatusDetails.trim();
+      const cleanMcLead = mcLeadSource.trim();
+
       // Customer Status Details:
-      // 1st check Main Cohort (Status Details or Lead Source)
-      // 2nd check All City Cold Lead Source
-      // Otherwise Created=0
-      if (mcStatusDetails) {
-        customerStatusDetails = mcStatusDetails;
-      } else if (mcLeadSource) {
-        customerStatusDetails = mcLeadSource;
-      } else if (coldLeadSource) {
-        customerStatusDetails = coldLeadSource;
+      // 1st check All City Cold Lead Source
+      // 2nd fallback to Main Cohort (Status Details or Lead Source)
+      // Otherwise 'Create Zero'
+      if (cleanCold && !isNullLikeValue(cleanCold)) {
+        customerStatusDetails = cleanCold;
+      } else if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+        customerStatusDetails = cleanMcStatus;
+      } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+        customerStatusDetails = cleanMcLead;
       } else {
-        customerStatusDetails = 'Created=0';
+        customerStatusDetails = 'Create Zero';
       }
 
       if (mcRef && mcRef.hasDndStatusCol) {
@@ -6442,46 +6429,32 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
     const dialed = store.dialed[i];
     const ans = store.ans[i];
-    const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
 
     ocArr[i] = orderCountNum === null ? NaN : orderCountNum;
     tsArr[i] = tsOrderNum === null ? NaN : tsOrderNum;
     lservArr[i] = lifetimeServedNum === null ? NaN : lifetimeServedNum;
     sdArr[i] = internJoined(customerStatusDetails);
 
-    const catCode = categoryLabelToCode(
-      computeCategory(dialed, ansRatio, customerStatusDetails, orderCountNum)
-    );
-    catArr[i] = catCode;
-    if (catCode === 1) categoryCounts.regular_lead_but_too_much_poor_connected++;
-    else if (catCode === 2) categoryCounts.cold_lead_but_too_much_poor_connected++;
-    else if (catCode === 3) categoryCounts.super_connected_customer++;
-    else if (catCode === 4) categoryCounts.avg_connected_customer++;
-    else categoryCounts.__empty__++;
-
     const computedDnd = computeDndStatus(store, i);
     const finalDnd = computedDnd === 'Non DND' && refDndStatus ? refDndStatus : computedDnd;
     dndArr[i] = internJoined(finalDnd);
 
-    if (mcStatusDetails) {
-      origArr[i] = 1;
-      lmArr[i] = internJoined(mcStatusDetails);
+    // Derive Final_Lead_Mapping directly from the resolved Customer_Status_Details
+    // using the existing classification rules (Regular Lead / External Lead / Internal Lead).
+    const rawFinalLead = normalizeFinalLeadSource(customerStatusDetails);
+    const mappedFinalLead = classifyFinalLeadMapping(rawFinalLead);
+    const originCode = getFinalLeadMappingOriginCode(mappedFinalLead);
+    origArr[i] = originCode;
+    lmArr[i] = internJoined(mappedFinalLead);
+    if (originCode === 1) {
       leadSourceCounts.mainCohort++;
-    } else if (mcLeadSource) {
-      origArr[i] = 1;
-      lmArr[i] = internJoined(mcLeadSource);
-      leadSourceCounts.mainCohort++;
-    } else if (coldLeadSource) {
-      origArr[i] = 0;
-      lmArr[i] = internJoined(normalizeFinalLeadSource(coldLeadSource));
+    } else if (originCode === 0) {
       leadSourceCounts.allCityCold++;
-    } else {
-      origArr[i] = 2;
-      lmArr[i] = 1; // 'Created=0'
+    } else if (originCode === 2) {
       leadSourceCounts.notFound++;
     }
 
-    // Dynamic Customer Level:
+    // Dynamic Category (formerly Customer Level):
     // Regular if Lifetime Served > 0 OR "Zero Serve Cold" cohort (or positive served status when Lifetime Served col absent).
     // Otherwise append specific preserved lead source / cohort label (e.g. "CTG Lead Ahad Bhai") right after base tier.
     const isZeroServeCold =
@@ -6497,13 +6470,18 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       coldLeadSource ||
       mcLeadSource ||
       (mcStatusDetails && !isZeroServeCold ? mcStatusDetails : '') ||
-      (customerStatusDetails && customerStatusDetails !== 'Created=0' && !isZeroServeCold ? customerStatusDetails : '');
-    const customerLevel = computeCustomerLevel(dialed, ans, {
+      (customerStatusDetails &&
+      customerStatusDetails !== 'Create Zero' &&
+      customerStatusDetails !== 'Created=0' &&
+      !isZeroServeCold
+        ? customerStatusDetails
+        : '');
+    const categoryLabel = computeCustomerLevel(dialed, ans, {
       lifetimeServed: lifetimeServedNum,
       isZeroServeCold,
       leadSourceLabel: rawLeadSourceLabel,
     });
-    clArr[i] = internJoined(customerLevel);
+    catIdArr[i] = internJoined(categoryLabel);
   }
 
   store.joinedStrTable = joinedStrTable;
@@ -6518,7 +6496,6 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   if (accRef) store.stats.allCityColdMatchedCount = accMatched;
   else delete store.stats.allCityColdMatchedCount;
 
-  store.stats.categoryCounts = categoryCounts;
   store.stats.leadSourceCounts = leadSourceCounts;
   const uniques = collectUniqueLeadStatuses();
   store.stats.unmatchedLeadStatusCount = countUnmatchedLeadStatuses(uniques);
@@ -6527,7 +6504,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.sortBy === 'orderCount' ||
     store.sortBy === 'tsOrder' ||
     store.sortBy === 'category' ||
-    store.sortBy === 'customerLevel' ||
+    store.sortBy === 'leadConversionRatio' ||
     store.sortBy === 'finalLeadMapping' ||
     store.sortBy === 'finalDndStatus'
   ) {
@@ -6596,10 +6573,15 @@ const TIME_PERIOD_SUMMARY_LABELS = [
 ] as const;
 
 function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): string {
-  const ans = store.ans[idx];
-  const dialed = store.dialed[idx];
+  const rawAns = Number(store.ans[idx]);
+  const rawDialed = Number(store.dialed[idx]);
+  const ans = Number.isFinite(rawAns) && rawAns > 0 ? Math.trunc(rawAns) : 0;
+  const dialed = Number.isFinite(rawDialed) && rawDialed > 0 ? Math.trunc(rawDialed) : 0;
   if (ans === 0) {
-    return dialed >= store.neverAnswerThreshold ? 'Never_Answer' : `${dialed}_times_dialed_but_not_answered`;
+    if (dialed > 15) return 'Never answered';
+    if (dialed === 1) return '1 time dial but not answered';
+    if (dialed >= 2) return `${dialed} times dials but not answered`;
+    return '';
   }
   let bestIdx = 0;
   let bestVal = store.midnight[idx];
@@ -6630,15 +6612,10 @@ function computeFinalCallStatus(store: CustomerMappingStore, idx: number): strin
   return '80+ S';
 }
 
-function computeLeadConversionRatio(ans: number, orderCountVal: number, tsOrderVal: number): number {
-  if (!(ans > 0)) return 0;
-  const totalOrders = !Number.isNaN(orderCountVal)
-    ? orderCountVal
-    : !Number.isNaN(tsOrderVal)
-      ? tsOrderVal
-      : 0;
-  if (!Number.isFinite(totalOrders) || totalOrders <= 0) return 0;
-  return Number((totalOrders / ans).toFixed(6));
+function computeLeadConversionRatio(ans: number, tsOrderVal: number): number | null {
+  if (!(ans > 0) || !Number.isFinite(ans)) return null;
+  if (Number.isNaN(tsOrderVal) || !Number.isFinite(tsOrderVal) || tsOrderVal <= 0) return null;
+  return Number((tsOrderVal / ans).toFixed(6));
 }
 
 function customerLevelRank(dialed: number, ans: number): number {
@@ -6669,11 +6646,7 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
   const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
   const notRequiredNowRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
   const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
-  const leadConversionRatio = computeLeadConversionRatio(
-    ans,
-    store.orderCountArr[idx],
-    store.tsOrderArr[idx]
-  );
+  const leadConversionRatio = computeLeadConversionRatio(ans, store.tsOrderArr[idx]);
 
   const joined = readCachedJoinedRow(store, idx);
 
@@ -6694,17 +6667,15 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
     night: store.night[idx],
     timePeriod: computeTimePeriodSummary(store, idx),
     ansRatio,
-    lastDialDate: store.lastDialDateArr[idx] ?? '—',
     lastTalkingDate: store.lastTalkingDateArr[idx] ?? '—',
     foundMonthCount: store.foundMonthCountArr[idx],
-    customerLevel: joined.customerLevel,
+    category: joined.category,
     lifetimeServed: joined.lifetimeServed,
     finalCallStatus: computeFinalCallStatus(store, idx),
     orderCount: joined.orderCount,
     tsOrder: joined.tsOrder,
     leadConversionRatio,
     customerStatusDetails: joined.customerStatusDetails,
-    category: joined.category,
     notRequiredNow,
     disconnectedCall,
     notRequiredNowRatio,
@@ -6727,7 +6698,7 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
     sortBy === 'finalLeadMapping' ||
     sortBy === 'dndStatus' ||
     sortBy === 'finalDndStatus' ||
-    sortBy === 'customerLevel'
+    sortBy === 'category'
       ? buildStringRankById(store.joinedStrTable)
       : null;
 
@@ -6735,11 +6706,11 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
   const ansArr = store.ans;
   const ocArr = store.orderCountArr;
   const tsArr = store.tsOrderArr;
-  const catArr = store.categoryCodeArr;
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
-  const clArr = store.customerLevelIdArr;
+  const catIdArr = store.categoryIdArr;
   const dndArr = store.dndIdArr;
+  const talkMsArr = store.lastTalkingDateMsArr;
 
   store.sortedIndices.sort((a, b) => {
     let cmp = 0;
@@ -6756,15 +6727,9 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         cmp = ra - rb;
         break;
       }
-      case 'lastDialDate': {
-        const da = store.lastDialDateArr[a] ?? '';
-        const db = store.lastDialDateArr[b] ?? '';
-        cmp = da < db ? -1 : da > db ? 1 : 0;
-        break;
-      }
       case 'lastTalkingDate': {
-        const da = store.lastTalkingDateArr[a] ?? '';
-        const db = store.lastTalkingDateArr[b] ?? '';
+        const da = Number.isFinite(talkMsArr[a]) ? talkMsArr[a] : -1;
+        const db = Number.isFinite(talkMsArr[b]) ? talkMsArr[b] : -1;
         cmp = da < db ? -1 : da > db ? 1 : 0;
         break;
       }
@@ -6772,13 +6737,13 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         cmp = store.foundMonthCountArr[a] - store.foundMonthCountArr[b];
         break;
       }
-      case 'customerLevel': {
+      case 'category': {
         const la = customerLevelRank(dialedArr[a], ansArr[a]);
         const lb = customerLevelRank(dialedArr[b], ansArr[b]);
         if (la !== lb) {
           cmp = la - lb;
         } else {
-          cmp = rankById![clArr[a]] - rankById![clArr[b]];
+          cmp = rankById![catIdArr[a]] - rankById![catIdArr[b]];
           if (cmp === 0) {
             const ra = dialedArr[a] > 0 ? ansArr[a] / dialedArr[a] : -1;
             const rb = dialedArr[b] > 0 ? ansArr[b] / dialedArr[b] : -1;
@@ -6798,10 +6763,6 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         cmp = rankById![dndArr[a]] - rankById![dndArr[b]];
         break;
       }
-      case 'category': {
-        cmp = catArr[a] - catArr[b];
-        break;
-      }
       case 'orderCount': {
         const oa = Number.isNaN(ocArr[a]) ? -1 : ocArr[a];
         const ob = Number.isNaN(ocArr[b]) ? -1 : ocArr[b];
@@ -6815,17 +6776,19 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         break;
       }
       case 'leadConversionRatio': {
-        const ra = computeLeadConversionRatio(ansArr[a], ocArr[a], tsArr[a]);
-        const rb = computeLeadConversionRatio(ansArr[b], ocArr[b], tsArr[b]);
-        cmp = ra - rb;
+        const ra = computeLeadConversionRatio(ansArr[a], tsArr[a]);
+        const rb = computeLeadConversionRatio(ansArr[b], tsArr[b]);
+        const na = ra === null ? -1 : ra;
+        const nb = rb === null ? -1 : rb;
+        cmp = na - nb;
         break;
       }
       case 'finalLeadMapping': {
-        // Priority order: Main Cohort (1) -> All City Cold (0) -> Created=0 (2)
+        // Priority order: Regular Lead (1) -> External Lead (0) -> Internal Lead (2) -> other (3)
         const oa = origArr[a];
         const ob = origArr[b];
-        const ra = oa === 1 ? 0 : oa === 0 ? 1 : 2;
-        const rb = ob === 1 ? 0 : ob === 0 ? 1 : 2;
+        const ra = oa === 1 ? 0 : oa === 0 ? 1 : oa === 2 ? 2 : 3;
+        const rb = ob === 1 ? 0 : ob === 0 ? 1 : ob === 2 ? 2 : 3;
         if (ra !== rb) {
           cmp = ra - rb;
         } else {
@@ -8271,8 +8234,8 @@ function finalizeCustomerStoreFromBuckets(
   const neverAnswerThreshold = Math.max(1, Math.floor(totalDays / 7));
 
   const sortedIndices = new Int32Array(count);
-  const lastDialDateArr = new Array<string | undefined>(count);
   const lastTalkingDateArr = new Array<string | undefined>(count);
+  const lastTalkingDateMsArr = new Float64Array(count);
   const foundMonthCountArr = new Uint32Array(count);
 
   for (let i = 0; i < count; i++) {
@@ -8280,14 +8243,14 @@ function finalizeCustomerStoreFromBuckets(
     totalDialed += buckets.dialed[i];
     totalAnswered += buckets.ans[i];
 
-    const dialMs = maxDialArr[i];
-    lastDialDateArr[i] = Number.isFinite(dialMs) && dialMs > 0 ? formatTimestampUtc(dialMs).slice(0, 10) : '—';
-
     const talkMs = maxTalkArr[i];
-    lastTalkingDateArr[i] =
-      buckets.ans[i] > 0 && Number.isFinite(talkMs) && talkMs > 0
-        ? formatTimestampUtc(talkMs).slice(0, 10)
-        : '—';
+    if (buckets.ans[i] > 0 && Number.isFinite(talkMs) && talkMs > 0) {
+      lastTalkingDateMsArr[i] = talkMs;
+      lastTalkingDateArr[i] = formatTimestampUtc(talkMs).slice(0, 10);
+    } else {
+      lastTalkingDateMsArr[i] = NaN;
+      lastTalkingDateArr[i] = '—';
+    }
 
     if (buckets.fileSets && buckets.fileSets[i]) {
       foundMonthCountArr[i] = buckets.fileSets[i]!.size;
@@ -8329,8 +8292,8 @@ function finalizeCustomerStoreFromBuckets(
     neverCallAgain: buckets.neverCallAgain.subarray(0, count),
     outOfArea: buckets.outOfArea.subarray(0, count),
     notTargetedCustomer: buckets.notTargetedCustomer.subarray(0, count),
-    lastDialDateArr,
     lastTalkingDateArr,
+    lastTalkingDateMsArr,
     foundMonthCountArr,
     neverAnswerThreshold,
     sortedIndices,
@@ -8343,15 +8306,14 @@ function finalizeCustomerStoreFromBuckets(
       dndCount,
     },
     joinedValid: false,
-    joinedStrTable: ['', 'Created=0'],
+    joinedStrTable: ['', 'Internal Lead', 'Regular Lead', 'External Lead'],
     orderCountArr: new Float64Array(0),
     tsOrderArr: new Float64Array(0),
     lifetimeServedArr: new Float64Array(0),
     statusDetailsIdArr: new Uint32Array(0),
-    categoryCodeArr: new Uint8Array(0),
     leadOriginArr: new Uint8Array(0),
     leadMappingIdArr: new Uint32Array(0),
-    customerLevelIdArr: new Uint32Array(0),
+    categoryIdArr: new Uint32Array(0),
     dndIdArr: new Uint32Array(0),
   };
 
@@ -8444,17 +8406,14 @@ async function buildCustomerMapping(
 interface CustomerMappingFilterSpec {
   active: boolean;
   lsFilterCode: number;
-  catFilterCode: number;
   q: string;
 }
 
 function prepareCustomerMappingFilter(
-  categoryFilter?: string,
   leadSourceFilter?: string,
   search?: string
 ): CustomerMappingFilterSpec {
   const q = (search ?? '').trim().toLowerCase();
-  const catFilter = categoryFilter && categoryFilter !== 'all' ? categoryFilter : '';
   const lsFilter = leadSourceFilter && leadSourceFilter !== 'all' ? leadSourceFilter : '';
   const lsFilterCode =
     lsFilter === 'allCityCold'
@@ -8464,16 +8423,9 @@ function prepareCustomerMappingFilter(
         : lsFilter === 'notFound'
           ? 2
           : -1;
-  const catFilterCode =
-    catFilter === '__empty__'
-      ? 0
-      : catFilter
-        ? categoryLabelToCode(catFilter)
-        : -1;
   return {
-    active: Boolean(q) || lsFilterCode !== -1 || catFilterCode !== -1,
+    active: Boolean(q) || lsFilterCode !== -1,
     lsFilterCode,
-    catFilterCode,
     q,
   };
 }
@@ -8486,23 +8438,19 @@ function matchesCustomerMappingFilter(
   if (filter.lsFilterCode !== -1 && store.leadOriginArr[idx] !== filter.lsFilterCode) {
     return false;
   }
-  if (filter.catFilterCode !== -1 && store.categoryCodeArr[idx] !== filter.catFilterCode) {
-    return false;
-  }
   if (filter.q) {
     const q = filter.q;
     const strTable = store.joinedStrTable;
     const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
     const tp = computeTimePeriodSummary(store, idx).toLowerCase();
     const fcs = computeFinalCallStatus(store, idx).toLowerCase();
-    const custLevel = (strTable[store.customerLevelIdArr[idx]] ?? '').toLowerCase();
+    const custCategory = (strTable[store.categoryIdArr[idx]] ?? '').toLowerCase();
     return (
       msisdnLower.includes(q) ||
       (strTable[store.dndIdArr[idx]] ?? '').toLowerCase().includes(q) ||
       tp.includes(q) ||
-      custLevel.includes(q) ||
+      custCategory.includes(q) ||
       fcs.includes(q) ||
-      CATEGORY_LABELS[store.categoryCodeArr[idx]].toLowerCase().includes(q) ||
       (strTable[store.statusDetailsIdArr[idx]] ?? '').toLowerCase().includes(q) ||
       (strTable[store.leadMappingIdArr[idx]] ?? '').toLowerCase().includes(q)
     );
@@ -8518,7 +8466,6 @@ function getCustomerMappingPage(params: {
   sortBy: string;
   sortDir: 'asc' | 'desc';
   sheetIndex?: number;
-  categoryFilter?: string;
   leadSourceFilter?: string;
 }) {
   const {
@@ -8529,7 +8476,6 @@ function getCustomerMappingPage(params: {
     sortBy,
     sortDir,
     sheetIndex,
-    categoryFilter,
     leadSourceFilter,
   } = params;
   activeCustomerPageReqId = requestId;
@@ -8556,7 +8502,7 @@ function getCustomerMappingPage(params: {
       ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
       : store.count;
 
-  const filter = prepareCustomerMappingFilter(categoryFilter, leadSourceFilter, search);
+  const filter = prepareCustomerMappingFilter(leadSourceFilter, search);
   const rows: CustomerMappingRow[] = [];
 
   if (!filter.active) {
@@ -9670,7 +9616,6 @@ async function exportCustomerMapping(
     search?: string;
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
-    categoryFilter?: string;
     leadSourceFilter?: string;
     expectedTotalRows?: number;
   }
@@ -9700,7 +9645,6 @@ async function exportCustomerMapping(
       : store.count;
   const scanTotal = Math.max(0, exportEnd - exportStart);
   const filter = prepareCustomerMappingFilter(
-    options?.categoryFilter,
     options?.leadSourceFilter,
     options?.search
   );
@@ -9743,12 +9687,11 @@ async function exportCustomerMapping(
       const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
       const notReqRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
       const discRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
-      const leadConvRatio = computeLeadConversionRatio(
-        ans,
-        store.orderCountArr[idx],
-        store.tsOrderArr[idx]
-      );
+      const leadConvRatio = computeLeadConversionRatio(ans, store.tsOrderArr[idx]);
       const joined = readCachedJoinedRow(store, idx);
+      const talkMs = store.lastTalkingDateMsArr[idx];
+      const csvTalkDate =
+        Number.isFinite(talkMs) && talkMs > 0 ? (store.lastTalkingDateArr[idx] ?? '') : '';
 
       const line =
         escapeCsvCell(msisdn) + ',' +
@@ -9767,18 +9710,16 @@ async function exportCustomerMapping(
         store.night[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
         ansRatio + ',' +
-        escapeCsvCell(store.lastDialDateArr[idx] ?? '—') + ',' +
-        escapeCsvCell(store.lastTalkingDateArr[idx] ?? '—') + ',' +
+        escapeCsvCell(csvTalkDate) + ',' +
         store.foundMonthCountArr[idx] + ',' +
-        escapeCsvCell(joined.customerLevel) + ',' +
+        escapeCsvCell(joined.category) + ',' +
         escapeCsvCell(computeFinalCallStatus(store, idx)) + ',' +
         escapeCsvCell(joined.orderCount) + ',' +
         escapeCsvCell(joined.tsOrder) + ',' +
-        leadConvRatio + ',' +
+        (leadConvRatio === null ? '' : leadConvRatio) + ',' +
         escapeCsvCell(joined.customerStatusDetails) + ',' +
-        escapeCsvCell(joined.category) + ',' +
-        notRequiredNow + ',' +
-        disconnectedCall + ',' +
+        (notRequiredNow > 0 ? notRequiredNow : '') + ',' +
+        (disconnectedCall > 0 ? disconnectedCall : '') + ',' +
         notReqRatio + ',' +
         discRatio + ',' +
         escapeCsvCell(joined.finalDndStatus) + ',' +
@@ -9849,7 +9790,8 @@ async function exportCustomerMapping(
   const textStyle = writer.registerStyle('@');
   const intStyle = writer.registerStyle('0');
   const dec2Style = writer.registerStyle('0.00');
-  const ratioStyle = writer.registerStyle('0.0000');
+  const pctStyle = writer.registerStyle('0.00%');
+  const dateStyle = writer.registerStyle('yyyy-mm-dd');
   const colWidths = exportHeaders.map((h) => estimateHeaderColWidth(h));
   let sheetIdx = 1;
   const initialSheetName = sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : 'Sheet1';
@@ -9884,11 +9826,8 @@ async function exportCustomerMapping(
     const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
     const notRequiredNowRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
     const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
-    const leadConversionRatio = computeLeadConversionRatio(
-      ans,
-      store.orderCountArr[idx],
-      store.tsOrderArr[idx]
-    );
+    const leadConversionRatio = computeLeadConversionRatio(ans, store.tsOrderArr[idx]);
+    const talkMs = store.lastTalkingDateMsArr[idx];
     const joined = readCachedJoinedRow(store, idx);
 
     const r = writer.getNextRowNum();
@@ -9910,26 +9849,28 @@ async function exportCustomerMapping(
       FastXlsxWriter.cellNumber(12, r, store.evening[idx], intStyle) +
       FastXlsxWriter.cellNumber(13, r, store.night[idx], intStyle) +
       FastXlsxWriter.cellString(14, r, computeTimePeriodSummary(store, idx), textStyle) +
-      FastXlsxWriter.cellNumber(15, r, ansRatio, ratioStyle) +
-      FastXlsxWriter.cellString(16, r, store.lastDialDateArr[idx] ?? '—', textStyle) +
-      FastXlsxWriter.cellString(17, r, store.lastTalkingDateArr[idx] ?? '—', textStyle) +
-      FastXlsxWriter.cellNumber(18, r, store.foundMonthCountArr[idx], intStyle) +
-      FastXlsxWriter.cellString(19, r, joined.customerLevel, textStyle) +
-      FastXlsxWriter.cellString(20, r, computeFinalCallStatus(store, idx), textStyle) +
-      writeNullableNumOrEmpty(21, r, joined.orderCount) +
-      writeNullableNumOrEmpty(22, r, joined.tsOrder) +
-      FastXlsxWriter.cellNumber(23, r, leadConversionRatio, ratioStyle) +
-      (joined.customerStatusDetails
-        ? FastXlsxWriter.cellString(24, r, joined.customerStatusDetails, textStyle)
+      FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle) +
+      (Number.isFinite(talkMs) && talkMs > 0
+        ? FastXlsxWriter.cellNumber(16, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
         : '') +
-      (joined.category ? FastXlsxWriter.cellString(25, r, joined.category, textStyle) : '') +
-      FastXlsxWriter.cellNumber(26, r, notRequiredNow, intStyle) +
-      FastXlsxWriter.cellNumber(27, r, disconnectedCall, intStyle) +
-      FastXlsxWriter.cellNumber(28, r, notRequiredNowRatio, ratioStyle) +
-      FastXlsxWriter.cellNumber(29, r, disconnectedCallRatio, ratioStyle) +
-      FastXlsxWriter.cellString(30, r, joined.finalDndStatus, textStyle) +
+      FastXlsxWriter.cellNumber(17, r, store.foundMonthCountArr[idx], intStyle) +
+      FastXlsxWriter.cellString(18, r, joined.category, textStyle) +
+      FastXlsxWriter.cellString(19, r, computeFinalCallStatus(store, idx), textStyle) +
+      writeNullableNumOrEmpty(20, r, joined.orderCount) +
+      writeNullableNumOrEmpty(21, r, joined.tsOrder) +
+      (leadConversionRatio !== null && Number.isFinite(leadConversionRatio)
+        ? FastXlsxWriter.cellNumber(22, r, leadConversionRatio, pctStyle)
+        : '') +
+      (joined.customerStatusDetails
+        ? FastXlsxWriter.cellString(23, r, joined.customerStatusDetails, textStyle)
+        : '') +
+      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24, r, notRequiredNow, intStyle) : '') +
+      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25, r, disconnectedCall, intStyle) : '') +
+      FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle) +
+      FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle) +
+      FastXlsxWriter.cellString(28, r, joined.finalDndStatus, textStyle) +
       (joined.finalLeadMapping
-        ? FastXlsxWriter.cellString(31, r, joined.finalLeadMapping, textStyle)
+        ? FastXlsxWriter.cellString(29, r, joined.finalLeadMapping, textStyle)
         : '');
 
     writer.appendRawRow(rowXml);
@@ -11341,7 +11282,6 @@ self.onmessage = async (e: MessageEvent) => {
           sortBy: msg.sortBy ?? 'finalLeadMapping',
           sortDir: msg.sortDir ?? 'asc',
           sheetIndex: msg.sheetIndex,
-          categoryFilter: msg.categoryFilter,
           leadSourceFilter: msg.leadSourceFilter,
         });
         break;
@@ -11358,7 +11298,6 @@ self.onmessage = async (e: MessageEvent) => {
             search: msg.search,
             sortBy: msg.sortBy,
             sortDir: msg.sortDir,
-            categoryFilter: msg.categoryFilter,
             leadSourceFilter: msg.leadSourceFilter,
             expectedTotalRows: msg.expectedTotalRows,
           }

@@ -5,21 +5,10 @@ export type LeadStatusGroup = 'Acquisition' | 'Old Customer';
 export type LeadStatusMapping = Record<string, LeadStatusGroup>;
 
 export {
-  CATEGORY_OPTIONS,
   LEAD_SOURCE_FILTER_OPTIONS,
-  type CategoryFilterKey,
   type LeadSourceFilterKey,
   type ReferenceFileRole,
 } from './customerMappingConstants';
-
-export const REGULAR_POOR_CONNECTED_STATUSES = new Set<string>([
-  '0 Served',
-  '1 Served',
-  '2-5 Served',
-  '6-10 Served',
-  '11-20 Served',
-  '20+ Served',
-]);
 
 export function isNullLikeValue(raw: string | number | null | undefined): boolean {
   if (raw === null || raw === undefined) return true;
@@ -37,42 +26,6 @@ export function isNullLikeValue(raw: string | number | null | undefined): boolea
     s === '-' ||
     s === '--'
   );
-}
-
-/**
- * Exact Category rule:
- * 1. if Dialed > 29 and Ans_Ratio < 0.16:
- *      if Customer_Status_Details in ['0 Served','1 Served','2-5 Served','6-10 Served','11-20 Served','20+ Served']
- *        -> 'regular_lead_but_too_much_poor_connected'
- *      elif pd.isnull(Order_Count)
- *        -> 'cold_lead_but_too_much_poor_connected'
- *      else -> ''
- * 2. elif Dialed > 30 and Ans_Ratio > 0.40 -> 'super_connected_customer'
- * 3. elif Dialed < 15 and Ans_Ratio < 0.31 -> 'avg_connected_customer'
- * 4. else -> ''
- */
-export function computeCategory(
-  dialed: number,
-  ansRatio: number,
-  customerStatusDetails: string,
-  orderCountRaw: string | number | null | undefined
-): string {
-  const status = (customerStatusDetails ?? '').trim();
-
-  if (dialed > 29 && ansRatio < 0.16) {
-    if (REGULAR_POOR_CONNECTED_STATUSES.has(status)) {
-      return 'regular_lead_but_too_much_poor_connected';
-    }
-    if (isNullLikeValue(orderCountRaw)) {
-      return 'cold_lead_but_too_much_poor_connected';
-    }
-    return '';
-  } else if (dialed > 30 && ansRatio > 0.4) {
-    return 'super_connected_customer';
-  } else if (dialed < 15 && ansRatio < 0.31) {
-    return 'avg_connected_customer';
-  }
-  return '';
 }
 
 export type BaseAnswerRatioTier =
@@ -332,6 +285,48 @@ export function normalizeFinalLeadSource(raw: string): string {
     return 'AQN';
   }
   return trimmed;
+}
+
+export type FinalLeadMappingGroup = 'Regular Lead' | 'External Lead' | 'Internal Lead';
+
+const REGULAR_SERVED_COHORT_RE =
+  /^(?:(?:0|zero|1|one)\s+(?:serve|served)(?:\s+(?:cold|existing))?|2\s+(?:to\s+)?5(?:\s+(?:serve|served))?|6\s+(?:to\s+)?10(?:\s+(?:serve|served))?|11\s+(?:to\s+)?20(?:\s+(?:serve|served))?|20\s*(?:\+|plus)(?:\s+(?:serve|served))?)$/i;
+
+const INTERNAL_CREATE_ZERO_RE = /^(?:create|created)\s*=?\s*(?:0|zero)$/i;
+
+/**
+ * Classifies a raw Final Lead Mapping source label into:
+ * - 'Regular Lead': Zero Serve, 1/One Serve, 2-5 / 2 to 5, 6-10 / 6 to 10, 11-20 / 11 to 20, 20+ / 20 Plus Serve
+ * - 'External Lead': any label containing "AQN" (case-insensitive) or matching the 15 AQN source labels
+ * - 'Internal Lead': empty / "Created=0" / "Create Zero"
+ * Returns trimmed raw string for any other unrecognized non-empty value.
+ */
+export function classifyFinalLeadMapping(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return 'Internal Lead';
+
+  const key = normalizeLeadKey(trimmed);
+  if (AQN_NORMALIZED_SET.has(key) || key.includes('aqn')) {
+    return 'External Lead';
+  }
+
+  const collapsed = key.replace(/[_–—-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (INTERNAL_CREATE_ZERO_RE.test(key) || INTERNAL_CREATE_ZERO_RE.test(collapsed)) {
+    return 'Internal Lead';
+  }
+
+  if (REGULAR_SERVED_COHORT_RE.test(collapsed)) {
+    return 'Regular Lead';
+  }
+
+  return trimmed;
+}
+
+export function getFinalLeadMappingOriginCode(mappedLabel: string): 0 | 1 | 2 | 3 {
+  if (mappedLabel === 'External Lead') return 0;
+  if (mappedLabel === 'Regular Lead') return 1;
+  if (mappedLabel === 'Internal Lead') return 2;
+  return 3;
 }
 
 const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();

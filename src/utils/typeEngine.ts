@@ -2197,11 +2197,62 @@ export interface PreparedExcelColumnMeta {
   strategy: ErrorHandlingStrategy;
 }
 
+function datePartsToExcelSerial(parts: ParsedDateParts, includeTime: boolean): number {
+  const ms = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    includeTime ? parts.hour : 0,
+    includeTime ? parts.minute : 0,
+    includeTime ? parts.second : 0
+  );
+  return ms / 86_400_000 + 25569;
+}
+
+function dateFormatIncludesTime(col: ColumnConfig): boolean {
+  if (col.dateFormat === 'YYYY-MM-DD HH:mm:ss' || col.dateFormat === 'ISO') return true;
+  if (col.dateFormat === 'custom') {
+    const p = col.customDateFormat || '';
+    return /H|h|m|s/.test(p.replace(/MM/g, ''));
+  }
+  return false;
+}
+
+function getExcelDateNumFmt(col: ColumnConfig): string {
+  switch (col.dateFormat) {
+    case 'YYYY-MM-DD':
+      return 'yyyy-mm-dd';
+    case 'YYYY-MM-DD HH:mm:ss':
+      return 'yyyy-mm-dd hh:mm:ss';
+    case 'DD/MM/YYYY':
+      return 'dd/mm/yyyy';
+    case 'MM/DD/YYYY':
+      return 'mm/dd/yyyy';
+    case 'DD-MM-YYYY':
+      return 'dd-mm-yyyy';
+    case 'ISO':
+      return 'yyyy-mm-dd hh:mm:ss';
+    case 'custom': {
+      const p = (col.customDateFormat || '').trim();
+      if (!p) return 'yyyy-mm-dd';
+      return p
+        .replace(/YYYY/g, 'yyyy')
+        .replace(/YY/g, 'yy')
+        .replace(/DD/g, 'dd')
+        .replace(/HH/g, 'hh')
+        .replace(/MM/g, 'mm');
+    }
+    default:
+      return 'yyyy-mm-dd';
+  }
+}
+
 function getExcelNumberFormatForCol(col: ColumnConfig): string {
   const precision = Math.max(0, Math.min(8, col.decimalPlaces));
   if (col.type === 'integer') return '0';
   if (col.type === 'decimal') return precision > 0 ? `0.${'0'.repeat(precision)}` : '0';
   if (col.type === 'currency') return precision > 0 ? `#,##0.${'0'.repeat(precision)}` : '#,##0';
+  if (col.type === 'date') return getExcelDateNumFmt(col);
   if (col.type === 'duration') {
     if (col.durationFormat === 'seconds') return '0';
     return '0.00';
@@ -2210,7 +2261,12 @@ function getExcelNumberFormatForCol(col: ColumnConfig): string {
 }
 
 function isNumericExportCol(col: ColumnConfig): boolean {
-  if (col.type === 'integer' || col.type === 'decimal' || col.type === 'currency') {
+  if (
+    col.type === 'integer' ||
+    col.type === 'decimal' ||
+    col.type === 'currency' ||
+    col.type === 'date'
+  ) {
     return true;
   }
   if (col.type === 'duration') {
@@ -2417,11 +2473,19 @@ export function evaluateRowToExcelCells(
     }
 
     if (timeCtx && col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) {
-      const formatted =
-        col.type === 'date'
-          ? formatDateParts(dtParts, col.dateFormat, col.customDateFormat)
-          : `${dtParts.year}-${pad2(dtParts.month)}-${pad2(dtParts.day)}`;
-      outRow[c] = { t: 's', v: formatted, z: '@' };
+      if (col.type === 'date') {
+        outRow[c] = {
+          t: 'n',
+          v: datePartsToExcelSerial(dtParts, dateFormatIncludesTime(col)),
+          z: meta.excelNumFmt,
+        };
+      } else {
+        outRow[c] = {
+          t: 's',
+          v: `${dtParts.year}-${pad2(dtParts.month)}-${pad2(dtParts.day)}`,
+          z: '@',
+        };
+      }
       continue;
     }
 
@@ -2560,9 +2624,9 @@ export function evaluateRowToExcelCells(
           outRow[c] = errorCell();
         } else {
           outRow[c] = {
-            t: 's',
-            v: formatDateParts(parts, col.dateFormat, col.customDateFormat),
-            z: '@',
+            t: 'n',
+            v: datePartsToExcelSerial(parts, dateFormatIncludesTime(col)),
+            z: meta.excelNumFmt,
           };
         }
         break;

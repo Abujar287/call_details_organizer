@@ -187,16 +187,14 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Night (9PM-11PM)',
   'Time_Period',
   'Ans_Ratio',
-  'Last Dial Date',
   'Last Talking Date',
   'Found Month Count',
-  'Customer Level',
+  'Category',
   'Final Call Status',
   'Order_Count',
   'TS_Order',
   'Lead Conversion Ratio',
   'Customer_Status_Details',
-  'Category',
   'not_required_now',
   'Disconnected_Call',
   'not_required_now_ratio',
@@ -222,17 +220,15 @@ export interface CustomerMappingRow {
   night: number;
   timePeriod: string;
   ansRatio: number;
-  lastDialDate: string;
   lastTalkingDate: string;
   foundMonthCount: number;
-  customerLevel: string;
+  category: string;
   lifetimeServed?: number | null;
   finalCallStatus: string;
   orderCount: string;
   tsOrder: string;
-  leadConversionRatio: number;
+  leadConversionRatio: number | null;
   customerStatusDetails: string;
-  category: string;
   notRequiredNow: number;
   disconnectedCall: number;
   notRequiredNowRatio: number;
@@ -275,15 +271,6 @@ export interface UniqueLeadStatusItem {
   sources: ('ordered' | 'mainCohort' | 'allCityCold')[];
 }
 
-export interface CustomerMappingCategoryCounts {
-  all: number;
-  regular_lead_but_too_much_poor_connected: number;
-  cold_lead_but_too_much_poor_connected: number;
-  super_connected_customer: number;
-  avg_connected_customer: number;
-  __empty__: number;
-}
-
 export interface CustomerMappingLeadSourceCounts {
   all: number;
   allCityCold: number;
@@ -302,7 +289,6 @@ export interface CustomerMappingSummaryStats {
   orderedTotalRows?: number;
   mainCohortMatchedCount?: number;
   allCityColdMatchedCount?: number;
-  categoryCounts?: CustomerMappingCategoryCounts;
   leadSourceCounts?: CustomerMappingLeadSourceCounts;
   unmatchedLeadStatusCount?: number;
 }

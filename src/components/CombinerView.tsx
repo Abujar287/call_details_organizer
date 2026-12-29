@@ -50,8 +50,6 @@ import {
 } from '../types/schema';
 import { SchemaPanel } from './SchemaPanel';
 import {
-  CATEGORY_OPTIONS,
-  type CategoryFilterKey,
   type LeadSourceFilterKey,
   type ReferenceFileRole,
 } from '../utils/customerMappingConstants';
@@ -137,15 +135,13 @@ export type CustomerMappingSortField =
   | 'dialed'
   | 'ans'
   | 'ansRatio'
-  | 'lastDialDate'
   | 'lastTalkingDate'
   | 'foundMonthCount'
-  | 'customerLevel'
+  | 'category'
   | 'finalCallStatus'
   | 'orderCount'
   | 'tsOrder'
   | 'leadConversionRatio'
-  | 'category'
   | 'finalDndStatus'
   | 'finalLeadMapping';
 
@@ -227,7 +223,6 @@ interface CombinerViewProps {
     sortBy: CustomerMappingSortField;
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
-    categoryFilter?: string;
     leadSourceFilter?: string;
   }) => void;
   onExportCustomerMapping: (opts: {
@@ -238,7 +233,6 @@ interface CombinerViewProps {
     search?: string;
     sortBy?: CustomerMappingSortField;
     sortDir?: 'asc' | 'desc';
-    categoryFilter?: string;
     leadSourceFilter?: string;
     expectedTotalRows?: number;
   }) => void;
@@ -620,7 +614,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [cmPageJumpInput, setCmPageJumpInput] = useState('1');
   const [cmSortBy, setCmSortBy] = useState<CustomerMappingSortField>('finalLeadMapping');
   const [cmSortDir, setCmSortDir] = useState<'asc' | 'desc'>('asc');
-  const [cmCategoryFilter, setCmCategoryFilter] = useState<CategoryFilterKey>('all');
   const [cmLeadSourceFilter, setCmLeadSourceFilter] = useState<LeadSourceFilterKey>('all');
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
   const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status.csv');
@@ -846,7 +839,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       sortBy: cmSortBy,
       sortDir: cmSortDir,
       sheetIndex: 0,
-      categoryFilter: cmCategoryFilter,
       leadSourceFilter: cmLeadSourceFilter,
     });
   }, [
@@ -859,7 +851,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     cmDebouncedSearch,
     cmSortBy,
     cmSortDir,
-    cmCategoryFilter,
     cmLeadSourceFilter,
     onRequestCustomerMappingPage,
   ]);
@@ -1055,7 +1046,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
   const cmHasFilter =
-    cmCategoryFilter !== 'all' ||
     cmLeadSourceFilter !== 'all' ||
     cmDebouncedSearch.trim() !== '';
   const cmEffectiveExportCount = cmHasFilter
@@ -1075,17 +1065,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         .replace(/^_+|_+$/g, '')
         .slice(0, 32);
     const parts: string[] = [];
-    if (cmCategoryFilter !== 'all') {
-      parts.push(cmCategoryFilter === '__empty__' ? 'Uncategorized' : slug(cmCategoryFilter));
-    }
     if (cmLeadSourceFilter !== 'all') {
       parts.push(
         cmLeadSourceFilter === 'notFound'
-          ? 'Lead_Generate'
+          ? 'Internal_Lead'
           : cmLeadSourceFilter === 'allCityCold'
-            ? 'All_City_Code'
+            ? 'External_Lead'
             : cmLeadSourceFilter === 'mainCohort'
-              ? 'Main_Code'
+              ? 'Regular_Lead'
               : slug(cmLeadSourceFilter)
       );
     }
@@ -1093,7 +1080,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       parts.push(slug(cmDebouncedSearch.trim()));
     }
     return parts.filter(Boolean).join('_');
-  }, [cmCategoryFilter, cmLeadSourceFilter, cmDebouncedSearch]);
+  }, [cmLeadSourceFilter, cmDebouncedSearch]);
   const willSplitXlsx = format === 'xlsx' && totalRows > 1_000_000;
   const willSplitCmXlsx = cmFormat === 'xlsx' && cmEffectiveExportCount > CUSTOMER_MAPPING_SHEET_SIZE;
   const totalPreviewPages = Math.max(1, Math.ceil(previewData.totalFiltered / previewPageSize));
@@ -2532,119 +2519,62 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {/* Minimal 4-Count Summary + Category-wise Count Table */}
+            {/* Final Lead Mapping Summary Cards */}
             {customerMappingStats && (
               <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
-                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] gap-4 items-start">
-                  {/* Only 4 Source Counts */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {(
-                      [
-                        {
-                          key: 'all' as LeadSourceFilterKey,
-                          label: 'Total',
-                          count:
-                            customerMappingStats.leadSourceCounts?.all ??
-                            customerMappingStats.totalCustomers,
-                        },
-                        {
-                          key: 'mainCohort' as LeadSourceFilterKey,
-                          label: 'From Main Code',
-                          count:
-                            customerMappingStats.leadSourceCounts?.mainCohort ??
-                            customerMappingStats.mainCohortMatchedCount ??
-                            0,
-                        },
-                        {
-                          key: 'allCityCold' as LeadSourceFilterKey,
-                          label: 'From All City Code',
-                          count:
-                            customerMappingStats.leadSourceCounts?.allCityCold ??
-                            customerMappingStats.allCityColdMatchedCount ??
-                            0,
-                        },
-                        {
-                          key: 'notFound' as LeadSourceFilterKey,
-                          label: 'From Lead Generate',
-                          count: customerMappingStats.leadSourceCounts?.notFound ?? 0,
-                        },
-                      ] as const
-                    ).map((item) => {
-                      const isActive = cmLeadSourceFilter === item.key;
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => {
-                            setCmLeadSourceFilter((prev) =>
-                              prev === item.key ? 'all' : item.key
-                            );
-                            setCmPage(1);
-                          }}
-                          className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
-                            isActive
-                              ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d]'
-                              : 'border-[#e2e8f0] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
-                          }`}
-                        >
-                          <div className="text-[11px] font-medium text-[#64748b] truncate">
-                            {item.label}
-                          </div>
-                          <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#0f172a]">
-                            {item.count.toLocaleString()}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Category-wise Count Table */}
-                  {customerMappingStats.categoryCounts && (
-                    <div className="rounded-lg border border-[#e2e8f0] bg-white overflow-hidden">
-                      <table className="w-full border-collapse text-left text-[11px]">
-                        <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
-                          <tr>
-                            <th className="px-3 py-1.5 font-semibold">Category</th>
-                            <th className="px-3 py-1.5 font-semibold text-right">Count</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#f1f5f9]">
-                          {CATEGORY_OPTIONS.filter((opt) => opt.key !== 'all').map((opt) => {
-                            const cnt = customerMappingStats.categoryCounts?.[opt.key] ?? 0;
-                            const isActive = cmCategoryFilter === opt.key;
-                            return (
-                              <tr
-                                key={opt.key}
-                                onClick={() => {
-                                  setCmCategoryFilter((prev) =>
-                                    prev === opt.key ? 'all' : opt.key
-                                  );
-                                  setCmPage(1);
-                                }}
-                                className={`cursor-pointer transition-colors ${
-                                  isActive ? 'bg-[#ecfdf5]' : 'hover:bg-[#f8fafc]'
-                                }`}
-                              >
-                                <td
-                                  className={`px-3 py-1 truncate max-w-[280px] ${
-                                    isActive
-                                      ? 'font-semibold text-[#15803d]'
-                                      : 'text-[#334155]'
-                                  }`}
-                                  title={opt.label}
-                                >
-                                  {opt.label}
-                                </td>
-                                <td className="px-3 py-1 text-right font-mono tabular-nums font-semibold text-[#0f172a]">
-                                  {cnt.toLocaleString()}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-w-4xl">
+                  {(
+                    [
+                      {
+                        key: 'all' as LeadSourceFilterKey,
+                        label: 'Total',
+                        count:
+                          customerMappingStats.leadSourceCounts?.all ??
+                          customerMappingStats.totalCustomers,
+                      },
+                      {
+                        key: 'mainCohort' as LeadSourceFilterKey,
+                        label: 'Regular Lead',
+                        count: customerMappingStats.leadSourceCounts?.mainCohort ?? 0,
+                      },
+                      {
+                        key: 'allCityCold' as LeadSourceFilterKey,
+                        label: 'External Lead',
+                        count: customerMappingStats.leadSourceCounts?.allCityCold ?? 0,
+                      },
+                      {
+                        key: 'notFound' as LeadSourceFilterKey,
+                        label: 'Internal Lead',
+                        count: customerMappingStats.leadSourceCounts?.notFound ?? 0,
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const isActive = cmLeadSourceFilter === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => {
+                          setCmLeadSourceFilter((prev) =>
+                            prev === item.key ? 'all' : item.key
+                          );
+                          setCmPage(1);
+                        }}
+                        className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                          isActive
+                            ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d]'
+                            : 'border-[#e2e8f0] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
+                        }`}
+                      >
+                        <div className="text-[11px] font-medium text-[#64748b] truncate">
+                          {item.label}
+                        </div>
+                        <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#0f172a]">
+                          {item.count.toLocaleString()}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -2718,15 +2648,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           Dialed: 'dialed',
                           Ans: 'ans',
                           Ans_Ratio: 'ansRatio',
-                          'Last Dial Date': 'lastDialDate',
                           'Last Talking Date': 'lastTalkingDate',
                           'Found Month Count': 'foundMonthCount',
-                          'Customer Level': 'customerLevel',
+                          Category: 'category',
                           'Final Call Status': 'finalCallStatus',
                           Order_Count: 'orderCount',
                           TS_Order: 'tsOrder',
                           'Lead Conversion Ratio': 'leadConversionRatio',
-                          Category: 'category',
                           Final_DND_Status: 'finalDndStatus',
                           Final_Lead_Mapping: 'finalLeadMapping',
                         };
@@ -2735,12 +2663,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         const isNumeric =
                           header !== 'MSISDN' &&
                           header !== 'Time_Period' &&
-                          header !== 'Last Dial Date' &&
                           header !== 'Last Talking Date' &&
-                          header !== 'Customer Level' &&
+                          header !== 'Category' &&
                           header !== 'Final Call Status' &&
                           header !== 'Customer_Status_Details' &&
-                          header !== 'Category' &&
                           header !== 'Final_DND_Status' &&
                           header !== 'Final_Lead_Mapping';
 
@@ -2781,8 +2707,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     {customerMappingRows.map((row, idx) => {
                       const rowNum = (cmPage - 1) * cmPageSize + idx + 1;
                       const isUnansweredPeriod =
+                        row.timePeriod === 'Never answered' ||
                         row.timePeriod === 'Never_Answer' ||
-                        row.timePeriod.endsWith('_times_dialed_but_not_answered');
+                        row.timePeriod.endsWith('but not answered');
 
                       return (
                         <tr key={row.msisdn} className="hover:bg-[#f8fafc]">
@@ -2839,13 +2766,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.timePeriod}
                           </td>
                           <td
-                            title={`${(row.ansRatio * 100).toFixed(2)}%`}
+                            title={row.ansRatio.toFixed(6)}
                             className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right font-semibold text-[#0f172a]"
                           >
-                            {row.ansRatio.toFixed(4)}
-                          </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
-                            {row.lastDialDate}
+                            {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                           </td>
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                             {row.lastTalkingDate}
@@ -2864,20 +2788,20 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 : 'No calls dialed (denominator 0)'
                             }
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap ${
-                              row.customerLevel.startsWith('Ultra Active')
+                              row.category.startsWith('Ultra Active')
                                 ? 'bg-[#f0fdf4] text-[#15803d]'
-                                : row.customerLevel.startsWith('High Connected')
+                                : row.category.startsWith('High Connected')
                                   ? 'bg-[#ecfdf5] text-[#047857]'
-                                  : row.customerLevel.startsWith('Steady Connected')
+                                  : row.category.startsWith('Steady Connected')
                                     ? 'bg-[#f0f9ff] text-[#0369a1]'
-                                    : row.customerLevel.startsWith('Low Connected')
+                                    : row.category.startsWith('Low Connected')
                                       ? 'bg-[#fffbeb] text-[#b45309]'
-                                      : row.customerLevel.startsWith('Poor Connected')
+                                      : row.category.startsWith('Poor Connected')
                                         ? 'bg-[#fef2f2] text-[#b91c1c]'
                                         : 'text-[#94a3b8]'
                             }`}
                           >
-                            <span>{row.customerLevel || 'No Answer'}</span>
+                            <span>{row.category || 'No Answer'}</span>
                           </td>
                           <td
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] font-semibold whitespace-nowrap ${
@@ -2894,53 +2818,40 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           </td>
                           <td
                             title={
-                              row.ans > 0
-                                ? `${row.leadConversionRatio.toFixed(6)} (${row.orderCount || row.tsOrder || '0'} / ${row.ans})`
-                                : 'No answered calls'
+                              row.leadConversionRatio !== null
+                                ? `${row.leadConversionRatio.toFixed(6)} (${row.tsOrder} / ${row.ans})`
+                                : ''
                             }
                             className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right font-semibold text-[#0f172a]"
                           >
-                            {row.ans > 0 ? (
-                              `${(row.leadConversionRatio * 100).toFixed(2)}%`
-                            ) : (
-                              <span className="text-[#cbd5e1]">—</span>
-                            )}
+                            {row.leadConversionRatio !== null
+                              ? `${(row.leadConversionRatio * 100).toFixed(2)}%`
+                              : ''}
                           </td>
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap text-[#334155]">
                             {row.customerStatusDetails || <span className="text-[#cbd5e1]">—</span>}
                           </td>
-                          <td
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[11px] whitespace-nowrap ${
-                              row.category === 'regular_lead_but_too_much_poor_connected'
-                                ? 'bg-[#fffbeb] text-[#92400e] font-semibold'
-                                : row.category === 'cold_lead_but_too_much_poor_connected'
-                                  ? 'bg-[#f0f9ff] text-[#0369a1] font-semibold'
-                                  : row.category === 'super_connected_customer'
-                                    ? 'bg-[#f0fdf4] text-[#15803d] font-semibold'
-                                    : row.category === 'avg_connected_customer'
-                                      ? 'text-[#475569] font-medium'
-                                      : 'text-[#cbd5e1]'
-                            }`}
-                          >
-                            {row.category || '—'}
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                            {row.notRequiredNow > 0 ? row.notRequiredNow.toLocaleString() : ''}
                           </td>
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
-                            {row.notRequiredNow.toLocaleString()}
-                          </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
-                            {row.disconnectedCall.toLocaleString()}
+                            {row.disconnectedCall > 0 ? row.disconnectedCall.toLocaleString() : ''}
                           </td>
                           <td
-                            title={`${(row.notRequiredNowRatio * 100).toFixed(2)}%`}
+                            title={row.notRequiredNowRatio.toFixed(6)}
                             className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]"
                           >
-                            {row.notRequiredNowRatio.toFixed(4)}
+                            {row.notRequiredNowRatio === 0
+                              ? '0%'
+                              : `${(row.notRequiredNowRatio * 100).toFixed(2)}%`}
                           </td>
                           <td
-                            title={`${(row.disconnectedCallRatio * 100).toFixed(2)}%`}
+                            title={row.disconnectedCallRatio.toFixed(6)}
                             className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]"
                           >
-                            {row.disconnectedCallRatio.toFixed(4)}
+                            {row.disconnectedCallRatio === 0
+                              ? '0%'
+                              : `${(row.disconnectedCallRatio * 100).toFixed(2)}%`}
                           </td>
                           <td
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
@@ -2957,21 +2868,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           </td>
                           <td
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
-                              row.finalLeadSourceOrigin === 'allCityCold'
+                              row.finalLeadMapping === 'External Lead'
                                 ? 'bg-[#f0f9ff] text-[#0369a1] font-semibold'
-                                : row.finalLeadSourceOrigin === 'mainCohort'
+                                : row.finalLeadMapping === 'Regular Lead'
                                   ? 'bg-[#f0fdf4] text-[#15803d] font-semibold'
-                                  : 'bg-[#fef2f2] text-[#dc2626] font-medium'
+                                  : row.finalLeadMapping === 'Internal Lead'
+                                    ? 'bg-[#fef2f2] text-[#dc2626] font-medium'
+                                    : 'bg-[#f8fafc] text-[#334155]'
                             }`}
-                            title={
-                              row.finalLeadSourceOrigin === 'mainCohort'
-                                ? 'Source: Main Cohort (Customer_Status_Details) — 1st priority'
-                                : row.finalLeadSourceOrigin === 'allCityCold'
-                                  ? 'Source: All City Cold (Lead_Source) — 2nd priority'
-                                  : 'Not matched in Main Cohort or All City Cold (Created=0)'
-                            }
+                            title={`Final Lead Mapping: ${row.finalLeadMapping || 'Internal Lead'}`}
                           >
-                            {row.finalLeadMapping || 'Created=0'}
+                            {row.finalLeadMapping || 'Internal Lead'}
                           </td>
                         </tr>
                       );
@@ -3506,7 +3413,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     search: cmDebouncedSearch,
                     sortBy: cmSortBy,
                     sortDir: cmSortDir,
-                    categoryFilter: cmCategoryFilter,
                     leadSourceFilter: cmLeadSourceFilter,
                     expectedTotalRows: cmEffectiveExportCount,
                   });

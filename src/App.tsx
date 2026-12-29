@@ -260,7 +260,6 @@ export default function App() {
     sortBy: CustomerMappingSortField;
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
-    categoryFilter?: string;
     leadSourceFilter?: string;
   }>({
     count: 50,
@@ -268,7 +267,6 @@ export default function App() {
     sortBy: 'finalLeadMapping',
     sortDir: 'asc',
     sheetIndex: 0,
-    categoryFilter: 'all',
     leadSourceFilter: 'all',
   });
   const [customerMappingStats, setCustomerMappingStats] =
@@ -830,7 +828,6 @@ export default function App() {
             sortBy: qState.sortBy,
             sortDir: qState.sortDir,
             sheetIndex: qState.sheetIndex ?? 0,
-            categoryFilter: qState.categoryFilter ?? 'all',
             leadSourceFilter: qState.leadSourceFilter ?? 'all',
           });
           break;
@@ -911,7 +908,6 @@ export default function App() {
               sortBy: qState.sortBy,
               sortDir: qState.sortDir,
               sheetIndex: qState.sheetIndex ?? 0,
-              categoryFilter: qState.categoryFilter ?? 'all',
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
           }
@@ -956,7 +952,6 @@ export default function App() {
               sortBy: qState.sortBy,
               sortDir: qState.sortDir,
               sheetIndex: qState.sheetIndex ?? 0,
-              categoryFilter: qState.categoryFilter ?? 'all',
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
           }
@@ -980,7 +975,6 @@ export default function App() {
               sortBy: qState.sortBy,
               sortDir: qState.sortDir,
               sheetIndex: qState.sheetIndex ?? 0,
-              categoryFilter: qState.categoryFilter ?? 'all',
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
           }
@@ -2569,7 +2563,6 @@ export default function App() {
       sortBy: CustomerMappingSortField;
       sortDir: 'asc' | 'desc';
       sheetIndex?: number;
-      categoryFilter?: string;
       leadSourceFilter?: string;
     }) => {
       customerMappingQueryRef.current = {
@@ -2578,7 +2571,6 @@ export default function App() {
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
         sheetIndex: opts.sheetIndex ?? 0,
-        categoryFilter: opts.categoryFilter ?? 'all',
         leadSourceFilter: opts.leadSourceFilter ?? 'all',
       };
       if (!workerRef.current || !customerMappingStats) return;
@@ -2593,7 +2585,6 @@ export default function App() {
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
         sheetIndex: opts.sheetIndex ?? 0,
-        categoryFilter: opts.categoryFilter ?? 'all',
         leadSourceFilter: opts.leadSourceFilter ?? 'all',
       });
     },
@@ -2609,7 +2600,6 @@ export default function App() {
       search?: string;
       sortBy?: CustomerMappingSortField;
       sortDir?: 'asc' | 'desc';
-      categoryFilter?: string;
       leadSourceFilter?: string;
       expectedTotalRows?: number;
     }) => {
@@ -2619,7 +2609,6 @@ export default function App() {
       setIsExportingCustomerMapping(true);
       setCombineError(null);
       const hasFilter =
-        (opts.categoryFilter && opts.categoryFilter !== 'all') ||
         (opts.leadSourceFilter && opts.leadSourceFilter !== 'all') ||
         Boolean(opts.search && opts.search.trim());
       setCustomerMappingExportProgress({
@@ -2648,7 +2637,6 @@ export default function App() {
         search: opts.search,
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
-        categoryFilter: opts.categoryFilter,
         leadSourceFilter: opts.leadSourceFilter,
         expectedTotalRows: opts.expectedTotalRows,
       });

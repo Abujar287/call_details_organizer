@@ -15,6 +15,9 @@ const BUILTIN_NUM_FMTS: Record<string, number> = {
   '0.00': 2,
   '#,##0': 3,
   '#,##0.00': 4,
+  '0%': 9,
+  '0.00%': 10,
+  'dd-mmm-yyyy': 15,
   '@': 49,
 };
 
