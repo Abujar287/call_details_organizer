@@ -3868,6 +3868,12 @@ interface ReferenceFileLookup {
   dndStatusNums: Map<number, number>;
   dndStatusStrs: Map<string, number>;
   leadStatusCounts: Map<string, number>;
+  orderCountHeader?: string;
+  tsOrderHeader?: string;
+  statusDetailsHeader?: string;
+  leadSourceHeader?: string;
+  orderCountNonNullCount: number;
+  tsOrderNonNullCount: number;
 }
 
 const referenceLookups: Record<ReferenceFileRole, ReferenceFileLookup | null> = {
@@ -3965,6 +3971,8 @@ function getLookupKeysForStoreRow(
   if (!Number.isNaN(numVal)) {
     let tail: number | null = null;
     if (numVal >= 8801000000000 && numVal <= 8801999999999) {
+      tail = numVal % 10_000_000_000;
+    } else if (numVal >= 881000000000 && numVal <= 881999999999) {
       tail = numVal % 10_000_000_000;
     } else if (numVal >= 1000000000 && numVal <= 1999999999) {
       tail = numVal;
@@ -4143,7 +4151,7 @@ function resolveJoinedFieldsForRow(
   let finalLeadMapping = 'Created=0';
   let finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' = 'notFound';
   if (coldLeadSource) {
-    finalLeadMapping = coldLeadSource;
+    finalLeadMapping = normalizeFinalLeadSource(coldLeadSource);
     finalLeadSourceOrigin = 'allCityCold';
   } else if (mcStatusDetails) {
     finalLeadMapping = mcStatusDetails;
@@ -6344,10 +6352,41 @@ function cellToMsisdnString(cell: XLSXTypes.CellObject | undefined): string {
 }
 
 function parseNullableNumber(rawVal: string): number | null {
-  const s = rawVal.replace(/,/g, '').trim();
+  const s = rawVal.replace(/[\u200B-\u200D\uFEFF\u00A0,]/g, '').trim();
   if (!s || isNullLikeValue(s)) return null;
   const n = Number(s);
   return Number.isFinite(n) ? n : null;
+}
+
+function cellToNullableNumber(cell: XLSXTypes.CellObject | undefined): number | null {
+  if (!cell || cell.t === 'z' || cell.v === undefined || cell.v === null) {
+    return null;
+  }
+  if (cell.t === 'n' && typeof cell.v === 'number') {
+    return Number.isFinite(cell.v) ? cell.v : null;
+  }
+  if (cell.t === 'b') {
+    return null;
+  }
+  return parseNullableNumber(typeof cell.v === 'string' ? cell.v : String(cell.v));
+}
+
+const EXCLUDED_COUNT_HEADER_RE =
+  /amount|amt|value|val|rev|revenue|gmv|price|cost|spend|bill|date|time|month|day|year|flag|status|ratio|percent|pct|avg|mean|max|min|channel|source|category|type|segment|tier|cohort|name|note|remark|reason|comment/i;
+
+function findColByFuzzyPredicate(
+  headers: string[],
+  predicate: (rawLower: string, norm: string) => boolean,
+  excludeIdx: number,
+  alreadyUsed: Set<number>
+): number {
+  for (let i = 0; i < headers.length; i++) {
+    if (i === excludeIdx || alreadyUsed.has(i)) continue;
+    const raw = headers[i].trim();
+    if (!raw || EXCLUDED_COUNT_HEADER_RE.test(raw)) continue;
+    if (predicate(raw.toLowerCase(), normKey(raw))) return i;
+  }
+  return -1;
 }
 
 const LIFETIME_PLACED_ALIASES = new Set([
@@ -6355,8 +6394,17 @@ const LIFETIME_PLACED_ALIASES = new Set([
   'lifetimeplace',
   'lifetimeplacedorder',
   'lifetimeplacedorders',
+  'lifetimeplacedcount',
+  'lifetimeplacedqty',
+  'lifetimeplacedordercount',
+  'totallifetimeplaced',
   'lifetimeorder',
   'lifetimeorders',
+  'lifetimeordercount',
+  'lifetimeorderscount',
+  'totallifetimeorder',
+  'totallifetimeorders',
+  'placedlifetime',
 ]);
 
 const ORDER_COUNT_ALIASES = new Set([
@@ -6374,12 +6422,22 @@ const ORDER_COUNT_ALIASES = new Set([
 
 const TS_PLACED_ALIASES = new Set([
   'tsplaced',
+  'tsplace',
   'tsplacedorder',
   'tsplacedorders',
+  'tsplacedcount',
+  'tsplacedqty',
+  'tsplacedordercount',
+  'totaltsplaced',
   'telesalesplaced',
   'telesalesplacedorder',
   'telesalesplacedorders',
-  'tsplace',
+  'telesalesplacedcount',
+  'telesalesplacedqty',
+  'totaltelesalesplaced',
+  'telesaleplaced',
+  'telesalesordercount',
+  'telesalesorderscount',
 ]);
 
 const TS_ORDER_ALIASES = new Set([
@@ -6387,10 +6445,67 @@ const TS_ORDER_ALIASES = new Set([
   'tsorder',
   'tsorders',
   'tsordercount',
+  'tsorderscount',
+  'totaltsorder',
+  'totaltsorders',
   'telesalesorder',
   'telesalesorders',
   'telesalesordercount',
+  'telesalesorderscount',
 ]);
+
+function resolveMainCohortOrderCol(headers: string[], msisdnColIdx: number): number {
+  let idx = findColByAliases(headers, LIFETIME_PLACED_ALIASES, msisdnColIdx);
+  if (idx >= 0) return idx;
+  const used = new Set<number>();
+  idx = findColByFuzzyPredicate(
+    headers,
+    (_raw, norm) => norm.includes('lifetime') && norm.includes('placed'),
+    msisdnColIdx,
+    used
+  );
+  if (idx >= 0) return idx;
+  idx = findColByFuzzyPredicate(
+    headers,
+    (_raw, norm) => norm.includes('lifetime') && norm.includes('order'),
+    msisdnColIdx,
+    used
+  );
+  if (idx >= 0) return idx;
+  return findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
+}
+
+function resolveMainCohortTsCol(
+  headers: string[],
+  msisdnColIdx: number,
+  orderCountColIdx: number
+): number {
+  const used = new Set<number>();
+  if (orderCountColIdx >= 0) used.add(orderCountColIdx);
+
+  let idx = findColByAliases(headers, TS_PLACED_ALIASES, msisdnColIdx);
+  if (idx >= 0 && idx !== orderCountColIdx) return idx;
+  idx = findColByFuzzyPredicate(
+    headers,
+    (raw, norm) =>
+      (/(?:^|[^a-z0-9])ts(?:[^a-z0-9]|$)/.test(raw) || norm.includes('telesale')) &&
+      norm.includes('placed'),
+    msisdnColIdx,
+    used
+  );
+  if (idx >= 0) return idx;
+  idx = findColByFuzzyPredicate(
+    headers,
+    (raw, norm) =>
+      (/(?:^|[^a-z0-9])ts(?:[^a-z0-9]|$)/.test(raw) || norm.includes('telesale')) &&
+      norm.includes('order'),
+    msisdnColIdx,
+    used
+  );
+  if (idx >= 0) return idx;
+  const fallback = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
+  return fallback === orderCountColIdx ? -1 : fallback;
+}
 
 const STATUS_DETAILS_ALIASES = new Set([
   'customerstatusdetails',
@@ -6453,6 +6568,12 @@ function broadcastReferenceReady(role: ReferenceFileRole, ref: ReferenceFileLook
     totalRows: ref.totalRows,
     uniqueMsisdns: ref.uniqueMsisdns,
     uniqueLeadStatuses: ref.leadStatusCounts.size,
+    orderCountHeader: ref.orderCountHeader,
+    tsOrderHeader: ref.tsOrderHeader,
+    statusDetailsHeader: ref.statusDetailsHeader,
+    leadSourceHeader: ref.leadSourceHeader,
+    orderCountNonNullCount: ref.orderCountNonNullCount,
+    tsOrderNonNullCount: ref.tsOrderNonNullCount,
   };
   const uniqueLeadStatuses = collectUniqueLeadStatuses();
   self.postMessage({
@@ -6520,44 +6641,79 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
 
   let totalRows = 0;
   let uniqueMsisdns = 0;
+  let orderCountNonNullCount = 0;
+  let tsOrderNonNullCount = 0;
+
+  let orderCountHeader: string | undefined;
+  let tsOrderHeader: string | undefined;
+  let statusDetailsHeader: string | undefined;
+  let leadSourceHeader: string | undefined;
+
+  const resolveSchemaForHeaders = (rawHeaders: string[]) => {
+    const cleanHeaders = rawHeaders.map(
+      (h, i) => h.replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`
+    );
+    const mIdx = findOrderedMsisdnColumn(cleanHeaders);
+    let ocIdx = -1;
+    let tsIdx = -1;
+    let sdIdx = -1;
+    let lsrcIdx = -1;
+    let lstatIdx = -1;
+    let dndIdx = -1;
+    if (mIdx >= 0) {
+      if (role === 'mainCohort') {
+        ocIdx = resolveMainCohortOrderCol(cleanHeaders, mIdx);
+        tsIdx = resolveMainCohortTsCol(cleanHeaders, mIdx, ocIdx);
+      } else {
+        ocIdx = findColByAliases(cleanHeaders, ORDER_COUNT_ALIASES, mIdx);
+        tsIdx = findColByAliases(cleanHeaders, TS_ORDER_ALIASES, mIdx);
+      }
+      sdIdx = findColByAliases(cleanHeaders, STATUS_DETAILS_ALIASES, mIdx);
+      lsrcIdx = findColByAliases(cleanHeaders, LEAD_SOURCE_ALIASES, mIdx);
+      if (lsrcIdx < 0) {
+        lsrcIdx = findColByAliases(cleanHeaders, new Set(['source']), mIdx);
+      }
+      lstatIdx = findColByAliases(cleanHeaders, LEAD_STATUS_ALIASES, mIdx);
+      if (lstatIdx === sdIdx && sdIdx >= 0) {
+        lstatIdx = -1;
+      }
+      dndIdx = findColByAliases(cleanHeaders, DND_STATUS_ALIASES, mIdx);
+    }
+    return {
+      headers: cleanHeaders,
+      msisdnColIdx: mIdx,
+      orderCountColIdx: ocIdx,
+      tsOrderColIdx: tsIdx,
+      statusDetailsColIdx: sdIdx,
+      leadSourceColIdx: lsrcIdx,
+      leadStatusColIdx: lstatIdx,
+      dndStatusColIdx: dndIdx,
+    };
+  };
 
   const setupSchema = (rawHeaders: string[]) => {
-    headers = rawHeaders.map((h, i) => h.replace(/^\uFEFF/, '').trim() || `Column ${i + 1}`);
-    msisdnColIdx = findOrderedMsisdnColumn(headers);
-    if (msisdnColIdx < 0) {
+    const s = resolveSchemaForHeaders(rawHeaders);
+    if (s.msisdnColIdx < 0) {
       throw new Error(
-        `No MSISDN column found in "${file.name}". Columns found: ${headers.slice(0, 8).join(', ')}`
+        `No MSISDN column found in "${file.name}". Columns found: ${s.headers.slice(0, 8).join(', ')}`
       );
     }
-    if (role === 'mainCohort') {
-      // Order_Count comes from Main Cohort's Lifetime_Placed column
-      orderCountColIdx = findColByAliases(headers, LIFETIME_PLACED_ALIASES, msisdnColIdx);
-      if (orderCountColIdx < 0) {
-        orderCountColIdx = findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
-      }
-      // TS_Order comes from Main Cohort's TS_Placed column
-      tsOrderColIdx = findColByAliases(headers, TS_PLACED_ALIASES, msisdnColIdx);
-      if (tsOrderColIdx < 0) {
-        tsOrderColIdx = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
-      }
-    } else {
-      orderCountColIdx = findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
-      tsOrderColIdx = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
-    }
-    statusDetailsColIdx = findColByAliases(headers, STATUS_DETAILS_ALIASES, msisdnColIdx);
-    leadSourceColIdx = findColByAliases(headers, LEAD_SOURCE_ALIASES, msisdnColIdx);
-    if (leadSourceColIdx < 0) {
-      leadSourceColIdx = findColByAliases(headers, new Set(['source']), msisdnColIdx);
-    }
-    leadStatusColIdx = findColByAliases(headers, LEAD_STATUS_ALIASES, msisdnColIdx);
-    // Avoid using plain "status" as Lead_Status when Customer_Status_Details already matched it
-    if (leadStatusColIdx === statusDetailsColIdx && statusDetailsColIdx >= 0) {
-      leadStatusColIdx = -1;
-    }
-    dndStatusColIdx = findColByAliases(headers, DND_STATUS_ALIASES, msisdnColIdx);
+    headers = s.headers;
+    msisdnColIdx = s.msisdnColIdx;
+    orderCountColIdx = s.orderCountColIdx;
+    tsOrderColIdx = s.tsOrderColIdx;
+    statusDetailsColIdx = s.statusDetailsColIdx;
+    leadSourceColIdx = s.leadSourceColIdx;
+    leadStatusColIdx = s.leadStatusColIdx;
+    dndStatusColIdx = s.dndStatusColIdx;
+
+    orderCountHeader = orderCountColIdx >= 0 && role !== 'ordered' ? headers[orderCountColIdx] : undefined;
+    tsOrderHeader = tsOrderColIdx >= 0 ? headers[tsOrderColIdx] : undefined;
+    statusDetailsHeader = statusDetailsColIdx >= 0 ? headers[statusDetailsColIdx] : undefined;
+    leadSourceHeader = leadSourceColIdx >= 0 ? headers[leadSourceColIdx] : undefined;
 
     detectedColumns.length = 0;
-    if (orderCountColIdx >= 0) detectedColumns.push(headers[orderCountColIdx]);
+    if (orderCountColIdx >= 0 && role !== 'ordered') detectedColumns.push(headers[orderCountColIdx]);
     if (tsOrderColIdx >= 0) detectedColumns.push(headers[tsOrderColIdx]);
     if (statusDetailsColIdx >= 0) detectedColumns.push(headers[statusDetailsColIdx]);
     if (leadSourceColIdx >= 0) detectedColumns.push(headers[leadSourceColIdx]);
@@ -6567,7 +6723,11 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     if (dndStatusColIdx >= 0) detectedColumns.push(headers[dndStatusColIdx]);
   };
 
-  const insertRow = (rawMsisdn: string, getCell: (colIdx: number) => string) => {
+  const insertRow = (
+    rawMsisdn: string,
+    getCell: (colIdx: number) => string,
+    getNumCell?: (colIdx: number) => number | null
+  ) => {
     const { numKey, strKey, tail10NumKey } = normalizeJoinMsisdn(rawMsisdn);
     if (numKey === null && strKey === null) return;
     totalRows++;
@@ -6591,21 +6751,42 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     }
 
     if (orderCountColIdx >= 0 && role !== 'ordered') {
-      const n = parseNullableNumber(getCell(orderCountColIdx));
+      const n = getNumCell ? getNumCell(orderCountColIdx) : parseNullableNumber(getCell(orderCountColIdx));
       if (n !== null) {
-        if (numKey !== null) orderCountNums.set(numKey, (orderCountNums.get(numKey) ?? 0) + n);
-        else if (strKey !== null) orderCountStrs.set(strKey, (orderCountStrs.get(strKey) ?? 0) + n);
+        orderCountNonNullCount++;
+        if (numKey !== null) {
+          orderCountNums.set(numKey, (orderCountNums.get(numKey) ?? 0) + n);
+        } else if (strKey !== null) {
+          orderCountStrs.set(strKey, (orderCountStrs.get(strKey) ?? 0) + n);
+          if (tail10NumKey !== null && !orderCountNums.has(tail10NumKey)) {
+            orderCountNums.set(tail10NumKey, n);
+          }
+        }
+        if (numKey !== null && tail10NumKey !== null && tail10NumKey !== numKey && !orderCountNums.has(tail10NumKey)) {
+          orderCountNums.set(tail10NumKey, n);
+        }
       }
     }
 
     if (tsOrderColIdx >= 0) {
-      const n = parseNullableNumber(getCell(tsOrderColIdx));
+      const n = getNumCell ? getNumCell(tsOrderColIdx) : parseNullableNumber(getCell(tsOrderColIdx));
       if (n !== null) {
-        if (numKey !== null) tsOrderNums.set(numKey, (tsOrderNums.get(numKey) ?? 0) + n);
-        else if (strKey !== null) tsOrderStrs.set(strKey, (tsOrderStrs.get(strKey) ?? 0) + n);
+        tsOrderNonNullCount++;
+        if (numKey !== null) {
+          tsOrderNums.set(numKey, (tsOrderNums.get(numKey) ?? 0) + n);
+        } else if (strKey !== null) {
+          tsOrderStrs.set(strKey, (tsOrderStrs.get(strKey) ?? 0) + n);
+          if (tail10NumKey !== null && !tsOrderNums.has(tail10NumKey)) {
+            tsOrderNums.set(tail10NumKey, n);
+          }
+        }
+        if (numKey !== null && tail10NumKey !== null && tail10NumKey !== numKey && !tsOrderNums.has(tail10NumKey)) {
+          tsOrderNums.set(tail10NumKey, n);
+        }
       }
     } else if (role === 'ordered') {
       // ts_ordered_customer without explicit TS_Order column: count order rows per MSISDN into TS_Order
+      tsOrderNonNullCount++;
       if (numKey !== null) tsOrderNums.set(numKey, (tsOrderNums.get(numKey) ?? 0) + 1);
       else if (strKey !== null) tsOrderStrs.set(strKey, (tsOrderStrs.get(strKey) ?? 0) + 1);
     }
@@ -6616,6 +6797,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (id !== 0) {
         if (numKey !== null && !statusDetailsNums.has(numKey)) statusDetailsNums.set(numKey, id);
         else if (strKey !== null && !statusDetailsStrs.has(strKey)) statusDetailsStrs.set(strKey, id);
+        if (tail10NumKey !== null && tail10NumKey !== numKey && !statusDetailsNums.has(tail10NumKey)) {
+          statusDetailsNums.set(tail10NumKey, id);
+        }
         const label = strTable[id];
         if (label) {
           leadStatusCounts.set(label, (leadStatusCounts.get(label) ?? 0) + 1);
@@ -6629,6 +6813,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (id !== 0) {
         if (numKey !== null && !leadSourceNums.has(numKey)) leadSourceNums.set(numKey, id);
         else if (strKey !== null && !leadSourceStrs.has(strKey)) leadSourceStrs.set(strKey, id);
+        if (tail10NumKey !== null && tail10NumKey !== numKey && !leadSourceNums.has(tail10NumKey)) {
+          leadSourceNums.set(tail10NumKey, id);
+        }
         const label = strTable[id];
         if (label) {
           leadStatusCounts.set(label, (leadStatusCounts.get(label) ?? 0) + 1);
@@ -6642,6 +6829,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (id !== 0) {
         if (numKey !== null && !leadStatusNums.has(numKey)) leadStatusNums.set(numKey, id);
         else if (strKey !== null && !leadStatusStrs.has(strKey)) leadStatusStrs.set(strKey, id);
+        if (tail10NumKey !== null && tail10NumKey !== numKey && !leadStatusNums.has(tail10NumKey)) {
+          leadStatusNums.set(tail10NumKey, id);
+        }
         if (leadStatusColIdx !== leadSourceColIdx) {
           const label = strTable[id];
           if (label) {
@@ -6657,6 +6847,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (id !== 0) {
         if (numKey !== null && !dndStatusNums.has(numKey)) dndStatusNums.set(numKey, id);
         else if (strKey !== null && !dndStatusStrs.has(strKey)) dndStatusStrs.set(strKey, id);
+        if (tail10NumKey !== null && tail10NumKey !== numKey && !dndStatusNums.has(tail10NumKey)) {
+          dndStatusNums.set(tail10NumKey, id);
+        }
       }
     }
   };
@@ -6782,8 +6975,15 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     if (!wb.SheetNames || wb.SheetNames.length === 0) {
       throw new Error(`"${file.name}" has no worksheets.`);
     }
-    let schemaReady = false;
-    let lastSchemaError: Error | null = null;
+    interface SheetCandidate {
+      sheetIdx: number;
+      rng: XLSXTypes.Range;
+      dense: (XLSXTypes.CellObject | undefined)[][];
+      headerRowIdx: number;
+      schema: ReturnType<typeof resolveSchemaForHeaders>;
+      score: number;
+    }
+    const candidates: SheetCandidate[] = [];
     for (let s = 0; s < wb.SheetNames.length; s++) {
       const sheet = wb.Sheets[wb.SheetNames[s]];
       const ref = sheet?.['!ref'];
@@ -6792,54 +6992,116 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       const dense = getDenseRows(sheet);
       const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
 
-      let headerRowIdx = rng.s.r;
+      let bestRow: { headerRowIdx: number; schema: ReturnType<typeof resolveSchemaForHeaders>; score: number } | null = null;
       const maxHeaderProbe = Math.min(rng.e.r, rng.s.r + 10);
-      let sheetHeaders: string[] = [];
       for (let hr = rng.s.r; hr <= maxHeaderProbe; hr++) {
         const candidateRow = dense[hr] ?? [];
         const candidateHeaders: string[] = new Array(colCount);
         for (let c = 0; c < colCount; c++) {
           candidateHeaders[c] = cellToRawString(candidateRow[rng.s.c + c]);
         }
-        if (hr === rng.s.r) sheetHeaders = candidateHeaders;
-        if (findOrderedMsisdnColumn(candidateHeaders) >= 0) {
-          headerRowIdx = hr;
-          sheetHeaders = candidateHeaders;
-          break;
+        const schema = resolveSchemaForHeaders(candidateHeaders);
+        if (schema.msisdnColIdx < 0) continue;
+        let score = 1;
+        if (role === 'mainCohort') {
+          if (schema.orderCountColIdx >= 0) score += 10;
+          if (schema.tsOrderColIdx >= 0) score += 10;
+          if (schema.statusDetailsColIdx >= 0) score += 5;
+        } else if (role === 'allCityCold') {
+          if (schema.leadSourceColIdx >= 0) score += 10;
+          if (schema.leadStatusColIdx >= 0) score += 5;
+        } else {
+          if (schema.tsOrderColIdx >= 0) score += 10;
+        }
+        if (schema.dndStatusColIdx >= 0) score += 1;
+        if (!bestRow || score > bestRow.score) {
+          bestRow = { headerRowIdx: hr, schema, score };
+        }
+        if (score >= 21) break;
+      }
+      if (bestRow) {
+        candidates.push({
+          sheetIdx: s,
+          rng,
+          dense,
+          headerRowIdx: bestRow.headerRowIdx,
+          schema: bestRow.schema,
+          score: bestRow.score,
+        });
+      }
+    }
+
+    if (candidates.length === 0) {
+      const firstSheet = wb.Sheets[wb.SheetNames[0]];
+      const firstRef = firstSheet?.['!ref'];
+      if (firstRef) {
+        const rng = XLSX.utils.decode_range(firstRef);
+        const dense = getDenseRows(firstSheet);
+        const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+        const firstHeaders = new Array<string>(colCount);
+        for (let c = 0; c < colCount; c++) {
+          firstHeaders[c] = cellToRawString(dense[rng.s.r]?.[rng.s.c + c]);
+        }
+        setupSchema(firstHeaders); // throws descriptive missing-MSISDN error
+      }
+      throw new Error(`"${file.name}" contains no readable data.`);
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.sheetIdx - b.sheetIdx);
+    const primary = candidates[0];
+    setupSchema(primary.schema.headers);
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const cand = candidates[ci];
+      // Apply this sheet's own column mapping so multi-tab workbooks never misalign columns
+      const sSchema = cand.schema;
+      msisdnColIdx = sSchema.msisdnColIdx;
+      orderCountColIdx = sSchema.orderCountColIdx;
+      tsOrderColIdx = sSchema.tsOrderColIdx;
+      statusDetailsColIdx = sSchema.statusDetailsColIdx;
+      leadSourceColIdx = sSchema.leadSourceColIdx;
+      leadStatusColIdx = sSchema.leadStatusColIdx;
+      dndStatusColIdx = sSchema.dndStatusColIdx;
+      if (ci > 0) {
+        // Record any newly seen key headers on secondary tabs if primary lacked them
+        if (!orderCountHeader && orderCountColIdx >= 0 && role !== 'ordered') {
+          orderCountHeader = sSchema.headers[orderCountColIdx];
+        }
+        if (!tsOrderHeader && tsOrderColIdx >= 0) {
+          tsOrderHeader = sSchema.headers[tsOrderColIdx];
+        }
+        if (!statusDetailsHeader && statusDetailsColIdx >= 0) {
+          statusDetailsHeader = sSchema.headers[statusDetailsColIdx];
+        }
+        if (!leadSourceHeader && leadSourceColIdx >= 0) {
+          leadSourceHeader = sSchema.headers[leadSourceColIdx];
         }
       }
 
-      if (!schemaReady) {
-        try {
-          setupSchema(sheetHeaders);
-          schemaReady = true;
-        } catch (err) {
-          lastSchemaError = err instanceof Error ? err : new Error(String(err));
-          continue;
-        }
-      } else {
-        const nextMsisdnIdx = findOrderedMsisdnColumn(sheetHeaders);
-        if (nextMsisdnIdx !== msisdnColIdx || colCount !== headers.length) continue;
-      }
-
+      const { rng, dense, headerRowIdx } = cand;
       for (let r = headerRowIdx + 1; r <= rng.e.r; r++) {
         const sRow = dense[r];
         if (!sRow) continue;
-        insertRow(cellToMsisdnString(sRow[rng.s.c + msisdnColIdx]), (c) =>
-          cellToRawString(sRow[rng.s.c + c]).trim()
+        insertRow(
+          cellToMsisdnString(sRow[rng.s.c + msisdnColIdx]),
+          (c) => cellToRawString(sRow[rng.s.c + c]).trim(),
+          (c) => cellToNullableNumber(sRow[rng.s.c + c])
         );
       }
       self.postMessage({
         type: 'REFERENCE_FILE_PROGRESS',
         role,
-        percent: Math.min(98, Math.round(((s + 1) / wb.SheetNames.length) * 95)),
+        percent: Math.min(98, Math.round(((ci + 1) / candidates.length) * 95)),
         rowsLoaded: totalRows,
       });
     }
-    if (!schemaReady) {
-      if (lastSchemaError) throw lastSchemaError;
-      throw new Error(`"${file.name}" contains no readable data.`);
-    }
+    // Restore primary schema flags for refObj metadata
+    headers = primary.schema.headers;
+    msisdnColIdx = primary.schema.msisdnColIdx;
+    orderCountColIdx = orderCountHeader ? primary.schema.orderCountColIdx >= 0 ? primary.schema.orderCountColIdx : 0 : -1;
+    tsOrderColIdx = tsOrderHeader ? primary.schema.tsOrderColIdx >= 0 ? primary.schema.tsOrderColIdx : 0 : -1;
+    statusDetailsColIdx = statusDetailsHeader ? primary.schema.statusDetailsColIdx >= 0 ? primary.schema.statusDetailsColIdx : 0 : -1;
+    leadSourceColIdx = leadSourceHeader ? primary.schema.leadSourceColIdx >= 0 ? primary.schema.leadSourceColIdx : 0 : -1;
   }
 
   const refObj: ReferenceFileLookup = {
@@ -6854,25 +7116,31 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     strToId,
     seenNums,
     seenStrs,
-    hasOrderCountCol: orderCountColIdx >= 0 && role !== 'ordered',
+    hasOrderCountCol: (orderCountColIdx >= 0 || orderCountNums.size > 0 || orderCountStrs.size > 0) && role !== 'ordered',
     orderCountNums,
     orderCountStrs,
-    hasTsOrderCol: tsOrderColIdx >= 0 || role === 'ordered',
+    hasTsOrderCol: tsOrderColIdx >= 0 || tsOrderNums.size > 0 || tsOrderStrs.size > 0 || role === 'ordered',
     tsOrderNums,
     tsOrderStrs,
-    hasStatusDetailsCol: statusDetailsColIdx >= 0,
+    hasStatusDetailsCol: statusDetailsColIdx >= 0 || statusDetailsNums.size > 0 || statusDetailsStrs.size > 0,
     statusDetailsNums,
     statusDetailsStrs,
-    hasLeadStatusCol: leadStatusColIdx >= 0,
+    hasLeadStatusCol: leadStatusColIdx >= 0 || leadStatusNums.size > 0 || leadStatusStrs.size > 0,
     leadStatusNums,
     leadStatusStrs,
-    hasLeadSourceCol: leadSourceColIdx >= 0,
+    hasLeadSourceCol: leadSourceColIdx >= 0 || leadSourceNums.size > 0 || leadSourceStrs.size > 0,
     leadSourceNums,
     leadSourceStrs,
-    hasDndStatusCol: dndStatusColIdx >= 0,
+    hasDndStatusCol: dndStatusColIdx >= 0 || dndStatusNums.size > 0 || dndStatusStrs.size > 0,
     dndStatusNums,
     dndStatusStrs,
     leadStatusCounts,
+    orderCountHeader,
+    tsOrderHeader,
+    statusDetailsHeader,
+    leadSourceHeader,
+    orderCountNonNullCount,
+    tsOrderNonNullCount,
   };
 
   referenceLookups[role] = refObj;

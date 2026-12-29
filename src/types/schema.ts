@@ -231,6 +231,12 @@ export interface OrderedCustomerRefMeta {
   role?: 'ordered' | 'mainCohort' | 'allCityCold';
   detectedColumns?: string[];
   uniqueLeadStatuses?: number;
+  orderCountHeader?: string;
+  tsOrderHeader?: string;
+  statusDetailsHeader?: string;
+  leadSourceHeader?: string;
+  orderCountNonNullCount?: number;
+  tsOrderNonNullCount?: number;
 }
 
 export interface ReferenceFilesMetaMap {

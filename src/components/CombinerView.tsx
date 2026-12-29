@@ -50,7 +50,7 @@ import {
   type CategoryFilterKey,
   type LeadSourceFilterKey,
   type ReferenceFileRole,
-} from '../utils/leadStatusMapping';
+} from '../utils/customerMappingConstants';
 import {
   extractDateOnly,
   extractHourFromDateTime,
@@ -432,7 +432,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [cmCategoryFilter, setCmCategoryFilter] = useState<CategoryFilterKey>('all');
   const [cmLeadSourceFilter, setCmLeadSourceFilter] = useState<LeadSourceFilterKey>('all');
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
-  const [cmFileName, setCmFileName] = useState('customer_mapping_data.csv');
+  const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status.csv');
   const [cmIncludeBom, setCmIncludeBom] = useState(true);
 
   const isInspecting = files.some((f) => f.status === 'queued' || f.status === 'reading');
@@ -694,7 +694,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const handleCmFormatChange = (next: ExportFormat) => {
     setCmFormat(next);
-    const base = cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'customer_mapping_data';
+    const base =
+      cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Wise Customer Status';
     setCmFileName(`${base}.${next}`);
   };
 
@@ -2243,14 +2244,27 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             </span>
                           </div>
                         ) : meta ? (
-                          <div className="truncate font-mono text-[10px] text-[#475569] tabular-nums" title={extraFolderPaths?.[slot.role] || meta.fileName}>
-                            <span className="text-[#15803d] font-semibold">{meta.fileName}</span>
-                            {' · '}
-                            {meta.uniqueMsisdns.toLocaleString()} MSISDNs
-                            {slot.matched !== undefined && (
-                              <span className="text-[#0369a1] font-semibold">
-                                {' · '}Match {slot.matched.toLocaleString()}
-                              </span>
+                          <div className="space-y-0.5">
+                            <div className="truncate font-mono text-[10px] text-[#475569] tabular-nums" title={extraFolderPaths?.[slot.role] || meta.fileName}>
+                              <span className="text-[#15803d] font-semibold">{meta.fileName}</span>
+                              {' · '}
+                              {meta.uniqueMsisdns.toLocaleString()} MSISDNs
+                              {slot.matched !== undefined && (
+                                <span className="text-[#0369a1] font-semibold">
+                                  {' · '}Match {slot.matched.toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                            {slot.role === 'mainCohort' && (
+                              <div className="truncate font-mono text-[9.5px] tabular-nums">
+                                <span className={meta.orderCountHeader ? 'text-[#15803d]' : 'text-[#b45309] font-semibold'}>
+                                  Order_Count ← {meta.orderCountHeader ? `${meta.orderCountHeader} (${(meta.orderCountNonNullCount ?? 0).toLocaleString()})` : 'Not found'}
+                                </span>
+                                {' · '}
+                                <span className={meta.tsOrderHeader ? 'text-[#15803d]' : 'text-[#b45309] font-semibold'}>
+                                  TS_Order ← {meta.tsOrderHeader ? `${meta.tsOrderHeader} (${(meta.tsOrderNonNullCount ?? 0).toLocaleString()})` : 'Not found'}
+                                </span>
+                              </div>
                             )}
                           </div>
                         ) : (
@@ -3051,41 +3065,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             </div>
           )}
 
-          {isExportingCustomerMapping && customerMappingExportProgress && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3.5 py-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-                <div className="flex items-center gap-2 font-semibold text-[#0f172a] min-w-0">
-                  <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
-                  <span className="truncate">{customerMappingExportProgress.phase}</span>
-                </div>
-                <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
-                  {customerMappingExportProgress.totalRows !== undefined && (
-                    <span className="text-[#475569]">
-                      {(customerMappingExportProgress.rowsDone ?? 0).toLocaleString()} /{' '}
-                      {customerMappingExportProgress.totalRows.toLocaleString()} rows
-                    </span>
-                  )}
-                  <LiveElapsedTimer startedAt={customerMappingExportProgress.startedAt} />
-                  <span className="font-bold text-[#15803d] text-sm">
-                    {customerMappingExportProgress.percent}%
-                  </span>
-                </div>
-              </div>
-              <div className="h-2 w-full rounded-full bg-[#dcfce7] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
-                  style={{
-                    width: `${Math.min(100, Math.max(3, customerMappingExportProgress.percent))}%`,
-                  }}
-                />
-              </div>
-            </div>
-          )}
-
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center p-0.5 rounded-lg bg-[#f1f5f9] border border-[#e2e8f0]">
@@ -3121,7 +3100,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 disabled={isExportingCustomerMapping}
                 value={cmFileName}
                 onChange={(e) => setCmFileName(e.target.value)}
-                placeholder="customer_mapping_data.csv"
+                placeholder={`Shift Wise Customer Status.${cmFormat}`}
                 className="w-56 sm:w-64 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-3 py-1.5 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
               />
 
@@ -3160,7 +3139,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   onClick={() =>
                     onExportCustomerMapping({
                       format: cmFormat,
-                      fileName: cmFileName.trim() || `customer_mapping_data.${cmFormat}`,
+                      fileName: cmFileName.trim() || `Shift Wise Customer Status.${cmFormat}`,
                       includeBom: cmIncludeBom,
                       sortBy: cmSortBy,
                       sortDir: cmSortDir,
@@ -3185,7 +3164,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 }
                 onClick={() => {
                   const base =
-                    cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'customer_mapping_data';
+                    cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() ||
+                    'Shift Wise Customer Status';
                   const targetName =
                     cmIsSliceActive && cmFilterFileSuffix
                       ? `${base}_${cmFilterFileSuffix}.${cmFormat}`
@@ -3246,41 +3226,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               <span>
                 Excel splits automatically every 1M rows. Use CSV for direct-to-disk streaming.
               </span>
-            </div>
-          )}
-
-          {isCombining && combineProgress && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3.5 py-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-                <div className="flex items-center gap-2 font-semibold text-[#0f172a] min-w-0">
-                  <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
-                  <span className="truncate">{combineProgress.phase}</span>
-                </div>
-                <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
-                  <span className="text-[#64748b]">
-                    Files: {combineProgress.fileIndex}/{combineProgress.totalFiles}
-                  </span>
-                  <span className="text-[#475569]">
-                    {combineProgress.rowsCombined.toLocaleString()} rows
-                  </span>
-                  <LiveElapsedTimer startedAt={combineProgress.startedAt} />
-                  <span className="font-bold text-[#15803d] text-sm">
-                    {combineProgress.percent}%
-                  </span>
-                </div>
-              </div>
-              <div className="h-2 w-full rounded-full bg-[#dcfce7] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
-                  style={{
-                    width: `${Math.min(100, Math.max(3, combineProgress.percent))}%`,
-                  }}
-                />
-              </div>
             </div>
           )}
 
