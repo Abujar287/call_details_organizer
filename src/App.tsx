@@ -1088,14 +1088,13 @@ export default function App() {
     const warmup = () => {
       prefetchOrganizerChunks();
       prefetchCombinerChunks();
-      ensureWorker();
     };
     let idleId: number | undefined;
     let timerId: number | undefined;
     if (typeof idleWin.requestIdleCallback === 'function') {
-      idleId = idleWin.requestIdleCallback(warmup, { timeout: 600 });
+      idleId = idleWin.requestIdleCallback(warmup, { timeout: 1500 });
     } else {
-      timerId = window.setTimeout(warmup, 120);
+      timerId = window.setTimeout(warmup, 250);
     }
     return () => {
       if (idleId !== undefined && typeof idleWin.cancelIdleCallback === 'function') {
