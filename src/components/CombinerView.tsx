@@ -22,30 +22,37 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Tag,
   Trash2,
   Unlock,
   Upload,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
   CUSTOMER_MAPPING_HEADERS,
   ColumnConfig,
+  CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
   CombinerPreviewRow,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
   ErrorFileSummary,
+  ErrorHandlingStrategy,
   ExportFormat,
   OrderedCustomerRefMeta,
   ReferenceFilesMetaMap,
   RowOverrideMap,
+  TypeErrorFixStrategy,
 } from '../types/schema';
+import { SchemaPanel } from './SchemaPanel';
 import {
   CATEGORY_OPTIONS,
   LEAD_SOURCE_FILTER_OPTIONS,
@@ -164,7 +171,7 @@ interface CombinerViewProps {
   errorScanProgress: ErrorScanProgressState | null;
   errorScanDurationMs?: number | null;
   errorFileSummaries?: ErrorFileSummary[];
-  onScanErrors: () => void;
+  onScanErrors: (overrideAutoFix?: CombinedAutoFixOptions) => void;
   overrides: RowOverrideMap;
   onUpdateCellOverride: (rowKey: string, colIndex: number, value: string) => void;
   onBulkUpdateOverrides: (
@@ -173,6 +180,17 @@ interface CombinerViewProps {
   onClearOverrides: () => void;
   wrapupMappedCount?: number;
   onOpenWrapupMapping?: () => void;
+  // Post-combine unified column formatting & all-files auto-fix
+  combinerColumns?: ColumnConfig[];
+  combinerSelectedColId?: string | null;
+  onSelectCombinerColumn?: (colId: string | null) => void;
+  onUpdateCombinerColumn?: (colId: string, patch: Partial<ColumnConfig>) => void;
+  onAutoDetectCombinerColumns?: () => void;
+  onSetAllCombinerColumnsText?: () => void;
+  globalErrorHandling?: ErrorHandlingStrategy;
+  onChangeGlobalErrorHandling?: (strategy: ErrorHandlingStrategy) => void;
+  autoFix?: CombinedAutoFixOptions;
+  onChangeAutoFix?: (next: CombinedAutoFixOptions) => void;
   // Streaming File & Combined Preview
   previewData: CombinerPreviewState;
   isLoadingPreview: boolean;
@@ -371,6 +389,20 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onClearOverrides,
   wrapupMappedCount = 0,
   onOpenWrapupMapping,
+  combinerColumns = [],
+  combinerSelectedColId = null,
+  onSelectCombinerColumn,
+  onUpdateCombinerColumn,
+  onAutoDetectCombinerColumns,
+  onSetAllCombinerColumnsText,
+  globalErrorHandling = 'keep',
+  onChangeGlobalErrorHandling,
+  autoFix = {
+    fixDateFromUniversal: false,
+    fixHourFromUniversal: false,
+    fixTypeErrors: 'none',
+  },
+  onChangeAutoFix,
   previewData,
   isLoadingPreview,
   combinePreviewProgress = null,
@@ -433,6 +465,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   // Preview state (shared pagination controls for File Preview and Combined Preview)
   const [selectedFileId, setSelectedFileId] = useState<string | undefined>(undefined);
   const [showSchemaDetails, setShowSchemaDetails] = useState(true);
+  const [showCombinerSchemaPanel, setShowCombinerSchemaPanel] = useState(true);
   const [previewPage, setPreviewPage] = useState(1);
   const [previewPageSize, setPreviewPageSize] = useState<50 | 100>(50);
   const [previewSearch, setPreviewSearch] = useState('');
@@ -547,6 +580,23 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     [files]
   );
 
+  const combinerColumnsSig = useMemo(
+    () =>
+      combinerColumns
+        .map(
+          (c) =>
+            `${c.id}:${c.type}:${c.decimalPlaces ?? ''}:${c.dateFormat ?? ''}:${c.customDateFormat ?? ''}:${c.durationFormat ?? ''}:${c.errorHandling ?? ''}`
+        )
+        .join('|'),
+    [combinerColumns]
+  );
+
+  const autoFixSig = useMemo(
+    () =>
+      `${autoFix.fixDateFromUniversal ? 1 : 0}:${autoFix.fixHourFromUniversal ? 1 : 0}:${autoFix.fixTypeErrors}`,
+    [autoFix]
+  );
+
   useEffect(() => {
     if (subTab !== 'filePreview' && subTab !== 'combinedPreview') return;
     if (subTab === 'filePreview' && activeRefRolePreview) {
@@ -587,6 +637,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     applyRules,
     overrideCount,
     wrapupMappedCount,
+    combinerColumnsSig,
+    globalErrorHandling,
+    autoFixSig,
     onRequestPreview,
     files.length,
   ]);
@@ -1409,7 +1462,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             </button>
           )}
 
-          {files.length > 0 && (
+          {(files.length > 0 ||
+            Boolean(
+              effectiveRefsObj.ordered ||
+                effectiveRefsObj.mainCohort ||
+                effectiveRefsObj.allCityCold
+            )) && (
             <button
               type="button"
               disabled={isCombining || isScanningErrors}
@@ -1419,10 +1477,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 setSelectedErrorFileId('all');
                 setSubTab('files');
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              title="Reset tab & remove all uploaded and extra reference files"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear All
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset</span>
             </button>
           )}
         </div>
@@ -2166,6 +2225,21 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           : `${formatSummary.mismatchedCount} mismatch`}
                       </span>
                     )}
+                    {combinerColumns.length > 0 && onUpdateCombinerColumn && (
+                      <button
+                        type="button"
+                        onClick={() => setShowCombinerSchemaPanel((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                          showCombinerSchemaPanel
+                            ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                            : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f8fafc]'
+                        }`}
+                        title="Customize column formatting rules before downloading"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                        <span>Format Columns ({combinerColumns.length})</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -2395,91 +2469,140 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
-            {/* Streaming Paginated Preview Data Grid */}
-            <div className="flex-1 w-full overflow-auto bg-white">
-              {previewData.rows.length === 0 && !isLoadingPreview ? (
-                <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
-                  {debouncedSearch
-                    ? 'No matching rows found.'
-                    : isInspecting
-                      ? 'Indexing files…'
-                      : 'No rows to display.'}
-                </div>
-              ) : (
-                <table className="w-max min-w-full border-collapse text-left text-xs">
-                  <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
-                    <tr>
-                      <th className="sticky left-0 z-30 w-16 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
-                        #
-                      </th>
-                      {subTab === 'combinedPreview' && (
-                        <th className="sticky left-16 z-30 w-52 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap">
-                          Source File
+            {/* Streaming Paginated Preview Data Grid (+ Live Post-Combine Column Formatter) */}
+            <div className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden bg-white">
+              {subTab === 'combinedPreview' &&
+                showCombinerSchemaPanel &&
+                combinerColumns.length > 0 &&
+                onUpdateCombinerColumn &&
+                onAutoDetectCombinerColumns &&
+                onSetAllCombinerColumnsText &&
+                onSelectCombinerColumn && (
+                  <div className="w-full lg:w-[370px] xl:w-[410px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] max-h-[45%] lg:max-h-full flex flex-col min-h-0 overflow-hidden">
+                    <SchemaPanel
+                      columns={combinerColumns}
+                      selectedColumnId={combinerSelectedColId}
+                      wrapupMappedCount={wrapupMappedCount}
+                      onOpenWrapupMapping={onOpenWrapupMapping}
+                      onSelectColumn={(colId) => onSelectCombinerColumn(colId)}
+                      onUpdateColumn={onUpdateCombinerColumn}
+                      onAutoDetectAll={onAutoDetectCombinerColumns}
+                      onSetAllToText={onSetAllCombinerColumnsText}
+                      title="Combined Column Formatting"
+                      globalErrorHandling={globalErrorHandling}
+                      onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
+                      showColumnErrorHandling
+                      onClose={() => setShowCombinerSchemaPanel(false)}
+                    />
+                  </div>
+                )}
+
+              <div className="flex-1 min-w-0 min-h-0 overflow-auto bg-white">
+                {previewData.rows.length === 0 && !isLoadingPreview ? (
+                  <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
+                    {debouncedSearch
+                      ? 'No matching rows found.'
+                      : isInspecting
+                        ? 'Indexing files…'
+                        : 'No rows to display.'}
+                  </div>
+                ) : (
+                  <table className="w-max min-w-full border-collapse text-left text-xs">
+                    <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
+                      <tr>
+                        <th className="sticky left-0 z-30 w-16 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
+                          #
                         </th>
-                      )}
-                      {previewData.headers.map((h, colIdx) => (
-                        <th
-                          key={`${h}-${colIdx}`}
-                          className="border-r border-[#e2e8f0] px-2.5 py-2 font-semibold whitespace-nowrap"
-                        >
-                          {h}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#f1f5f9]">
-                    {previewData.rows.map((row) => (
-                      <tr
-                        key={`${row.fileId}:${row.rowIndex}:${row.globalIndex}`}
-                        className="hover:bg-[#f8fafc]"
-                      >
-                        <td className="sticky left-0 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
-                          {(row.globalIndex + 1).toLocaleString()}
-                        </td>
                         {subTab === 'combinedPreview' && (
-                          <td className="sticky left-16 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2">
-                            <div className="flex items-center gap-2 max-w-[200px]">
-                              <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
-                                #{row.fileOrder}
-                              </span>
-                              <span className="truncate font-medium text-[#0f172a]" title={row.fileName}>
-                                {row.fileName}
-                              </span>
-                            </div>
-                          </td>
+                          <th className="sticky left-16 z-30 w-52 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap">
+                            Source File
+                          </th>
                         )}
-                        {row.cells.map((cell, cIdx) => {
-                          const isErr = cell.status === 'error';
-                          const isAutoFixed = Boolean(cell.autoFixedFrom);
+                        {previewData.headers.map((h, colIdx) => {
+                          const matchedCol =
+                            subTab === 'combinedPreview' ? combinerColumns[colIdx] : undefined;
+                          const isSelectedCol =
+                            matchedCol && combinerSelectedColId === matchedCol.id;
                           return (
-                            <td
-                              key={cIdx}
+                            <th
+                              key={`${h}-${colIdx}`}
+                              onClick={() => {
+                                if (subTab === 'combinedPreview' && matchedCol) {
+                                  setShowCombinerSchemaPanel(true);
+                                  onSelectCombinerColumn?.(matchedCol.id);
+                                }
+                              }}
                               title={
-                                isErr
-                                  ? cell.errorReason
-                                  : isAutoFixed
-                                    ? `Auto-updated from: ${cell.autoFixedFrom}`
-                                    : undefined
+                                subTab === 'combinedPreview' && matchedCol
+                                  ? `Click to format column "${h}" (${matchedCol.type})`
+                                  : h
                               }
-                              className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
-                                isErr
-                                  ? 'bg-[#fef3c7] text-[#92400e] font-semibold'
-                                  : isAutoFixed
-                                    ? 'bg-[#ecfdf5] text-[#15803d]'
-                                    : cell.display === ''
-                                      ? 'text-[#cbd5e1]'
-                                      : 'text-[#0f172a]'
-                              }`}
+                              className={`border-r border-[#e2e8f0] px-2.5 py-2 font-semibold whitespace-nowrap ${
+                                subTab === 'combinedPreview' && matchedCol
+                                  ? 'cursor-pointer hover:bg-[#ecfdf5] transition-colors'
+                                  : ''
+                              } ${isSelectedCol ? 'bg-[#ecfdf5] text-[#15803d]' : ''}`}
                             >
-                              {cell.display === '' ? '—' : cell.display}
-                            </td>
+                              {h}
+                            </th>
                           );
                         })}
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+                    </thead>
+                    <tbody className="divide-y divide-[#f1f5f9]">
+                      {previewData.rows.map((row) => (
+                        <tr
+                          key={`${row.fileId}:${row.rowIndex}:${row.globalIndex}`}
+                          className="hover:bg-[#f8fafc]"
+                        >
+                          <td className="sticky left-0 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                            {(row.globalIndex + 1).toLocaleString()}
+                          </td>
+                          {subTab === 'combinedPreview' && (
+                            <td className="sticky left-16 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2">
+                              <div className="flex items-center gap-2 max-w-[200px]">
+                                <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
+                                  #{row.fileOrder}
+                                </span>
+                                <span className="truncate font-medium text-[#0f172a]" title={row.fileName}>
+                                  {row.fileName}
+                                </span>
+                              </div>
+                            </td>
+                          )}
+                          {row.cells.map((cell, cIdx) => {
+                            const isErr = cell.status === 'error';
+                            const isAutoFixed = Boolean(cell.autoFixedFrom);
+                            return (
+                              <td
+                                key={cIdx}
+                                title={
+                                  isErr
+                                    ? cell.errorReason
+                                    : isAutoFixed
+                                      ? `Auto-updated from: ${cell.autoFixedFrom}`
+                                      : undefined
+                                }
+                                className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
+                                  isErr
+                                    ? 'bg-[#fef3c7] text-[#92400e] font-semibold'
+                                    : isAutoFixed
+                                      ? 'bg-[#ecfdf5] text-[#15803d]'
+                                      : cell.display === ''
+                                        ? 'text-[#cbd5e1]'
+                                        : 'text-[#0f172a]'
+                                }`}
+                              >
+                                {cell.display === '' ? '—' : cell.display}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
           </div>
         ) : subTab === 'customerMapping' ? (
@@ -3248,7 +3371,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <button
                   type="button"
                   disabled={files.length === 0 || isScanningErrors || isInspecting}
-                  onClick={onScanErrors}
+                  onClick={() => onScanErrors()}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${isScanningErrors ? 'animate-spin' : ''}`} />
@@ -3333,6 +3456,111 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
               </div>
             </div>
+
+            {files.length > 0 && onChangeAutoFix && (
+              <div className="w-full flex flex-wrap items-center justify-between gap-2.5 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isScanningErrors || isInspecting || isCombining}
+                    onClick={() => {
+                      const next: CombinedAutoFixOptions = {
+                        fixDateFromUniversal: true,
+                        fixHourFromUniversal: true,
+                        fixTypeErrors: autoFix.fixTypeErrors === 'zero' ? 'zero' : 'null',
+                      };
+                      onChangeAutoFix(next);
+                      onScanErrors(next);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white disabled:opacity-50 cursor-pointer whitespace-nowrap shadow-xs transition-colors"
+                    title="Auto-fix date mismatches, hour mismatches, and format errors across 100% of rows in all uploaded files"
+                  >
+                    <Wrench className="h-3.5 w-3.5" />
+                    <span>Fix All Errors (All Files)</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white px-2.5 py-1 text-xs font-medium text-[#0f172a] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={isScanningErrors || isCombining}
+                      checked={autoFix.fixDateFromUniversal}
+                      onChange={(e) => {
+                        const next: CombinedAutoFixOptions = {
+                          ...autoFix,
+                          fixDateFromUniversal: e.target.checked,
+                        };
+                        onChangeAutoFix(next);
+                        if (hasScannedErrors) onScanErrors(next);
+                      }}
+                      className="h-3.5 w-3.5 accent-[#15803d]"
+                    />
+                    <span>Sync Date from Universal</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white px-2.5 py-1 text-xs font-medium text-[#0f172a] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={isScanningErrors || isCombining}
+                      checked={autoFix.fixHourFromUniversal}
+                      onChange={(e) => {
+                        const next: CombinedAutoFixOptions = {
+                          ...autoFix,
+                          fixHourFromUniversal: e.target.checked,
+                        };
+                        onChangeAutoFix(next);
+                        if (hasScannedErrors) onScanErrors(next);
+                      }}
+                      className="h-3.5 w-3.5 accent-[#15803d]"
+                    />
+                    <span>Sync Hour from Universal</span>
+                  </label>
+
+                  <div className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs">
+                    <span className="text-[#64748b] font-medium">Format Errors:</span>
+                    <select
+                      aria-label="Global format error fix strategy"
+                      disabled={isScanningErrors || isCombining}
+                      value={autoFix.fixTypeErrors}
+                      onChange={(e) => {
+                        const next: CombinedAutoFixOptions = {
+                          ...autoFix,
+                          fixTypeErrors: e.target.value as TypeErrorFixStrategy,
+                        };
+                        onChangeAutoFix(next);
+                        if (hasScannedErrors) onScanErrors(next);
+                      }}
+                      className="bg-transparent font-semibold text-[#0f172a] focus:outline-none cursor-pointer"
+                    >
+                      <option value="none">Keep Flagged</option>
+                      <option value="null">Auto-fix to null</option>
+                      <option value="zero">Auto-fix to 0</option>
+                    </select>
+                  </div>
+                </div>
+
+                {(autoFix.fixDateFromUniversal ||
+                  autoFix.fixHourFromUniversal ||
+                  autoFix.fixTypeErrors !== 'none') && (
+                  <button
+                    type="button"
+                    disabled={isScanningErrors || isCombining}
+                    onClick={() => {
+                      const next: CombinedAutoFixOptions = {
+                        fixDateFromUniversal: false,
+                        fixHourFromUniversal: false,
+                        fixTypeErrors: 'none',
+                      };
+                      onChangeAutoFix(next);
+                      if (hasScannedErrors) onScanErrors(next);
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#64748b] hover:text-[#dc2626] underline cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Auto-Fix
+                  </button>
+                )}
+              </div>
+            )}
 
             {isScanningErrors && errorScanProgress && (
               <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
@@ -3444,7 +3672,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </p>
                   <button
                     type="button"
-                    onClick={onScanErrors}
+                    onClick={() => onScanErrors()}
                     className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
                   >
                     Scan Errors

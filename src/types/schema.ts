@@ -315,6 +315,14 @@ export type RowOverrideMap = Record<string, Record<number, string>>;
 
 export type WrapupMapping = Record<string, string>;
 
+export type TypeErrorFixStrategy = 'none' | 'null' | 'zero';
+
+export interface CombinedAutoFixOptions {
+  fixDateFromUniversal: boolean;
+  fixHourFromUniversal: boolean;
+  fixTypeErrors: TypeErrorFixStrategy;
+}
+
 export interface UniqueWrapupItem {
   value: string;
   count: number;

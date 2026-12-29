@@ -8,6 +8,7 @@ import {
   DURATION_FORMAT_OPTIONS,
   DateOutputFormat,
   DurationOutputFormat,
+  ErrorHandlingStrategy,
 } from '../types/schema';
 import { normalizeHeaderKey } from '../utils/formatters';
 
@@ -22,6 +23,11 @@ interface SchemaPanelProps {
   onMapColumnSource?: (colId: string, sourceIndex: number) => void;
   onAutoDetectAll: () => void;
   onSetAllToText: () => void;
+  title?: string;
+  globalErrorHandling?: ErrorHandlingStrategy;
+  onChangeGlobalErrorHandling?: (strategy: ErrorHandlingStrategy) => void;
+  showColumnErrorHandling?: boolean;
+  onClose?: () => void;
 }
 
 const COLUMN_TYPE_OPTIONS: ColumnType[] = [
@@ -47,6 +53,11 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
   onMapColumnSource,
   onAutoDetectAll,
   onSetAllToText,
+  title,
+  globalErrorHandling,
+  onChangeGlobalErrorHandling,
+  showColumnErrorHandling = false,
+  onClose,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -99,6 +110,24 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
 
   return (
     <aside className="flex flex-col w-full lg:w-[440px] xl:w-[470px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[45vh] lg:max-h-none">
+      {(title || onClose) && (
+        <div className="px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between gap-2 shrink-0">
+          <span className="text-xs font-semibold text-[#0f172a]">
+            {title || 'Column Formatting'}
+          </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Hide column formatting panel"
+              className="rounded p-1 text-[#64748b] hover:bg-[#e2e8f0] hover:text-[#0f172a] transition-colors cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Compact Search & Bulk Actions */}
       <div className="px-3 py-2 border-b border-[#e2e8f0] flex items-center gap-2 shrink-0">
         <div className="relative flex-1 min-w-0">
@@ -142,6 +171,22 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
         </button>
       </div>
 
+      {globalErrorHandling && onChangeGlobalErrorHandling && (
+        <div className="px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between gap-2 text-[11px] shrink-0">
+          <span className="font-medium text-[#475569]">Default error handling</span>
+          <select
+            aria-label="Default error handling"
+            value={globalErrorHandling}
+            onChange={(e) => onChangeGlobalErrorHandling(e.target.value as ErrorHandlingStrategy)}
+            className="rounded border border-[#cbd5e1] bg-white px-2 py-0.5 text-[11px] font-medium text-[#0f172a] focus:border-[#15803d] focus:outline-none cursor-pointer"
+          >
+            <option value="keep">Keep original (highlight)</option>
+            <option value="null">Convert errors to null</option>
+            <option value="zero">Convert errors to 0</option>
+          </select>
+        </div>
+      )}
+
       {/* Header Row */}
       <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] text-[11px] font-semibold text-[#475569] shrink-0">
         <span className="w-[126px] shrink-0">
@@ -155,8 +200,8 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
             </span>
           )}
         </span>
-        <span className="flex-1 min-w-0">Select Option</span>
-        <span className="shrink-0">Format</span>
+        {sourceHeaders.length > 0 && <span className="flex-1 min-w-0">Select Option</span>}
+        <span className={sourceHeaders.length > 0 ? 'shrink-0' : 'flex-1 text-right'}>Format</span>
       </div>
 
       {/* Single-Row Column | Source Selector | Format Controls */}
@@ -201,7 +246,9 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
               >
                 <span
                   title={isUnmatched ? `${col.name} (unmatched — select source column)` : col.name}
-                  className={`w-[126px] shrink-0 text-[12px] truncate cursor-pointer ${
+                  className={`${
+                    sourceHeaders.length > 0 ? 'w-[126px] shrink-0' : 'min-w-0 flex-1'
+                  } text-[12px] truncate cursor-pointer ${
                     isUnmatched
                       ? 'font-semibold text-[#dc2626]'
                       : isSelected
@@ -357,6 +404,26 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                         </span>
                       )}
                     </button>
+                  )}
+
+                  {showColumnErrorHandling && (
+                    <select
+                      aria-label={`Error handling for ${col.name}`}
+                      value={col.errorHandling}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) =>
+                        onUpdateColumn(col.id, {
+                          errorHandling: e.target.value as 'global' | ErrorHandlingStrategy,
+                        })
+                      }
+                      title="Per-column error handling rule"
+                      className="w-[66px] rounded border border-[#cbd5e1] bg-white px-1 py-1 text-[10.5px] text-[#475569] focus:border-[#15803d] focus:outline-none cursor-pointer"
+                    >
+                      <option value="global">Global</option>
+                      <option value="keep">Keep</option>
+                      <option value="null">Null</option>
+                      <option value="zero">Zero</option>
+                    </select>
                   )}
                 </div>
               </div>

@@ -51,6 +51,18 @@ export default defineConfig(() => {
                 name: 'vendor-react',
                 test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
               },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+              },
+              {
+                name: 'vendor-xlsx',
+                test: /node_modules[\\/]xlsx[\\/]/,
+              },
+              {
+                name: 'vendor-papaparse',
+                test: /node_modules[\\/]papaparse[\\/]/,
+              },
             ],
           },
         },

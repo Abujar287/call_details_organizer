@@ -1,5 +1,6 @@
 import {
   ColumnConfig,
+  CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
   ErrorFileSummary,
@@ -10,8 +11,8 @@ import {
   WrapupMapping,
 } from '../types/schema';
 import {
+  buildMergedUnifiedColumns,
   canonicalizeUnifiedHeaders,
-  createColumnsFromSamples,
   formatTimestampUtc,
   normalizeHeaderKey,
 } from './typeEngine';
@@ -241,7 +242,8 @@ async function readCsvHeadQuick(file: File): Promise<{ headers: string[]; sample
 
 async function buildUnifiedHeaderPlan(
   files: CombinerFileItem[],
-  applyRules: boolean
+  applyRules: boolean,
+  customColumns?: ColumnConfig[]
 ): Promise<{
   unifiedHeaders: string[];
   baseColumns: ColumnConfig[];
@@ -306,20 +308,13 @@ async function buildUnifiedHeaderPlan(
     });
   }
 
-  const baseColumns: ColumnConfig[] = applyRules
-    ? createColumnsFromSamples(unifiedHeaders, alignedFirstSamples, files[0]?.file.name)
-    : unifiedHeaders.map((name, index) => ({
-        id: `col-${index}`,
-        index,
-        name,
-        type: 'string',
-        inferredType: 'string',
-        decimalPlaces: 2,
-        dateFormat: 'YYYY-MM-DD',
-        customDateFormat: 'YYYY-MM-DD',
-        durationFormat: 'HH:mm:ss',
-        errorHandling: 'global',
-      }));
+  const baseColumns: ColumnConfig[] = buildMergedUnifiedColumns(
+    unifiedHeaders,
+    alignedFirstSamples,
+    files[0]?.file.name,
+    applyRules,
+    customColumns
+  );
 
   return { unifiedHeaders, baseColumns };
 }
@@ -839,6 +834,8 @@ export async function runPooledScanErrors(params: {
   files: CombinerFileItem[];
   applyRules: boolean;
   globalStrategy: ErrorHandlingStrategy;
+  customColumns?: ColumnConfig[];
+  autoFix?: CombinedAutoFixOptions;
   overrides?: RowOverrideMap;
   wrapupMap?: WrapupMapping;
   maxDisplayErrors?: number;
@@ -865,6 +862,8 @@ export async function runPooledScanErrors(params: {
     files,
     applyRules,
     globalStrategy,
+    customColumns,
+    autoFix,
     overrides,
     wrapupMap,
     maxDisplayErrors = 5_000,
@@ -897,7 +896,11 @@ export async function runPooledScanErrors(params: {
     totalFiles: files.length,
   });
 
-  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(files, applyRules);
+  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(
+    files,
+    applyRules,
+    customColumns
+  );
   if (token !== activeRunToken) {
     releasePoolWorkers(token, workers);
     return;
@@ -1009,6 +1012,7 @@ export async function runPooledScanErrors(params: {
           baseColumns,
           applyRules,
           globalStrategy,
+          autoFix,
           fileOverrides: extractFileOverrides(overrides, item.id),
           wrapupMap,
           maxDisplayErrors,
@@ -1310,6 +1314,8 @@ export async function runPooledCombineCsv(params: {
   includeBom: boolean;
   applyRules: boolean;
   globalStrategy: ErrorHandlingStrategy;
+  customColumns?: ColumnConfig[];
+  autoFix?: CombinedAutoFixOptions;
   overrides?: RowOverrideMap;
   fileHandle?: FileSystemFileHandle;
   wrapupMap?: WrapupMapping;
@@ -1337,6 +1343,8 @@ export async function runPooledCombineCsv(params: {
     includeBom,
     applyRules,
     globalStrategy,
+    customColumns,
+    autoFix,
     overrides,
     fileHandle,
     wrapupMap,
@@ -1362,7 +1370,11 @@ export async function runPooledCombineCsv(params: {
     percent: 3,
   });
 
-  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(files, applyRules);
+  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(
+    files,
+    applyRules,
+    customColumns
+  );
   if (token !== activeRunToken) {
     releasePoolWorkers(token, workers);
     return;
@@ -1589,6 +1601,7 @@ export async function runPooledCombineCsv(params: {
           baseColumns,
           applyRules,
           globalStrategy,
+          autoFix,
           fileOverrides: task.fileOverrides,
           wrapupMap,
           byteRangeStart: task.byteRangeStart,

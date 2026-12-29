@@ -4,6 +4,7 @@ import type * as XLSXTypes from 'xlsx';
 import {
   CUSTOMER_MAPPING_HEADERS,
   type ColumnConfig,
+  type CombinedAutoFixOptions,
   type CombinedErrorRow,
   type CombinerPreviewCell,
   type CombinerPreviewRow,
@@ -31,6 +32,7 @@ import {
   type ReferenceFileRole,
 } from '../utils/leadStatusMapping';
 import {
+  buildMergedUnifiedColumns,
   buildTimeRuleContext,
   canonicalizeUnifiedHeaders,
   checkRowHasErrorFast,
@@ -2231,6 +2233,7 @@ async function scanErrorsForSingleFile(params: {
   baseColumns: ColumnConfig[];
   applyRules: boolean;
   globalStrategy: ErrorHandlingStrategy;
+  autoFix?: CombinedAutoFixOptions;
   fileOverrides?: Record<number, Record<number, string>>;
   wrapupMap?: WrapupMapping;
   maxDisplayErrors: number;
@@ -2250,6 +2253,7 @@ async function scanErrorsForSingleFile(params: {
     unifiedKeyMap,
     baseColumns,
     globalStrategy,
+    autoFix,
     fileOverrides,
     wrapupMap,
     maxDisplayErrors,
@@ -2283,11 +2287,11 @@ async function scanErrorsForSingleFile(params: {
     totalRowsScanned++;
 
     // Zero-allocation fast error detector — >99% clean rows return immediately!
-    if (!checkRowHasErrorFast(row, fileCols, fileTimeCtx)) {
+    if (!checkRowHasErrorFast(row, fileCols, fileTimeCtx, autoFix)) {
       return;
     }
 
-    const ev = evaluateRow(row, fileCols, globalStrategy, fileTimeCtx, wrapupMap);
+    const ev = evaluateRow(row, fileCols, globalStrategy, fileTimeCtx, wrapupMap, autoFix);
     if (!ev.hasError) return;
 
     totalErrors++;
@@ -2534,7 +2538,9 @@ async function scanCombinedErrors(
   applyRules: boolean,
   globalStrategy: ErrorHandlingStrategy,
   overrides?: RowOverrideMap,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  customColumns?: ColumnConfig[],
+  autoFix?: CombinedAutoFixOptions
 ) {
   if (!files || files.length === 0) {
     self.postMessage({
@@ -2551,20 +2557,13 @@ async function scanCombinedErrors(
   }
 
   const { unifiedHeaders, unifiedKeyMap, firstSamples } = await buildUnifiedSchema(files);
-  const columns: ColumnConfig[] = applyRules
-    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
-    : unifiedHeaders.map((name, index) => ({
-        id: `col-${index}`,
-        index,
-        name,
-        type: 'string',
-        inferredType: 'string',
-        decimalPlaces: 2,
-        dateFormat: 'YYYY-MM-DD',
-        customDateFormat: 'YYYY-MM-DD',
-        durationFormat: 'HH:mm:ss',
-        errorHandling: 'global',
-      }));
+  const columns: ColumnConfig[] = buildMergedUnifiedColumns(
+    unifiedHeaders,
+    firstSamples,
+    files[0]?.file.name,
+    applyRules,
+    customColumns
+  );
 
   const errorRows: CombinedErrorRow[] = [];
   const fileErrorSummaries: ErrorFileSummary[] = [];
@@ -2588,6 +2587,7 @@ async function scanCombinedErrors(
         baseColumns: columns,
         applyRules,
         globalStrategy,
+        autoFix,
         fileOverrides: extractFileOverrides(overrides, fileId),
         wrapupMap,
         maxDisplayErrors: remainingSlots,
@@ -2651,7 +2651,9 @@ async function combineMultipleFiles(
   globalStrategy: ErrorHandlingStrategy,
   overrides?: RowOverrideMap,
   fileHandle?: FileSystemFileHandle,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  customColumns?: ColumnConfig[],
+  autoFix?: CombinedAutoFixOptions
 ) {
   if (!files || files.length === 0) {
     throw new Error('Please add at least one file to combine.');
@@ -2676,20 +2678,13 @@ async function combineMultipleFiles(
     throw new Error('No columns found in the selected files.');
   }
 
-  const columns: ColumnConfig[] = applyRules
-    ? createColumnsFromSamples(unifiedHeaders, firstSamples, files[0]?.file.name)
-    : unifiedHeaders.map((name, index) => ({
-        id: `col-${index}`,
-        index,
-        name,
-        type: 'string',
-        inferredType: 'string',
-        decimalPlaces: 2,
-        dateFormat: 'YYYY-MM-DD',
-        customDateFormat: 'YYYY-MM-DD',
-        durationFormat: 'HH:mm:ss',
-        errorHandling: 'global',
-      }));
+  const columns: ColumnConfig[] = buildMergedUnifiedColumns(
+    unifiedHeaders,
+    firstSamples,
+    files[0]?.file.name,
+    applyRules,
+    customColumns
+  );
 
   const totalColCount = unifiedHeaders.length;
   const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
@@ -2824,7 +2819,15 @@ async function combineMultipleFiles(
     }
     let tsMs = NaN;
     if (applyRules) {
-      evaluateRowToDisplayArray(aligned, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap);
+      evaluateRowToDisplayArray(
+        aligned,
+        fileCols,
+        globalStrategy,
+        fileTimeCtx,
+        outDisplay,
+        wrapupMap,
+        autoFix
+      );
       tsMs = extractRowTimestampMs(outDisplay, dtColIndex, dateColIndex, fileTimeCtx);
       if (!Number.isFinite(tsMs)) {
         tsMs = extractRowTimestampMs(aligned, dtColIndex, dateColIndex, fileTimeCtx);
@@ -3101,7 +3104,8 @@ async function combineMultipleFiles(
           globalStrategy,
           fm.fileTimeCtx,
           outDisplay,
-          wrapupMap
+          wrapupMap,
+          autoFix
         );
         dedupCells = outDisplay;
       } else {
@@ -3141,7 +3145,8 @@ async function combineMultipleFiles(
             aligned,
             fm.preparedExcelCols,
             fm.fileTimeCtx,
-            wrapupMap
+            wrapupMap,
+            autoFix
           );
           const rowNum = xlsxWriter.getNextRowNum();
           xlsxWriter.appendRawRow(
@@ -3780,7 +3785,8 @@ function toPreviewCells(
   applyRules: boolean,
   globalStrategy: ErrorHandlingStrategy,
   timeCtx: ReturnType<typeof buildTimeRuleContext>,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  autoFix?: CombinedAutoFixOptions
 ): { cells: CombinerPreviewCell[]; hasError: boolean } {
   if (!applyRules) {
     return {
@@ -3791,7 +3797,7 @@ function toPreviewCells(
       hasError: false,
     };
   }
-  const ev = evaluateRow(srcRow, cols, globalStrategy, timeCtx, wrapupMap);
+  const ev = evaluateRow(srcRow, cols, globalStrategy, timeCtx, wrapupMap, autoFix);
   return {
     cells: ev.cells.map((cell) => ({
       display: cell.display,
@@ -4120,6 +4126,8 @@ async function getCombinerPreviewPage(params: {
   globalStrategy: ErrorHandlingStrategy;
   overrides?: RowOverrideMap;
   wrapupMap?: WrapupMapping;
+  customColumns?: ColumnConfig[];
+  autoFix?: CombinedAutoFixOptions;
 }) {
   const {
     requestId,
@@ -4133,6 +4141,8 @@ async function getCombinerPreviewPage(params: {
     globalStrategy,
     overrides,
     wrapupMap,
+    customColumns,
+    autoFix,
   } = params;
 
   activeCombinerPreviewReqId = requestId;
@@ -4189,7 +4199,8 @@ async function getCombinerPreviewPage(params: {
           applyRules,
           globalStrategy,
           timeCtx,
-          wrapupMap
+          wrapupMap,
+          autoFix
         );
         return {
           globalIndex: item.rowIndex,
@@ -4208,6 +4219,7 @@ async function getCombinerPreviewPage(params: {
         mode: 'file',
         fileId: targetInput.id,
         headers: outHeaders,
+        columns: cols,
         rows,
         totalRows: meta.rowCount,
         totalFiltered: meta.rowCount,
@@ -4256,7 +4268,8 @@ async function getCombinerPreviewPage(params: {
             applyRules,
             globalStrategy,
             timeCtx,
-            wrapupMap
+            wrapupMap,
+            autoFix
           );
           rows.push({
             globalIndex: physIdx,
@@ -4306,7 +4319,8 @@ async function getCombinerPreviewPage(params: {
             applyRules,
             globalStrategy,
             timeCtx,
-            wrapupMap
+            wrapupMap,
+            autoFix
           );
           rows.push({
             globalIndex: curPhys,
@@ -4352,6 +4366,7 @@ async function getCombinerPreviewPage(params: {
       mode: 'file',
       fileId: targetInput.id,
       headers: outHeaders,
+      columns: cols,
       rows,
       totalRows: meta.rowCount,
       totalFiltered: matched,
@@ -4379,7 +4394,18 @@ async function getCombinerPreviewPage(params: {
     .join('|');
   const overridesSig = overrides ? JSON.stringify(overrides) : '';
   const wrapupSig = wrapupMap ? JSON.stringify(wrapupMap) : '';
-  const planSig = `${filesSig}::${applyRules ? '1' : '0'}::${globalStrategy}::${overridesSig}::${wrapupSig}`;
+  const customColsSig = customColumns
+    ? customColumns
+        .map(
+          (c) =>
+            `${c.name}:${c.type}:${c.decimalPlaces}:${c.dateFormat}:${c.customDateFormat}:${c.durationFormat}:${c.errorHandling}:${c.currencySymbol ?? ''}`
+        )
+        .join('|')
+    : '';
+  const autoFixSig = autoFix
+    ? `${autoFix.fixDateFromUniversal ? '1' : '0'}:${autoFix.fixHourFromUniversal ? '1' : '0'}:${autoFix.fixTypeErrors}`
+    : '';
+  const planSig = `${filesSig}::${applyRules ? '1' : '0'}::${globalStrategy}::${overridesSig}::${wrapupSig}::${customColsSig}::${autoFixSig}`;
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
 
   if (!combinedPreviewPlanCache || combinedPreviewPlanCache.sig !== planSig) {
@@ -4389,33 +4415,49 @@ async function getCombinerPreviewPage(params: {
       percent: 4,
     });
 
-    const unifiedHeaders: string[] = [];
-    const unifiedKeyMap = new Map<string, number>();
+    const rawCollected: string[] = [];
+    const rawKeyMap = new Map<string, number>();
     for (const m of metas) {
       for (const h of m.headers) {
         const k = normKey(h) || h.toLowerCase();
-        if (!unifiedKeyMap.has(k)) {
-          unifiedKeyMap.set(k, unifiedHeaders.length);
-          unifiedHeaders.push(h);
+        if (!rawKeyMap.has(k)) {
+          rawKeyMap.set(k, rawCollected.length);
+          rawCollected.push(h);
         }
       }
     }
+    const unifiedHeaders = canonicalizeUnifiedHeaders(rawCollected);
+    const unifiedKeyMap = new Map<string, number>();
+    unifiedHeaders.forEach((h, idx) => {
+      const k = normKey(h) || h.toLowerCase();
+      if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+    });
 
-    const firstSamples = metas[0]?.sampleRows ?? [];
-    const baseColumns: ColumnConfig[] = applyRules
-      ? createColumnsFromSamples(unifiedHeaders, firstSamples, metas[0]?.fileName)
-      : unifiedHeaders.map((name, index) => ({
-          id: `col-${index}`,
-          index,
-          name,
-          type: 'string',
-          inferredType: 'string',
-          decimalPlaces: 2,
-          dateFormat: 'YYYY-MM-DD',
-          customDateFormat: 'YYYY-MM-DD',
-          durationFormat: 'HH:mm:ss',
-          errorHandling: 'global',
-        }));
+    const rawFirstSamples = metas[0]?.sampleRows ?? [];
+    const firstFileHeaders = metas[0]?.headers ?? [];
+    let alignedFirstSamples = rawFirstSamples;
+    if (rawFirstSamples.length > 0 && firstFileHeaders.length > 0) {
+      const firstToUnified = firstFileHeaders.map(
+        (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+      );
+      const totalCols = unifiedHeaders.length;
+      alignedFirstSamples = rawFirstSamples.map((row) => {
+        const out = new Array<string>(totalCols).fill('');
+        for (let c = 0; c < firstToUnified.length; c++) {
+          const t = firstToUnified[c];
+          if (t >= 0) out[t] = row[c] ?? '';
+        }
+        return out;
+      });
+    }
+
+    const baseColumns: ColumnConfig[] = buildMergedUnifiedColumns(
+      unifiedHeaders,
+      alignedFirstSamples,
+      metas[0]?.fileName,
+      applyRules,
+      customColumns
+    );
 
     const outHeaders = baseColumns.map((c) => c.name);
     const totalColCount = unifiedHeaders.length;
@@ -4538,7 +4580,15 @@ async function getCombinerPreviewPage(params: {
           }
           let evalCells: string[];
           if (applyRules) {
-            evaluateRowToDisplayArray(row, fileColumns, globalStrategy, fileTimeCtx, outDisplay, wrapupMap);
+            evaluateRowToDisplayArray(
+              row,
+              fileColumns,
+              globalStrategy,
+              fileTimeCtx,
+              outDisplay,
+              wrapupMap,
+              autoFix
+            );
             evalCells = outDisplay;
           } else {
             evalCells = row;
@@ -4608,7 +4658,8 @@ async function getCombinerPreviewPage(params: {
                       globalStrategy,
                       fileTimeCtx,
                       outDisplay,
-                      wrapupMap
+                      wrapupMap,
+                      autoFix
                     );
                     evalCells = outDisplay;
                   } else {
@@ -4830,7 +4881,8 @@ async function getCombinerPreviewPage(params: {
       applyRules,
       globalStrategy,
       plan.perFileTimeCtx[fIdx],
-      wrapupMap
+      wrapupMap,
+      autoFix
     );
     return {
       globalIndex: gIdx,
@@ -4877,6 +4929,7 @@ async function getCombinerPreviewPage(params: {
       requestId,
       mode: 'combined',
       headers: plan.outHeaders,
+      columns: plan.baseColumns,
       rows,
       totalRows: plan.totalUniqueRows,
       totalFiltered: plan.totalUniqueRows,
@@ -4929,7 +4982,15 @@ async function getCombinerPreviewPage(params: {
         const raw = ov ? applyRowOverride(aligned, ov) : aligned;
         let searchCells: string[];
         if (applyRules) {
-          evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap);
+          evaluateRowToDisplayArray(
+            raw,
+            fileCols,
+            globalStrategy,
+            fileTimeCtx,
+            outDisplay,
+            wrapupMap,
+            autoFix
+          );
           searchCells = outDisplay;
         } else {
           searchCells = raw;
@@ -4994,7 +5055,8 @@ async function getCombinerPreviewPage(params: {
                   globalStrategy,
                   fileTimeCtx,
                   outDisplay,
-                  wrapupMap
+                  wrapupMap,
+                  autoFix
                 );
                 searchCells = outDisplay;
               } else {
@@ -5038,6 +5100,7 @@ async function getCombinerPreviewPage(params: {
     requestId,
     mode: 'combined',
     headers: plan.outHeaders,
+    columns: plan.baseColumns,
     rows,
     totalRows: plan.totalUniqueRows,
     totalFiltered: matchedGlobals.length,
@@ -9526,6 +9589,7 @@ self.onmessage = async (e: MessageEvent) => {
           baseColumns,
           applyRules,
           globalStrategy,
+          autoFix,
           fileOverrides,
           wrapupMap,
           maxDisplayErrors,
@@ -9547,6 +9611,7 @@ self.onmessage = async (e: MessageEvent) => {
             baseColumns,
             applyRules,
             globalStrategy,
+            autoFix,
             fileOverrides,
             wrapupMap,
             maxDisplayErrors,
@@ -9654,6 +9719,7 @@ self.onmessage = async (e: MessageEvent) => {
           overrideColumns,
           applyRules,
           globalStrategy,
+          autoFix,
           fileOverrides,
           wrapupMap,
           byteRangeStart,
@@ -9669,6 +9735,7 @@ self.onmessage = async (e: MessageEvent) => {
           overrideColumns?: ColumnConfig[];
           applyRules: boolean;
           globalStrategy: ErrorHandlingStrategy;
+          autoFix?: CombinedAutoFixOptions;
           fileOverrides?: Record<number, Record<number, string>>;
           wrapupMap?: WrapupMapping;
           byteRangeStart?: number;
@@ -9730,7 +9797,8 @@ self.onmessage = async (e: MessageEvent) => {
                 globalStrategy,
                 fileTimeCtx,
                 outDisplay,
-                wrapupMap
+                wrapupMap,
+                autoFix
               );
               line = escapeCsvCell(outDisplay[0] ?? '');
               for (let c = 1; c < fileCols.length; c++) {
@@ -10110,6 +10178,8 @@ self.onmessage = async (e: MessageEvent) => {
           globalStrategy: msg.globalStrategy ?? 'keep',
           overrides: msg.overrides,
           wrapupMap: msg.wrapupMap,
+          customColumns: msg.customColumns,
+          autoFix: msg.autoFix,
         });
         break;
       }
@@ -10247,7 +10317,9 @@ self.onmessage = async (e: MessageEvent) => {
           msg.applyRules,
           msg.globalStrategy,
           msg.overrides,
-          msg.wrapupMap
+          msg.wrapupMap,
+          msg.customColumns,
+          msg.autoFix
         );
         break;
       }
@@ -10262,7 +10334,9 @@ self.onmessage = async (e: MessageEvent) => {
           msg.globalStrategy,
           msg.overrides,
           msg.fileHandle,
-          msg.wrapupMap
+          msg.wrapupMap,
+          msg.customColumns,
+          msg.autoFix
         );
         break;
       }

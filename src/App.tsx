@@ -19,6 +19,7 @@ import type { UploadSummaryModalData } from './components/UploadCompleteModal';
 import {
   AppTab,
   ColumnConfig,
+  CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
   CombinerPreviewRow,
@@ -200,6 +201,13 @@ export default function App() {
   const [inspectBatchProgress, setInspectBatchProgress] =
     useState<InspectBatchProgressState | null>(null);
   const [combinerApplyRules, setCombinerApplyRules] = useState(true);
+  const [combinerColumns, setCombinerColumns] = useState<ColumnConfig[]>([]);
+  const [combinerSelectedColId, setCombinerSelectedColId] = useState<string | null>(null);
+  const [combinerAutoFix, setCombinerAutoFix] = useState<CombinedAutoFixOptions>({
+    fixDateFromUniversal: false,
+    fixHourFromUniversal: false,
+    fixTypeErrors: 'none',
+  });
   const [uploadSummaryModal, setUploadSummaryModal] =
     useState<UploadSummaryModalData | null>(null);
 
@@ -624,6 +632,9 @@ export default function App() {
         }
         case 'COMBINER_PREVIEW_DATA': {
           if (msg.requestId === combinerPreviewReqIdRef.current) {
+            if (Array.isArray(msg.columns) && msg.columns.length > 0 && msg.mode === 'combined') {
+              setCombinerColumns((prev) => (prev.length > 0 ? prev : msg.columns));
+            }
             setCombinerPreviewData({
               mode: msg.mode,
               fileId: msg.fileId,
@@ -1037,10 +1048,30 @@ export default function App() {
     return worker;
   }, [showToast]);
 
-  // Purge any legacy persisted data on startup; never auto-load or persist files
+  // Purge any legacy persisted data on startup and warm secondary chunks during browser idle time
   useEffect(() => {
     purgeLegacyStoredData();
+    const idleWin = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const warmup = () => {
+      prefetchOrganizerChunks();
+      prefetchCombinerChunks();
+      ensureWorker();
+    };
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+    if (typeof idleWin.requestIdleCallback === 'function') {
+      idleId = idleWin.requestIdleCallback(warmup, { timeout: 600 });
+    } else {
+      timerId = window.setTimeout(warmup, 120);
+    }
     return () => {
+      if (idleId !== undefined && typeof idleWin.cancelIdleCallback === 'function') {
+        idleWin.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) window.clearTimeout(timerId);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
@@ -1050,17 +1081,102 @@ export default function App() {
         workerRef.current = null;
       }
     };
-  }, []);
+  }, [ensureWorker]);
 
   // Store latest columns/strategy/overrides so pagination requests stay fresh
   const columnsRef = useRef(columns);
   const globalErrorRef = useRef(globalErrorHandling);
   const singleOverridesRef = useRef(singleOverrides);
   const singleWrapupMapRef = useRef(singleWrapupMap);
+  const combinerColumnsRef = useRef(combinerColumns);
+  const combinerAutoFixRef = useRef(combinerAutoFix);
   columnsRef.current = columns;
   globalErrorRef.current = globalErrorHandling;
   singleOverridesRef.current = singleOverrides;
   singleWrapupMapRef.current = singleWrapupMap;
+  combinerColumnsRef.current = combinerColumns;
+  combinerAutoFixRef.current = combinerAutoFix;
+
+  // Keep combined unified column formatting schema synced when files or Apply rules change
+  const combinerHeadersSig = useMemo(
+    () =>
+      combinerFiles
+        .map((f) => `${f.id}:${(f.headers ?? []).join(',')}`)
+        .join('|'),
+    [combinerFiles]
+  );
+
+  useEffect(() => {
+    if (combinerFiles.length === 0) {
+      setCombinerColumns([]);
+      setCombinerSelectedColId(null);
+      return;
+    }
+    let cancelled = false;
+    const syncCols = async () => {
+      const te = typeEngineModuleCache ?? (await loadTypeEngine());
+      if (cancelled) return;
+      let sampleRows: string[][] = [];
+      let sampleHeaders: string[] = [];
+      if (combinerPoolModulePromise) {
+        const pool = await combinerPoolModulePromise;
+        const cached = pool.getCachedCombinerMeta(combinerFiles[0].id);
+        if (cached) {
+          sampleRows = cached.sampleRows;
+          sampleHeaders = cached.headers;
+        }
+      }
+      if (cancelled) return;
+
+      const rawCollected: string[] = [];
+      const seenKeys = new Set<string>();
+      for (const f of combinerFiles) {
+        for (const h of f.headers ?? []) {
+          const k = normalizeHeaderKey(h) || h.toLowerCase();
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            rawCollected.push(h);
+          }
+        }
+      }
+      if (rawCollected.length === 0) return;
+
+      const unifiedHeaders = te.canonicalizeUnifiedHeaders(rawCollected);
+      const unifiedKeyMap = new Map<string, number>();
+      unifiedHeaders.forEach((h, idx) => {
+        const k = normalizeHeaderKey(h) || h.toLowerCase();
+        if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+      });
+
+      let alignedSamples: string[][] = [];
+      if (sampleRows.length > 0 && sampleHeaders.length > 0) {
+        const toUnified = sampleHeaders.map(
+          (h) => unifiedKeyMap.get(normalizeHeaderKey(h) || h.toLowerCase()) ?? -1
+        );
+        alignedSamples = sampleRows.map((r) => {
+          const out = new Array<string>(unifiedHeaders.length).fill('');
+          for (let c = 0; c < toUnified.length; c++) {
+            const t = toUnified[c];
+            if (t >= 0) out[t] = r[c] ?? '';
+          }
+          return out;
+        });
+      }
+
+      const nextCols = te.buildMergedUnifiedColumns(
+        unifiedHeaders,
+        alignedSamples,
+        combinerFiles[0]?.file.name,
+        combinerApplyRules,
+        combinerColumnsRef.current
+      );
+      setCombinerColumns(nextCols);
+    };
+    void syncCols();
+    return () => {
+      cancelled = true;
+    };
+  }, [combinerHeadersSig, combinerApplyRules, combinerFiles.length]);
 
   // Request active page from worker when pagination or filters change
   useEffect(() => {
@@ -1177,9 +1293,14 @@ export default function App() {
     setPageRows([]);
     setTotalFiltered(0);
     setSelectedColumnId(null);
+    setGlobalErrorHandling('keep');
     setSingleOverrides({});
     setSingleWrapupMap({});
+    setIsParsing(false);
+    setParseProgress(null);
     setParseError(null);
+    setIsExporting(false);
+    setExportProgress(null);
     setShowSheetPicker(false);
     setShowExportModal(false);
     setShowSingleErrorPreviewModal(false);
@@ -1192,7 +1313,8 @@ export default function App() {
     setSingleErrorPreviewRows([]);
     setErrorsOnly(false);
     setSearchQuery('');
-  }, []);
+    showToast('File removed');
+  }, [showToast]);
 
   const handleUpdateColumn = useCallback(
     (colId: string, patch: Partial<ColumnConfig>) => {
@@ -1748,6 +1870,8 @@ export default function App() {
   }, []);
 
   const handleClearCombinerFiles = useCallback(() => {
+    combinerPreviewReqIdRef.current++;
+    customerMappingPageReqIdRef.current++;
     if (combinerPoolModulePromise) {
       void combinerPoolModulePromise.then((pool) => {
         pool.destroyCombinerPool();
@@ -1755,14 +1879,40 @@ export default function App() {
       });
     }
     setInspectBatchProgress(null);
-    workerRef.current?.postMessage({ type: 'CLEAR_COMBINER_CACHE' });
+    if (workerRef.current) {
+      workerRef.current.postMessage({ type: 'CLEAR_COMBINER_CACHE' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'ordered' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'mainCohort' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'allCityCold' });
+    }
     setCombinerFiles([]);
+    setCombinerColumns([]);
+    setCombinerSelectedColId(null);
+    setCombinerAutoFix({
+      fixDateFromUniversal: false,
+      fixHourFromUniversal: false,
+      fixTypeErrors: 'none',
+    });
+    setReferenceFiles({ ordered: null, mainCohort: null, allCityCold: null });
+    setReferenceLoading({ ordered: false, mainCohort: false, allCityCold: false });
+    setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
+    setReferenceErrors({ ordered: null, mainCohort: null, allCityCold: null });
+    setOrderedCustomerRef(null);
+    setIsLoadingOrderedCustomer(false);
+    setOrderedCustomerError(null);
+    setExtraFolderName(null);
+    setExtraFolderPaths({});
+    setUniqueLeadStatuses([]);
+    setCustomLeadStatusMap({});
+    setShowLeadStatusModal(false);
     setCombineError(null);
     setErrorRows([]);
     setErrorHeaders([]);
     setErrorColumns([]);
     setTotalErrors(0);
     setTotalRowsScanned(0);
+    setIsScanningErrors(false);
+    setErrorScanProgress(null);
     setHasScannedErrors(false);
     setErrorScanDurationMs(null);
     setErrorsCapped(false);
@@ -1781,6 +1931,8 @@ export default function App() {
     });
     setIsLoadingCombinerPreview(false);
     setCombinePreviewProgress(null);
+    setIsCombining(false);
+    setCombineProgress(null);
     setCustomerMappingStats(null);
     setCustomerMappingRows([]);
     setCustomerMappingTotalFiltered(0);
@@ -1791,7 +1943,100 @@ export default function App() {
     setIsLoadingCustomerMappingPage(false);
     setIsExportingCustomerMapping(false);
     setCustomerMappingExportProgress(null);
-  }, []);
+    showToast('All files removed');
+  }, [showToast]);
+
+  const handleUpdateCombinerColumn = useCallback(
+    (colId: string, patch: Partial<ColumnConfig>) => {
+      setCombinerApplyRules(true);
+      setCombinerColumns((prev) =>
+        prev.map((col) => (col.id === colId ? { ...col, ...patch } : col))
+      );
+      setCustomerMappingStale(true);
+    },
+    []
+  );
+
+  const handleAutoDetectCombinerColumns = useCallback(() => {
+    if (combinerFiles.length === 0) return;
+    setCombinerApplyRules(true);
+    const apply = async (te: typeof import('./utils/typeEngine')) => {
+      let sampleRows: string[][] = [];
+      let sampleHeaders: string[] = [];
+      if (combinerPoolModulePromise) {
+        const pool = await combinerPoolModulePromise;
+        const cached = pool.getCachedCombinerMeta(combinerFiles[0].id);
+        if (cached) {
+          sampleRows = cached.sampleRows;
+          sampleHeaders = cached.headers;
+        }
+      }
+      const rawCollected: string[] = [];
+      const seenKeys = new Set<string>();
+      for (const f of combinerFiles) {
+        for (const h of f.headers ?? []) {
+          const k = normalizeHeaderKey(h) || h.toLowerCase();
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            rawCollected.push(h);
+          }
+        }
+      }
+      const unifiedHeaders = te.canonicalizeUnifiedHeaders(rawCollected);
+      const unifiedKeyMap = new Map<string, number>();
+      unifiedHeaders.forEach((h, idx) => {
+        const k = normalizeHeaderKey(h) || h.toLowerCase();
+        if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+      });
+      let alignedSamples: string[][] = [];
+      if (sampleRows.length > 0 && sampleHeaders.length > 0) {
+        const toUnified = sampleHeaders.map(
+          (h) => unifiedKeyMap.get(normalizeHeaderKey(h) || h.toLowerCase()) ?? -1
+        );
+        alignedSamples = sampleRows.map((r) => {
+          const out = new Array<string>(unifiedHeaders.length).fill('');
+          for (let c = 0; c < toUnified.length; c++) {
+            const t = toUnified[c];
+            if (t >= 0) out[t] = r[c] ?? '';
+          }
+          return out;
+        });
+      }
+      setCombinerColumns(
+        te.buildMergedUnifiedColumns(
+          unifiedHeaders,
+          alignedSamples,
+          combinerFiles[0]?.file.name,
+          true
+        )
+      );
+      setCustomerMappingStale(true);
+      showToast('Auto-detected column types');
+    };
+    if (typeEngineModuleCache) {
+      void apply(typeEngineModuleCache);
+    } else {
+      void loadTypeEngine().then(apply);
+    }
+  }, [combinerFiles, showToast]);
+
+  const handleSetAllCombinerColumnsText = useCallback(() => {
+    setCombinerApplyRules(true);
+    setCombinerColumns((prev) =>
+      prev.map((col) => (col.isComputed ? col : { ...col, type: 'string' }))
+    );
+    setCustomerMappingStale(true);
+    showToast('All columns set to Text');
+  }, [showToast]);
+
+  const handleChangeCombinerAutoFix = useCallback(
+    (nextFix: CombinedAutoFixOptions) => {
+      combinerAutoFixRef.current = nextFix;
+      setCombinerAutoFix(nextFix);
+      setCustomerMappingStale(true);
+    },
+    []
+  );
 
   const handleRequestCombinerPreview = useCallback(
     (opts: {
@@ -1822,6 +2067,7 @@ export default function App() {
       const worker = ensureWorker();
       const reqId = ++combinerPreviewReqIdRef.current;
       setIsLoadingCombinerPreview(true);
+      const customCols = combinerColumnsRef.current;
       worker.postMessage({
         type: 'GET_COMBINER_PREVIEW_PAGE',
         requestId: reqId,
@@ -1835,6 +2081,8 @@ export default function App() {
         globalStrategy: globalErrorHandling,
         overrides: combinerOverrides,
         wrapupMap: combinerWrapupMap,
+        customColumns: customCols.length > 0 ? customCols : undefined,
+        autoFix: combinerAutoFixRef.current,
       });
     },
     [
@@ -1843,71 +2091,90 @@ export default function App() {
       globalErrorHandling,
       combinerOverrides,
       combinerWrapupMap,
+      combinerColumns,
+      combinerAutoFix,
       ensureWorker,
     ]
   );
 
-  const handleScanCombinedErrors = useCallback(() => {
-    if (combinerFiles.length === 0) return;
-    const worker = ensureWorker();
-    const startedAt = Date.now();
-    errorScanStartRef.current = performance.now();
-    setErrorScanDurationMs(null);
-    setIsScanningErrors(true);
-    setCombineError(null);
-    setErrorScanProgress({
-      phase: 'Starting validation…',
-      rowsScanned: 0,
-      errorsFound: 0,
-      percent: 2,
-      filesDone: 0,
-      totalFiles: combinerFiles.length,
-      startedAt,
-    });
+  const handleScanCombinedErrors = useCallback(
+    (overrideAutoFix?: CombinedAutoFixOptions) => {
+      if (combinerFiles.length === 0) return;
+      const effectiveAutoFix = overrideAutoFix ?? combinerAutoFixRef.current;
+      const customCols = combinerColumnsRef.current;
+      const worker = ensureWorker();
+      const startedAt = Date.now();
+      errorScanStartRef.current = performance.now();
+      setErrorScanDurationMs(null);
+      setIsScanningErrors(true);
+      setCombineError(null);
+      setErrorScanProgress({
+        phase: 'Starting validation…',
+        rowsScanned: 0,
+        errorsFound: 0,
+        percent: 2,
+        filesDone: 0,
+        totalFiles: combinerFiles.length,
+        startedAt,
+      });
 
-    if (combinerFiles.length > 1) {
-      void loadCombinerPool().then(({ runPooledScanErrors }) =>
-        runPooledScanErrors({
-          files: combinerFiles,
-          applyRules: combinerApplyRules,
-          globalStrategy: globalErrorHandling,
-          overrides: combinerOverrides,
-          wrapupMap: combinerWrapupMap,
-          onProgress: (prog) => setErrorScanProgress({ ...prog, startedAt }),
-          onComplete: (res) => {
-            const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
-            setErrorHeaders(res.headers);
-            setErrorColumns(res.columns);
-            setErrorRows(res.errorRows);
-            setTotalErrors(res.totalErrors);
-            setTotalRowsScanned(res.totalRowsScanned);
-            setErrorsCapped(res.capped);
-            setErrorFileSummaries(res.fileErrorSummaries ?? []);
-            setHasScannedErrors(true);
-            setIsScanningErrors(false);
-            setErrorScanProgress(null);
-            setErrorScanDurationMs(errElapsed);
-          },
-          onError: (message) => {
-            setIsScanningErrors(false);
-            setErrorScanProgress(null);
-            setCombineError(message);
-            showToast(message);
-          },
-        })
-      );
-      return;
-    }
+      if (combinerFiles.length > 1) {
+        void loadCombinerPool().then(({ runPooledScanErrors }) =>
+          runPooledScanErrors({
+            files: combinerFiles,
+            applyRules: combinerApplyRules,
+            globalStrategy: globalErrorHandling,
+            customColumns: customCols.length > 0 ? customCols : undefined,
+            autoFix: effectiveAutoFix,
+            overrides: combinerOverrides,
+            wrapupMap: combinerWrapupMap,
+            onProgress: (prog) => setErrorScanProgress({ ...prog, startedAt }),
+            onComplete: (res) => {
+              const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
+              setErrorHeaders(res.headers);
+              setErrorColumns(res.columns);
+              setErrorRows(res.errorRows);
+              setTotalErrors(res.totalErrors);
+              setTotalRowsScanned(res.totalRowsScanned);
+              setErrorsCapped(res.capped);
+              setErrorFileSummaries(res.fileErrorSummaries ?? []);
+              setHasScannedErrors(true);
+              setIsScanningErrors(false);
+              setErrorScanProgress(null);
+              setErrorScanDurationMs(errElapsed);
+            },
+            onError: (message) => {
+              setIsScanningErrors(false);
+              setErrorScanProgress(null);
+              setCombineError(message);
+              showToast(message);
+            },
+          })
+        );
+        return;
+      }
 
-    worker.postMessage({
-      type: 'SCAN_COMBINED_ERRORS',
-      files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
-      applyRules: combinerApplyRules,
-      globalStrategy: globalErrorHandling,
-      overrides: combinerOverrides,
-      wrapupMap: combinerWrapupMap,
-    });
-  }, [combinerFiles, combinerApplyRules, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]);
+      worker.postMessage({
+        type: 'SCAN_COMBINED_ERRORS',
+        files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+        applyRules: combinerApplyRules,
+        globalStrategy: globalErrorHandling,
+        overrides: combinerOverrides,
+        wrapupMap: combinerWrapupMap,
+        customColumns: customCols.length > 0 ? customCols : undefined,
+        autoFix: effectiveAutoFix,
+      });
+    },
+    [
+      combinerFiles,
+      combinerApplyRules,
+      globalErrorHandling,
+      combinerOverrides,
+      combinerWrapupMap,
+      showToast,
+      ensureWorker,
+    ]
+  );
 
   const handleUpdateCombinerOverride = useCallback(
     (rowKey: string, colIndex: number, value: string) => {
@@ -2043,6 +2310,7 @@ export default function App() {
         startedAt,
       });
 
+      const customCols = combinerColumnsRef.current;
       if (
         opts.format === 'csv' &&
         (combinerFiles.length > 1 ||
@@ -2055,6 +2323,8 @@ export default function App() {
             includeBom: opts.includeBom,
             applyRules: opts.applyRules,
             globalStrategy: globalErrorHandling,
+            customColumns: customCols.length > 0 ? customCols : undefined,
+            autoFix: combinerAutoFixRef.current,
             overrides: combinerOverrides,
             fileHandle: undefined,
             wrapupMap: combinerWrapupMap,
@@ -2096,6 +2366,8 @@ export default function App() {
         overrides: combinerOverrides,
         fileHandle: undefined,
         wrapupMap: combinerWrapupMap,
+        customColumns: customCols.length > 0 ? customCols : undefined,
+        autoFix: combinerAutoFixRef.current,
       });
     },
     [combinerFiles, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]
@@ -2341,6 +2613,38 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {activeTab === 'organizer' ? (
+            <button
+              type="button"
+              disabled={!meta && !isParsing && !parseError}
+              onClick={handleReset}
+              title="Reset tab & remove uploaded file"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[#e2e8f0] disabled:text-[#94a3b8] disabled:hover:bg-white"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={
+                combinerFiles.length === 0 &&
+                !referenceFiles.ordered &&
+                !referenceFiles.mainCohort &&
+                !referenceFiles.allCityCold &&
+                !referenceLoading.ordered &&
+                !referenceLoading.mainCohort &&
+                !referenceLoading.allCityCold
+              }
+              onClick={handleClearCombinerFiles}
+              title="Reset tab & remove all uploaded and reference files"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[#e2e8f0] disabled:text-[#94a3b8] disabled:hover:bg-white"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -2420,6 +2724,16 @@ export default function App() {
             isCombining={isCombining}
             combineProgress={combineProgress}
             error={combineError}
+            combinerColumns={combinerColumns}
+            combinerSelectedColId={combinerSelectedColId}
+            onSelectCombinerColumn={setCombinerSelectedColId}
+            onUpdateCombinerColumn={handleUpdateCombinerColumn}
+            onAutoDetectCombinerColumns={handleAutoDetectCombinerColumns}
+            onSetAllCombinerColumnsText={handleSetAllCombinerColumnsText}
+            globalErrorHandling={globalErrorHandling}
+            onChangeGlobalErrorHandling={setGlobalErrorHandling}
+            autoFix={combinerAutoFix}
+            onChangeAutoFix={handleChangeCombinerAutoFix}
           />
         </Suspense>
       ) : !meta || isParsing ? (
@@ -2513,10 +2827,10 @@ export default function App() {
             <button
               type="button"
               onClick={handleReset}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="h-3 w-3" />
-              New file
+              Reset
             </button>
           </div>
 

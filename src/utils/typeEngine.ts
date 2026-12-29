@@ -2,6 +2,7 @@ import {
   CellConversionResult,
   ColumnConfig,
   ColumnType,
+  CombinedAutoFixOptions,
   DatasetMeta,
   DateOutputFormat,
   DurationOutputFormat,
@@ -1335,7 +1336,8 @@ export function evaluateRow(
   columns: ColumnConfig[],
   globalStrategy: ErrorHandlingStrategy,
   timeCtx: TimeRuleContext | null,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  autoFix?: CombinedAutoFixOptions
 ): RowEvaluation {
   let dtParts: ParsedDateParts | null = null;
   let dtDate: string | null = null;
@@ -1346,6 +1348,8 @@ export function evaluateRow(
   let dtHour: number | null = null;
   let colHour: number | null = null;
   let hourMismatch = false;
+  let autoFixHourFromDt = false;
+  let autoFixedHourOriginal: string | undefined;
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
@@ -1399,6 +1403,14 @@ export function evaluateRow(
     if (dtDate !== null && colDate !== null && dtDate !== colDate) {
       dateMismatch = true;
     }
+    if (autoFix?.fixDateFromUniversal && timeCtx.dateColIndex !== null && dtParts && dtDate) {
+      if (dateMismatch || colDate === null) {
+        autoFixDateFromDt = true;
+        autoFixedOriginalLabel = colDate ?? (srcRow[timeCtx.dateColIndex]?.trim() || '(Empty)');
+        colDate = dtDate;
+        dateMismatch = false;
+      }
+    }
     if (dtHour !== null && colHour !== null) {
       if (dtHour !== colHour) {
         hourMismatch = true;
@@ -1408,6 +1420,17 @@ export function evaluateRow(
       effectiveHour = dtHour;
     } else if (colHour !== null) {
       effectiveHour = colHour;
+    }
+    if (autoFix?.fixHourFromUniversal && timeCtx.hourColIndex !== null && dtHour !== null) {
+      if (hourMismatch || colHour === null) {
+        autoFixHourFromDt = true;
+        autoFixedHourOriginal =
+          colHour !== null
+            ? String(colHour)
+            : (srcRow[timeCtx.hourColIndex]?.trim() || '(Empty)');
+        colHour = dtHour;
+        hourMismatch = false;
+      }
     }
   }
 
@@ -1524,7 +1547,7 @@ export function evaluateRow(
       }
     }
 
-    // Auto-fix wrong-month Date column value from Universal_Date_time
+    // Auto-fix wrong-month or all-files synced Date column value from Universal_Date_time
     if (timeCtx && col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) {
       const formatted =
         col.type === 'date'
@@ -1536,6 +1559,19 @@ export function evaluateRow(
         status: 'ok',
         original: rawCell ?? '',
         autoFixedFrom: autoFixedOriginalLabel,
+      };
+      continue;
+    }
+
+    // Auto-fix mismatched or invalid Hour column value from Universal_Date_time
+    if (timeCtx && col.index === timeCtx.hourColIndex && autoFixHourFromDt && dtHour !== null) {
+      const valStr = String(dtHour);
+      cells[c] = {
+        display: valStr,
+        exportValue: col.type === 'integer' ? dtHour : valStr,
+        status: 'ok',
+        original: rawCell ?? '',
+        autoFixedFrom: autoFixedHourOriginal,
       };
       continue;
     }
@@ -1584,10 +1620,30 @@ export function evaluateRow(
       continue;
     }
 
-    cells[c] = base;
     if (base.status === 'error') {
+      if (autoFix?.fixTypeErrors === 'null') {
+        cells[c] = {
+          display: '',
+          exportValue: null,
+          status: 'ok',
+          original: base.original,
+          autoFixedFrom: base.original || '(Invalid)',
+        };
+        continue;
+      }
+      if (autoFix?.fixTypeErrors === 'zero') {
+        cells[c] = {
+          display: '0',
+          exportValue: 0,
+          status: 'ok',
+          original: base.original,
+          autoFixedFrom: base.original || '(Invalid)',
+        };
+        continue;
+      }
       hasError = true;
     }
+    cells[c] = base;
   }
 
   return {
@@ -1629,7 +1685,8 @@ function parseYearMonthInts(ym: string | null | undefined): { year: number; mont
 export function convertCellDisplayOnly(
   rawValue: string | undefined | null,
   col: ColumnConfig,
-  globalStrategy: ErrorHandlingStrategy
+  globalStrategy: ErrorHandlingStrategy,
+  forceErrorStrategy?: ErrorHandlingStrategy
 ): string {
   const original = rawValue ?? '';
   if (isBlank(original)) return '';
@@ -1637,7 +1694,7 @@ export function convertCellDisplayOnly(
 
   const trimmed = trimFast(original);
   const strategy: ErrorHandlingStrategy =
-    col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
+    forceErrorStrategy ?? (col.errorHandling === 'global' ? globalStrategy : col.errorHandling);
 
   switch (col.type) {
     case 'time_period': {
@@ -1712,7 +1769,8 @@ export function convertCellDisplayOnly(
 export function checkRowHasErrorFast(
   srcRow: string[],
   columns: ColumnConfig[],
-  timeCtx: TimeRuleContext | null
+  timeCtx: TimeRuleContext | null,
+  autoFix?: CombinedAutoFixOptions
 ): boolean {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -1721,6 +1779,7 @@ export function checkRowHasErrorFast(
   let dtHour: number | null = null;
   let colHour: number | null = null;
   let hourMismatch = false;
+  let autoFixHourFromDt = false;
 
   if (timeCtx) {
     const expMonthKey = timeCtx.expectedMonthKey ?? null;
@@ -1734,7 +1793,7 @@ export function checkRowHasErrorFast(
       if (dtParts) {
         const expYm = parseYearMonthInts(expMonthKey);
         const dtMatchesFile = !expYm || (dtParts.year === expYm.year && dtParts.month === expYm.month);
-        let colYm: { year: number; month: number } | null = colParts
+        const colYm: { year: number; month: number } | null = colParts
           ? { year: colParts.year, month: colParts.month }
           : parseYearMonthInts(parseMonthYearToken(rawDateCell));
         if (colYm) {
@@ -1754,6 +1813,10 @@ export function checkRowHasErrorFast(
           dateMismatch = true;
         }
       }
+      if (autoFix?.fixDateFromUniversal && dtParts && (dateMismatch || !colParts)) {
+        autoFixDateFromDt = true;
+        dateMismatch = false;
+      }
     }
     if (dateMismatch) return true;
 
@@ -1766,8 +1829,16 @@ export function checkRowHasErrorFast(
       if (dtHour !== null && colHour !== null && dtHour !== colHour) {
         hourMismatch = true;
       }
+      if (autoFix?.fixHourFromUniversal && dtHour !== null && (hourMismatch || colHour === null)) {
+        autoFixHourFromDt = true;
+        hourMismatch = false;
+      }
     }
     if (hourMismatch) return true;
+  }
+
+  if (autoFix?.fixTypeErrors && autoFix.fixTypeErrors !== 'none') {
+    return false;
   }
 
   for (let c = 0; c < columns.length; c++) {
@@ -1788,6 +1859,7 @@ export function checkRowHasErrorFast(
       if (col.index === timeCtx.talktimeHisColIndex && isZeroDurationValue(rawCell)) continue;
       if (col.index === timeCtx.wrapupColIndex) continue;
       if (col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) continue;
+      if (col.index === timeCtx.hourColIndex && autoFixHourFromDt && dtHour !== null) continue;
     }
 
     if (isBlank(rawCell)) continue;
@@ -1838,7 +1910,8 @@ export function evaluateRowToDisplayArray(
   globalStrategy: ErrorHandlingStrategy,
   timeCtx: TimeRuleContext | null,
   outDisplay: string[],
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  autoFix?: CombinedAutoFixOptions
 ): void {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -1847,6 +1920,7 @@ export function evaluateRowToDisplayArray(
   let dtHour: number | null = null;
   let colHour: number | null = null;
   let hourMismatch = false;
+  let autoFixHourFromDt = false;
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
@@ -1904,6 +1978,13 @@ export function evaluateRowToDisplayArray(
     ) {
       dateMismatch = true;
     }
+    if (autoFix?.fixDateFromUniversal && timeCtx.dateColIndex !== null && dtParts) {
+      if (dateMismatch || colParts === null) {
+        autoFixDateFromDt = true;
+        colParts = dtParts;
+        dateMismatch = false;
+      }
+    }
     if (dtHour !== null && colHour !== null) {
       if (dtHour !== colHour) hourMismatch = true;
       effectiveHour = dtHour;
@@ -1912,9 +1993,18 @@ export function evaluateRowToDisplayArray(
     } else if (colHour !== null) {
       effectiveHour = colHour;
     }
+    if (autoFix?.fixHourFromUniversal && timeCtx.hourColIndex !== null && dtHour !== null) {
+      if (hourMismatch || colHour === null) {
+        autoFixHourFromDt = true;
+        colHour = dtHour;
+        hourMismatch = false;
+      }
+    }
   }
 
   const wrapLookup = getWrapupLookupMap(wrapupMap);
+  const forceTypeFixStrategy: ErrorHandlingStrategy | undefined =
+    autoFix?.fixTypeErrors && autoFix.fixTypeErrors !== 'none' ? autoFix.fixTypeErrors : undefined;
 
   for (let c = 0; c < columns.length; c++) {
     const col = columns[c];
@@ -1989,12 +2079,17 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
+    if (timeCtx && col.index === timeCtx.hourColIndex && autoFixHourFromDt && dtHour !== null) {
+      outDisplay[c] = String(dtHour);
+      continue;
+    }
+
     if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       if (strategy === 'null') outDisplay[c] = '';
       else if (strategy === 'zero') outDisplay[c] = '0';
-      else outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
+      else outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
       continue;
     }
 
@@ -2006,7 +2101,7 @@ export function evaluateRowToDisplayArray(
       else if (col.type === 'integer' && !isBlank(rawCell) && colHour !== null) {
         outDisplay[c] = String(colHour);
       } else {
-        outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
+        outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
       }
       continue;
     }
@@ -2022,7 +2117,7 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy);
+    outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
   }
 }
 
@@ -2086,7 +2181,8 @@ export function evaluateRowToExcelCells(
   srcRow: string[],
   preparedCols: PreparedExcelColumnMeta[],
   timeCtx: TimeRuleContext | null,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  autoFix?: CombinedAutoFixOptions
 ): ExcelCellObjectLight[] {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -2095,6 +2191,7 @@ export function evaluateRowToExcelCells(
   let dtHour: number | null = null;
   let colHour: number | null = null;
   let hourMismatch = false;
+  let autoFixHourFromDt = false;
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
@@ -2146,6 +2243,13 @@ export function evaluateRowToExcelCells(
     ) {
       dateMismatch = true;
     }
+    if (autoFix?.fixDateFromUniversal && timeCtx.dateColIndex !== null && dtParts) {
+      if (dateMismatch || colParts === null) {
+        autoFixDateFromDt = true;
+        colParts = dtParts;
+        dateMismatch = false;
+      }
+    }
     if (dtHour !== null && colHour !== null) {
       if (dtHour !== colHour) hourMismatch = true;
       effectiveHour = dtHour;
@@ -2154,9 +2258,18 @@ export function evaluateRowToExcelCells(
     } else if (colHour !== null) {
       effectiveHour = colHour;
     }
+    if (autoFix?.fixHourFromUniversal && timeCtx.hourColIndex !== null && dtHour !== null) {
+      if (hourMismatch || colHour === null) {
+        autoFixHourFromDt = true;
+        colHour = dtHour;
+        hourMismatch = false;
+      }
+    }
   }
 
   const wrapLookup = getWrapupLookupMap(wrapupMap);
+  const forceTypeFixStrategy: ErrorHandlingStrategy | undefined =
+    autoFix?.fixTypeErrors && autoFix.fixTypeErrors !== 'none' ? autoFix.fixTypeErrors : undefined;
   const outRow: ExcelCellObjectLight[] = new Array(preparedCols.length);
 
   for (let c = 0; c < preparedCols.length; c++) {
@@ -2236,6 +2349,14 @@ export function evaluateRowToExcelCells(
       continue;
     }
 
+    if (timeCtx && col.index === timeCtx.hourColIndex && autoFixHourFromDt && dtHour !== null) {
+      outRow[c] =
+        col.type === 'integer'
+          ? { t: 'n', v: dtHour, z: meta.excelNumFmt }
+          : { t: 's', v: String(dtHour), z: '@' };
+      continue;
+    }
+
     if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
       if (meta.strategy === 'null') {
         outRow[c] = { t: 'z', v: '' };
@@ -2280,7 +2401,7 @@ export function evaluateRowToExcelCells(
     }
 
     const trimmed = trimFast(original);
-    const strat = meta.strategy;
+    const strat = forceTypeFixStrategy ?? meta.strategy;
     const errorCell = (): ExcelCellObjectLight =>
       strat === 'null'
         ? { t: 'z', v: '' }
@@ -2729,6 +2850,74 @@ export function createColumnsFromSamples(
   }
 
   return cols;
+}
+
+/**
+ * Merges optional user-customized column formatting rules onto a fresh unified header set.
+ */
+export function buildMergedUnifiedColumns(
+  unifiedHeaders: string[],
+  sampleRows: string[][],
+  fileName: string | undefined,
+  applyRules: boolean,
+  customColumns?: ColumnConfig[]
+): ColumnConfig[] {
+  const defaults: ColumnConfig[] = applyRules
+    ? createColumnsFromSamples(unifiedHeaders, sampleRows, fileName)
+    : unifiedHeaders.map((name, index) => ({
+        id: `col-${index}`,
+        index,
+        name,
+        type: 'string',
+        inferredType: 'string',
+        decimalPlaces: 2,
+        dateFormat: 'YYYY-MM-DD',
+        customDateFormat: 'YYYY-MM-DD',
+        durationFormat: 'HH:mm:ss',
+        errorHandling: 'global',
+      }));
+
+  if (!customColumns || customColumns.length === 0) {
+    return defaults;
+  }
+
+  const customByKey = new Map<string, ColumnConfig>();
+  for (const col of customColumns) {
+    const k = normalizeHeaderKey(col.name) || col.name.toLowerCase();
+    if (!customByKey.has(k)) {
+      customByKey.set(k, col);
+    }
+  }
+
+  const merged = defaults.map((def) => {
+    const k = normalizeHeaderKey(def.name) || def.name.toLowerCase();
+    const custom = customByKey.get(k);
+    if (!custom) return def;
+    return {
+      ...def,
+      type: custom.type,
+      decimalPlaces: custom.decimalPlaces,
+      dateFormat: custom.dateFormat,
+      customDateFormat: custom.customDateFormat,
+      durationFormat: custom.durationFormat,
+      errorHandling: custom.errorHandling,
+      currencySymbol: custom.currencySymbol ?? def.currencySymbol,
+    };
+  });
+
+  // Preserve computed columns explicitly configured by user if not already present
+  for (const col of customColumns) {
+    if (!col.isComputed && col.index >= 0) continue;
+    const k = normalizeHeaderKey(col.name) || col.name.toLowerCase();
+    const alreadyPresent = merged.some(
+      (m) => (normalizeHeaderKey(m.name) || m.name.toLowerCase()) === k
+    );
+    if (!alreadyPresent) {
+      merged.push({ ...col, index: -1, isComputed: true });
+    }
+  }
+
+  return merged;
 }
 
 const DEFAULT_ORGANIZER_ALIASES: Record<string, string[]> = {
