@@ -17,6 +17,12 @@ import type {
 } from './components/CombinerView';
 import { DropzoneView } from './components/DropzoneView';
 import type { PreviewRowItem } from './components/PreviewTable';
+import type {
+  OrganizerCohortRole,
+  OrganizerExportBannerInfo,
+  OrganizerFolderScanStatus,
+  OrganizerSubTab,
+} from './components/OrganizerWorkspace';
 import {
   loadSavedWrapupMapping,
   saveWrapupMapping,
@@ -63,11 +69,8 @@ import {
 const CombinerView = lazy(() =>
   import('./components/CombinerView').then((m) => ({ default: m.CombinerView }))
 );
-const PreviewTable = lazy(() =>
-  import('./components/PreviewTable').then((m) => ({ default: m.PreviewTable }))
-);
-const SchemaPanel = lazy(() =>
-  import('./components/SchemaPanel').then((m) => ({ default: m.SchemaPanel }))
+const OrganizerWorkspace = lazy(() =>
+  import('./components/OrganizerWorkspace').then((m) => ({ default: m.OrganizerWorkspace }))
 );
 const ExportModal = lazy(() =>
   import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
@@ -130,6 +133,7 @@ let organizerPrefetched = false;
 function prefetchOrganizerChunks() {
   if (organizerPrefetched) return;
   organizerPrefetched = true;
+  void import('./components/OrganizerWorkspace');
   void import('./components/SchemaPanel');
   void import('./components/PreviewTable');
   void loadTypeEngine();
@@ -165,6 +169,15 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('organizer');
+  const [organizerSubTab, setOrganizerSubTab] = useState<OrganizerSubTab>('files');
+  const [lastOrganizerExport, setLastOrganizerExport] =
+    useState<OrganizerExportBannerInfo | null>(null);
+  const [singleFileVersion, setSingleFileVersion] = useState(0);
+  const [customerMappingSource, setCustomerMappingSource] = useState<
+    'combiner' | 'organizer' | null
+  >(null);
+  const customerMappingSourceRef = useRef<'combiner' | 'organizer' | null>(null);
+  customerMappingSourceRef.current = customerMappingSource;
 
   const [meta, setMeta] = useState<DatasetMeta | null>(null);
   const [columns, setColumns] = useState<ColumnConfig[]>([]);
@@ -334,6 +347,7 @@ export default function App() {
   const [allCityColdFixed, setAllCityColdFixed] = useState<boolean>(true);
   const [extraFolderName, setExtraFolderName] = useState<string | null>(null);
   const [extraFolderPaths, setExtraFolderPaths] = useState<ExtraFolderPathsMap>({});
+  const [extraFolderStatus, setExtraFolderStatus] = useState<OrganizerFolderScanStatus | null>(null);
   const allCityColdFixedRef = useRef(allCityColdFixed);
   allCityColdFixedRef.current = allCityColdFixed;
   const referenceFilesRef = useRef(referenceFiles);
@@ -379,6 +393,19 @@ export default function App() {
   const combinerWrapupMap = wrapupMap;
   const setSingleWrapupMap = setSharedWrapupMap;
   const setCombinerWrapupMap = setSharedWrapupMap;
+  const [singleWrapupData, setSingleWrapupData] = useState<{
+    columnName: string;
+    totalRows: number;
+    items: UniqueWrapupItem[];
+    isLoading: boolean;
+    progress: ParseProgress | null;
+  }>({
+    columnName: 'Wrap-up Description',
+    totalRows: 0,
+    items: [],
+    isLoading: false,
+    progress: null,
+  });
   const [combinerWrapupData, setCombinerWrapupData] = useState<{
     columnName: string;
     totalRows: number;
@@ -419,6 +446,7 @@ export default function App() {
   }, []);
 
   const activeTabRef = useRef(activeTab);
+  const metaRef = useRef(meta);
   const errorsOnlyRef = useRef(errorsOnly);
   const searchQueryRef = useRef(searchQuery);
   const combinerFilesRef = useRef(combinerFiles);
@@ -426,6 +454,7 @@ export default function App() {
   const pageSizeRef = useRef(pageSize);
   const pageRowsCountRef = useRef(pageRows.length);
   activeTabRef.current = activeTab;
+  metaRef.current = meta;
   errorsOnlyRef.current = errorsOnly;
   searchQueryRef.current = searchQuery;
   combinerFilesRef.current = combinerFiles;
@@ -458,6 +487,9 @@ export default function App() {
           setWrapupModal((prev) =>
             prev.isOpen && prev.isLoading ? { ...prev, progress: prog } : prev
           );
+          setSingleWrapupData((prev) =>
+            prev.isLoading ? { ...prev, progress: prog } : prev
+          );
           setCombinerWrapupData((prev) =>
             prev.isLoading ? { ...prev, progress: prog } : prev
           );
@@ -467,6 +499,14 @@ export default function App() {
           const scope = msg.scope ?? 'combiner';
           if (scope === 'combiner') {
             setCombinerWrapupData({
+              columnName: msg.columnName || 'Wrap-up Description',
+              totalRows: msg.totalRows ?? 0,
+              items: msg.items ?? [],
+              isLoading: false,
+              progress: null,
+            });
+          } else {
+            setSingleWrapupData({
               columnName: msg.columnName || 'Wrap-up Description',
               totalRows: msg.totalRows ?? 0,
               items: msg.items ?? [],
@@ -502,6 +542,19 @@ export default function App() {
             setColumns(nextCols);
             setSelectedColumnId(nextCols[0]?.id ?? null);
             setSingleOverrides({});
+            setSingleFileVersion((v) => v + 1);
+            setOrganizerSubTab('files');
+            setLastOrganizerExport(null);
+            setSingleWrapupData({
+              columnName: 'Wrap-up Description',
+              totalRows: nextMeta.rowCount,
+              items: [],
+              isLoading: false,
+              progress: null,
+            });
+            if (customerMappingSourceRef.current === 'organizer') {
+              setCustomerMappingStale(true);
+            }
             singleErrorScanIdRef.current++;
             setSingleErrorRowCount(0);
             setSingleErrorRowsScanned(0);
@@ -609,6 +662,13 @@ export default function App() {
           setIsExporting(false);
           setExportProgress(null);
           setShowExportModal(false);
+          if (activeTabRef.current === 'organizer' && metaRef.current) {
+            setLastOrganizerExport({
+              fileName: msg.fileName,
+              rowCount: metaRef.current.rowCount ?? 0,
+              format: msg.fileName.toLowerCase().endsWith('.xlsx') ? 'xlsx' : 'csv',
+            });
+          }
           showToast(
             msg.streamedToDisk
               ? `Saved ${msg.fileName} to selected folder`
@@ -1370,6 +1430,23 @@ export default function App() {
     setSelectedColumnId(null);
     setGlobalErrorHandling('keep');
     setSingleOverrides({});
+    setSingleFileVersion((v) => v + 1);
+    setOrganizerSubTab('files');
+    setLastOrganizerExport(null);
+    setSingleWrapupData({
+      columnName: 'Wrap-up Description',
+      totalRows: 0,
+      items: [],
+      isLoading: false,
+      progress: null,
+    });
+    if (customerMappingSourceRef.current === 'organizer') {
+      setCustomerMappingStats(null);
+      setCustomerMappingRows([]);
+      setCustomerMappingTotalFiltered(0);
+      setCustomerMappingStale(false);
+      setCustomerMappingSource(null);
+    }
     setIsParsing(false);
     setParseProgress(null);
     setParseError(null);
@@ -1546,6 +1623,12 @@ export default function App() {
           globalErrorHandling
         );
         triggerDownloadLazy(clientBlob, finalFileName);
+        setLastOrganizerExport({
+          fileName: finalFileName,
+          rowCount: meta.rowCount,
+          format: opts.format,
+        });
+        setOrganizerSubTab((prev) => (prev === 'filePreview' ? 'filePreview' : 'files'));
         showToast(`Downloaded ${finalFileName}`);
         setShowExportModal(false);
         return;
@@ -1654,6 +1737,21 @@ export default function App() {
   const handleSelectReferenceFolder = useCallback(
     async (fileList: FileList | File[]) => {
       const filesSnapshot = Array.from(fileList);
+      const spreadsheetCount = filesSnapshot.filter(
+        (f) => !f.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(f.name)
+      ).length;
+
+      if (filesSnapshot.length === 0) {
+        setExtraFolderStatus({
+          kind: 'warning',
+          folderName: null,
+          message: 'No files were returned from the folder selection.',
+          missingRoles: ['mainCohort', 'allCityCold'],
+          scannedSpreadsheetCount: 0,
+        });
+        return;
+      }
+
       const { pickThreeReferenceFilesFromList } = await loadLeadStatusMapping();
       const keepFixed =
         allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
@@ -1674,7 +1772,7 @@ export default function App() {
       }
       if (picked.allCityCold) {
         handleLoadReferenceFile('allCityCold', picked.allCityCold);
-        loadedNames.push(`All City Cold: ${picked.allCityCold.name}`);
+        loadedNames.push(`All City Cohort: ${picked.allCityCold.name}`);
         if (picked.matchedPaths.allCityCold) {
           updatedPaths.allCityCold = picked.matchedPaths.allCityCold;
         }
@@ -1684,19 +1782,64 @@ export default function App() {
         setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
       }
 
-      if (loadedNames.length > 0) {
-        const folderPrefix = picked.folderName ? `[${picked.folderName}] ` : '';
-        showToast(
-          `${folderPrefix}Auto-selected ${loadedNames.length} file(s): ${loadedNames.join(' · ')}`
-        );
+      const missingRoles: OrganizerCohortRole[] = [];
+      if (!picked.mainCohort && !referenceFilesRef.current.mainCohort) {
+        missingRoles.push('mainCohort');
+      }
+      if (!picked.allCityCold && !keepFixed && !referenceFilesRef.current.allCityCold) {
+        missingRoles.push('allCityCold');
+      }
+
+      const folderPrefix = picked.folderName ? `[${picked.folderName}] ` : '';
+      const missingLabels = missingRoles.map((r) =>
+        r === 'mainCohort' ? 'Main Cohort' : 'All City Cohort'
+      );
+
+      if (loadedNames.length > 0 && missingRoles.length === 0) {
+        const message = keepFixed
+          ? `${folderPrefix}Loaded ${loadedNames.join(' · ')} (kept fixed All City Cohort).`
+          : `${folderPrefix}Auto-detected and loaded ${loadedNames.join(' · ')}.`;
+        setExtraFolderStatus({
+          kind: 'success',
+          folderName: picked.folderName,
+          message,
+          missingRoles: [],
+          scannedSpreadsheetCount: spreadsheetCount,
+        });
+        showToast(message);
+      } else if (loadedNames.length > 0 && missingRoles.length > 0) {
+        const message = `${folderPrefix}Loaded ${loadedNames.join(' · ')}. Missing: ${missingLabels.join(', ')} (scanned ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}).`;
+        setExtraFolderStatus({
+          kind: 'warning',
+          folderName: picked.folderName,
+          message,
+          missingRoles,
+          scannedSpreadsheetCount: spreadsheetCount,
+        });
+        showToast(message);
       } else if (keepFixed) {
-        showToast(
-          'No new Main Cohort.xlsx found (kept fixed All City Cold.csv).'
-        );
+        const message = `${folderPrefix}No matching Main Cohort file found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'} (kept fixed All City Cohort).`;
+        setExtraFolderStatus({
+          kind: 'warning',
+          folderName: picked.folderName,
+          message,
+          missingRoles,
+          scannedSpreadsheetCount: spreadsheetCount,
+        });
+        showToast(message);
       } else {
-        showToast(
-          'Could not find Main Cohort.xlsx or All City Cold.csv in that folder.'
-        );
+        const message =
+          spreadsheetCount === 0
+            ? `${folderPrefix}No .xlsx, .xls, or .csv files found in that selection.`
+            : `${folderPrefix}No Main Cohort or All City Cohort file matched among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}.`;
+        setExtraFolderStatus({
+          kind: 'error',
+          folderName: picked.folderName,
+          message,
+          missingRoles: ['mainCohort', 'allCityCold'],
+          scannedSpreadsheetCount: spreadsheetCount,
+        });
+        showToast(message);
       }
     },
     [handleLoadReferenceFile, showToast]
@@ -2145,6 +2288,7 @@ export default function App() {
     setOrderedCustomerError(null);
     setExtraFolderName(null);
     setExtraFolderPaths({});
+    setExtraFolderStatus(null);
     setUniqueLeadStatuses([]);
     setCustomLeadStatusMap({});
     setShowLeadStatusModal(false);
@@ -2595,24 +2739,41 @@ export default function App() {
     showToast('Edits reset');
   }, [showToast]);
 
-  const handleOpenSingleWrapupModal = useCallback(() => {
-    if (!meta) return;
-    const worker = ensureWorker();
-    setWrapupModal({
-      isOpen: true,
-      scope: 'organizer',
-      columnName: 'Wrap-up Description',
-      totalRows: meta.rowCount,
-      items: [],
-      isLoading: true,
-      progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
-    });
-    worker.postMessage({
-      type: 'GET_UNIQUE_WRAPUPS',
-      columns,
-      overrides: singleOverrides,
-    });
-  }, [meta, columns, singleOverrides, ensureWorker]);
+  const handleLoadSingleWrapups = useCallback(
+    (openModal = false) => {
+      if (!meta) return;
+      const worker = ensureWorker();
+      setSingleWrapupData({
+        columnName: 'Wrap-up Description',
+        totalRows: meta.rowCount,
+        items: [],
+        isLoading: true,
+        progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
+      });
+      if (openModal) {
+        setWrapupModal({
+          isOpen: true,
+          scope: 'organizer',
+          columnName: 'Wrap-up Description',
+          totalRows: meta.rowCount,
+          items: [],
+          isLoading: true,
+          progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
+        });
+      }
+      worker.postMessage({
+        type: 'GET_UNIQUE_WRAPUPS',
+        columns,
+        overrides: singleOverrides,
+      });
+    },
+    [meta, columns, singleOverrides, ensureWorker]
+  );
+
+  const handleOpenSingleWrapupModal = useCallback(
+    () => handleLoadSingleWrapups(true),
+    [handleLoadSingleWrapups]
+  );
 
   const handleLoadCombinerWrapups = useCallback(
     (openModal = false) => {
@@ -2810,43 +2971,84 @@ export default function App() {
     setCustomerMappingStale(true);
   }, []);
 
-  const handleBuildCustomerMapping = useCallback(() => {
-    if (combinerFiles.length === 0) return;
-    const worker = ensureWorker();
-    const startedAt = Date.now();
-    customerMappingStartRef.current = performance.now();
-    setCustomerMappingDurationMs(null);
-    setIsBuildingCustomerMapping(true);
-    setCombineError(null);
-    setCustomerMappingProgress({
-      phase: 'Grouping calls by MSISDN…',
-      rowsProcessed: 0,
-      uniqueCustomers: 0,
-      percent: 2,
-      filesDone: 0,
-      totalFiles: combinerFiles.length,
-      startedAt,
-    });
-
-    // Always route through pooled engine so even 1 huge CSV splits across all CPU cores
-    void loadCombinerPool().then(({ runPooledCustomerMapping }) => {
-      if (workerRef.current !== worker) return;
-      return runPooledCustomerMapping({
-        files: combinerFiles,
-        applyRules: combinerApplyRules,
-        overrides: combinerOverrides,
-        wrapupMap: combinerWrapupMap,
-        primaryWorker: worker,
-        onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
-        onError: (message) => {
-          setIsBuildingCustomerMapping(false);
-          setCustomerMappingProgress(null);
-          setCombineError(message);
-          showToast(message);
-        },
+  const handleBuildCustomerMappingForFiles = useCallback(
+    (
+      targetFiles: CombinerFileItem[],
+      source: 'combiner' | 'organizer',
+      overridesMap: RowOverrideMap,
+      useRules: boolean
+    ) => {
+      if (targetFiles.length === 0) return;
+      const worker = ensureWorker();
+      const startedAt = Date.now();
+      setCustomerMappingSource(source);
+      setCustomerMappingStale(false);
+      customerMappingStartRef.current = performance.now();
+      setCustomerMappingDurationMs(null);
+      setIsBuildingCustomerMapping(true);
+      setCombineError(null);
+      setCustomerMappingProgress({
+        phase: 'Grouping calls by MSISDN…',
+        rowsProcessed: 0,
+        uniqueCustomers: 0,
+        percent: 2,
+        filesDone: 0,
+        totalFiles: targetFiles.length,
+        startedAt,
       });
-    });
-  }, [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]);
+
+      void loadCombinerPool().then(({ runPooledCustomerMapping }) => {
+        if (workerRef.current !== worker) return;
+        return runPooledCustomerMapping({
+          files: targetFiles,
+          applyRules: useRules,
+          overrides: overridesMap,
+          wrapupMap: combinerWrapupMap,
+          primaryWorker: worker,
+          onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
+          onError: (message) => {
+            setIsBuildingCustomerMapping(false);
+            setCustomerMappingProgress(null);
+            setCombineError(message);
+            showToast(message);
+          },
+        });
+      });
+    },
+    [combinerWrapupMap, showToast, ensureWorker]
+  );
+
+  const handleBuildCustomerMapping = useCallback(() => {
+    handleBuildCustomerMappingForFiles(
+      combinerFiles,
+      'combiner',
+      combinerOverrides,
+      combinerApplyRules
+    );
+  }, [combinerFiles, combinerOverrides, combinerApplyRules, handleBuildCustomerMappingForFiles]);
+
+  const organizerSourceItems = useMemo<CombinerFileItem[]>(() => {
+    const file = singleFileRef.current;
+    if (!file || !meta) return [];
+    const extMatch = file.name.toLowerCase().match(/\.(xlsx|xls|csv)$/);
+    const fileExt = (extMatch?.[1] as 'xlsx' | 'xls' | 'csv') ?? 'csv';
+    return [
+      {
+        id: `organizer_${singleFileVersion}_${file.name}_${file.size}`,
+        file,
+        fileExt,
+        status: 'done',
+        progress: 100,
+        rowCount: meta.rowCount,
+        headers: meta.headers,
+      },
+    ];
+  }, [meta, singleFileVersion]);
+
+  const handleBuildOrganizerCustomerMapping = useCallback(() => {
+    if (organizerSourceItems.length === 0) return;
+    handleBuildCustomerMappingForFiles(organizerSourceItems, 'organizer', singleOverrides, true);
+  }, [organizerSourceItems, singleOverrides, handleBuildCustomerMappingForFiles]);
 
   const handleRequestCustomerMappingPage = useCallback(
     (opts: {
@@ -3124,9 +3326,15 @@ export default function App() {
             isLoadingPreview={isLoadingCombinerPreview}
             combinePreviewProgress={combinePreviewProgress}
             onRequestPreview={handleRequestCombinerPreview}
-            customerMappingStats={customerMappingStats}
-            customerMappingRows={customerMappingRows}
-            customerMappingTotalFiltered={customerMappingTotalFiltered}
+            customerMappingStats={
+              customerMappingSource === 'combiner' ? customerMappingStats : null
+            }
+            customerMappingRows={
+              customerMappingSource === 'combiner' ? customerMappingRows : []
+            }
+            customerMappingTotalFiltered={
+              customerMappingSource === 'combiner' ? customerMappingTotalFiltered : 0
+            }
             customerMappingStale={customerMappingStale}
             isBuildingCustomerMapping={isBuildingCustomerMapping}
             customerMappingProgress={customerMappingProgress}
@@ -3192,147 +3400,113 @@ export default function App() {
           />
         </div>
       ) : (
-        <>
-          {/* Compact Single-Line Summary Bar */}
-          <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 text-xs">
-              <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
-              <span className="font-semibold text-[#0f172a] truncate max-w-[300px]">
-                {meta.fileName}
-              </span>
-              {meta.sheetNames.length > 1 && (
-                <>
-                  <span className="text-[#cbd5e1]">·</span>
-                  <button
-                    type="button"
-                    onClick={() => setShowSheetPicker(true)}
-                    className="text-[#15803d] hover:underline font-medium whitespace-nowrap cursor-pointer"
-                  >
-                    {meta.activeSheet}
-                  </button>
-                </>
-              )}
-              <span className="text-[#cbd5e1]">·</span>
-              <span className="font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                {meta.rowCount.toLocaleString()} rows
-                {meta.isCountingRows ? ' (indexing…)' : ''}
-              </span>
-              <span className="text-[#cbd5e1]">·</span>
-              <span className="font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                {columns.length} cols
-              </span>
-              <span className="text-[#cbd5e1]">·</span>
-              <span className="font-mono tabular-nums text-[#64748b] whitespace-nowrap">
-                {formatBytes(meta.fileSize)}
-              </span>
-              <span className="text-[#cbd5e1]">·</span>
-              <span
-                className={`inline-flex items-center gap-1 font-mono tabular-nums whitespace-nowrap font-medium ${
-                  isScanningSingleErrors
-                    ? 'text-[#64748b]'
-                    : singleErrorRowCount > 0
-                      ? 'text-[#dc2626]'
-                      : hasScannedSingleErrors
-                        ? 'text-[#15803d]'
-                        : 'text-[#64748b]'
-                }`}
-              >
-                {singleErrorRowCount > 0 && !isScanningSingleErrors && (
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                )}
-                {isScanningSingleErrors
-                  ? `${singleErrorRowCount.toLocaleString()} error rows (${singleErrorScanPct}%)`
-                  : hasScannedSingleErrors
-                    ? `${singleErrorRowCount.toLocaleString()} error row${singleErrorRowCount === 1 ? '' : 's'}`
-                    : meta.isCountingRows
-                      ? 'Indexing errors…'
-                      : 'Checking errors…'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowSingleErrorPreviewModal(true)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                  singleErrorRowCount > 0
-                    ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
-                    : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
-                }`}
-                title="Preview error rows with column and reason"
-              >
-                <Eye className="h-3 w-3" />
-                Error preview
-              </button>
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
+              Loading workspace…
             </div>
-
-            <button
-              type="button"
-              onClick={handleReset}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Reset
-            </button>
-          </div>
-
-          {/* Edge-to-Edge Split Workspace */}
-          <Suspense
-            fallback={
-              <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
-                Loading workspace…
-              </div>
+          }
+        >
+          <OrganizerWorkspace
+            meta={meta}
+            columns={columns}
+            selectedColumnId={selectedColumnId}
+            pageRows={pageRows}
+            totalFiltered={totalFiltered}
+            page={page}
+            pageSize={pageSize}
+            searchQuery={searchQuery}
+            errorsOnly={errorsOnly}
+            isLoadingPage={isLoadingPage}
+            globalErrorHandling={globalErrorHandling}
+            overrides={singleOverrides}
+            wrapupMap={singleWrapupMap}
+            hasWrapupColumn={hasWrapupColumn}
+            wrapupMappedCount={singleWrapupMappedCount}
+            wrapupColumnName={singleWrapupData.columnName}
+            wrapupTotalRows={singleWrapupData.totalRows}
+            wrapupItems={singleWrapupData.items}
+            isLoadingWrapups={singleWrapupData.isLoading}
+            wrapupProgress={singleWrapupData.progress}
+            singleErrorRowCount={singleErrorRowCount}
+            singleErrorScanPct={singleErrorScanPct}
+            isScanningSingleErrors={isScanningSingleErrors}
+            hasScannedSingleErrors={hasScannedSingleErrors}
+            isExporting={isExporting}
+            lastExportInfo={lastOrganizerExport}
+            hasSourceFile={organizerSourceItems.length > 0}
+            activeSubTab={organizerSubTab}
+            onChangeSubTab={setOrganizerSubTab}
+            onFileSelected={handleFileSelected}
+            onOpenSheetPicker={() => setShowSheetPicker(true)}
+            onOpenErrorPreview={() => setShowSingleErrorPreviewModal(true)}
+            onOpenWrapupMappingModal={handleOpenSingleWrapupModal}
+            onLoadWrapups={() => handleLoadSingleWrapups(false)}
+            onApplyWrapupMapping={handleApplyCombinerWrapupMapping}
+            onSelectColumn={setSelectedColumnId}
+            onUpdateColumn={handleUpdateColumn}
+            onMapColumnSource={handleMapColumnSource}
+            onAutoDetectAll={handleAutoDetectAll}
+            onSetAllToText={handleSetAllToText}
+            onUpdateOverride={handleUpdateSingleOverride}
+            onBulkUpdateOverrides={handleBulkUpdateSingleOverrides}
+            onChangePage={setPage}
+            onChangePageSize={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+            onChangeSearch={(q) => {
+              setSearchQuery(q);
+              setPage(1);
+            }}
+            onToggleErrorsOnly={() => {
+              setErrorsOnly((prev) => !prev);
+              setPage(1);
+            }}
+            onChangeGlobalErrorHandling={setGlobalErrorHandling}
+            onExportCsv={() => {
+              setOrganizerSubTab((prev) => (prev === 'filePreview' ? 'filePreview' : 'files'));
+              handleDirectExport('csv');
+            }}
+            onExportXlsx={() => handleDirectExport('xlsx')}
+            onOpenExportModal={handleOpenExportModal}
+            onReset={handleReset}
+            referenceFiles={referenceFiles}
+            referenceLoading={referenceLoading}
+            referenceProgress={referenceProgress}
+            referenceErrors={referenceErrors}
+            allCityColdFixed={allCityColdFixed}
+            extraFolderName={extraFolderName}
+            extraFolderStatus={extraFolderStatus}
+            onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
+            onUploadReferenceFile={handleLoadReferenceFile}
+            onClearReferenceFile={handleClearReferenceFile}
+            onSelectReferenceFolder={handleSelectReferenceFolder}
+            uniqueLeadStatusItems={uniqueLeadStatuses}
+            customLeadStatusMap={customLeadStatusMap}
+            onApplyLeadStatusMapping={handleApplyLeadStatusMapping}
+            customerMappingStats={
+              customerMappingSource === 'organizer' ? customerMappingStats : null
             }
-          >
-            <main className="w-full flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-              <SchemaPanel
-                columns={columns}
-                sourceHeaders={meta.headers}
-                selectedColumnId={selectedColumnId}
-                wrapupMappedCount={singleWrapupMappedCount}
-                onOpenWrapupMapping={handleOpenSingleWrapupModal}
-                onSelectColumn={setSelectedColumnId}
-                onUpdateColumn={handleUpdateColumn}
-                onMapColumnSource={handleMapColumnSource}
-                onAutoDetectAll={handleAutoDetectAll}
-                onSetAllToText={handleSetAllToText}
-              />
+            customerMappingRows={
+              customerMappingSource === 'organizer' ? customerMappingRows : []
+            }
+            customerMappingTotalFiltered={
+              customerMappingSource === 'organizer' ? customerMappingTotalFiltered : 0
+            }
+            customerMappingStale={customerMappingStale}
+            isBuildingCustomerMapping={isBuildingCustomerMapping}
+            customerMappingProgress={customerMappingProgress}
+            isLoadingCustomerMappingPage={isLoadingCustomerMappingPage}
+            isExportingCustomerMapping={isExportingCustomerMapping}
+            customerMappingExportProgress={customerMappingExportProgress}
+            onBuildCustomerMapping={handleBuildOrganizerCustomerMapping}
+            onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
+            onExportCustomerMapping={handleExportCustomerMapping}
+            error={combineError}
+          />
 
-              <PreviewTable
-                totalRows={meta.rowCount}
-                totalFiltered={totalFiltered}
-                pageRows={pageRows}
-                page={page}
-                pageSize={pageSize}
-                searchQuery={searchQuery}
-                errorsOnly={errorsOnly}
-                isLoadingPage={isLoadingPage}
-                columns={columns}
-                globalErrorHandling={globalErrorHandling}
-                selectedColumnId={selectedColumnId}
-                overrides={singleOverrides}
-                wrapupMap={singleWrapupMap}
-                hasWrapupColumn={hasWrapupColumn}
-                wrapupMappedCount={singleWrapupMappedCount}
-                onOpenWrapupMapping={handleOpenSingleWrapupModal}
-                onUpdateOverride={handleUpdateSingleOverride}
-                onBulkUpdateOverrides={handleBulkUpdateSingleOverrides}
-                onSelectColumn={setSelectedColumnId}
-                onChangePage={setPage}
-                onChangePageSize={(size) => {
-                  setPageSize(size);
-                  setPage(1);
-                }}
-                onChangeSearch={(q) => {
-                  setSearchQuery(q);
-                  setPage(1);
-                }}
-                onToggleErrorsOnly={() => {
-                  setErrorsOnly((prev) => !prev);
-                  setPage(1);
-                }}
-                onChangeGlobalErrorHandling={setGlobalErrorHandling}
-              />
-            </main>
-
-            {showSheetPicker && (
+          {showSheetPicker && (
               <SheetPickerModal
                 isOpen={showSheetPicker}
                 fileName={meta.fileName}
@@ -3378,7 +3552,6 @@ export default function App() {
               />
             )}
           </Suspense>
-        </>
       )}
 
       {/* Live Export Progress Banner for Organizer, Combiner, and Customer Mapping downloads */}

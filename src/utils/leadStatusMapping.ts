@@ -555,7 +555,7 @@ export function classifyReferenceFileRole(fileName: string): ReferenceFileRole |
   if (lower.startsWith('~$')) return null;
   if (!/\.(xlsx|xls|csv)$/i.test(lower)) return null;
 
-  if (/(?:^|[^a-z0-9])all[\s_-]*city[\s_-]*cold(?:$|[^a-z0-9])/i.test(fileName)) {
+  if (/(?:^|[^a-z0-9])all[\s_-]*city[\s_-]*(?:cohort|cold)(?:$|[^a-z0-9])/i.test(fileName)) {
     return 'allCityCold';
   }
   if (/(?:^|[^a-z0-9])main[\s_-]*cohort(?:$|[^a-z0-9])/i.test(fileName)) {
@@ -587,18 +587,42 @@ export function pickThreeReferenceFilesFromList(
     const rel = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name)
       .toLowerCase()
       .replace(/\\/g, '/');
+    const lowerName = file.name.toLowerCase();
     let score = 0;
     if (role === 'allCityCold') {
-      if (rel.endsWith('/extra_file/all city cold.csv') || rel === 'all city cold.csv') score += 100;
+      if (
+        rel.endsWith('/extra_file/all city cold.csv') ||
+        rel === 'all city cold.csv' ||
+        rel.endsWith('/extra_file/all city cohort.csv') ||
+        rel === 'all city cohort.csv' ||
+        rel.endsWith('/all city cohort.xlsx') ||
+        rel === 'all city cohort.xlsx'
+      ) {
+        score += 100;
+      }
       if (rel.includes('extra_file')) score += 40;
-      if (file.name.toLowerCase() === 'all city cold.csv') score += 50;
+      if (
+        lowerName === 'all city cold.csv' ||
+        lowerName === 'all city cohort.csv' ||
+        lowerName === 'all city cohort.xlsx'
+      ) {
+        score += 50;
+      }
+      if (rel.split('/').length <= 2) score += 20;
     } else if (role === 'mainCohort') {
-      if (rel.endsWith('/main cohort.xlsx') || rel === 'main cohort.xlsx') score += 100;
-      if (file.name.toLowerCase() === 'main cohort.xlsx') score += 50;
+      if (
+        rel.endsWith('/main cohort.xlsx') ||
+        rel === 'main cohort.xlsx' ||
+        rel.endsWith('/main cohort.csv') ||
+        rel === 'main cohort.csv'
+      ) {
+        score += 100;
+      }
+      if (lowerName === 'main cohort.xlsx' || lowerName === 'main cohort.csv') score += 50;
       if (rel.split('/').length <= 2) score += 20;
     } else if (role === 'ordered') {
-      if (/ts[\s_-]*ordered[\s_-]*customer/.test(file.name.toLowerCase())) score += 80;
-      if (/ordered[\s_-]*customer/.test(file.name.toLowerCase())) score += 40;
+      if (/ts[\s_-]*ordered[\s_-]*customer/.test(lowerName)) score += 80;
+      if (/ordered[\s_-]*customer/.test(lowerName)) score += 40;
       if (rel.split('/').length <= 2) score += 20;
     }
     return score;
