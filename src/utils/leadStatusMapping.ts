@@ -75,6 +75,38 @@ export function computeCategory(
   return '';
 }
 
+export type CustomerLevelLabel =
+  | 'Ultra Active'
+  | 'High Connect'
+  | 'Steady Connect'
+  | 'Low Connect'
+  | 'Dormant / Cold'
+  | 'No Answer';
+
+export function computeCustomerLevel(
+  dialed: number | null | undefined,
+  ans: number | null | undefined
+): CustomerLevelLabel {
+  if (
+    dialed === null ||
+    dialed === undefined ||
+    !Number.isFinite(dialed) ||
+    dialed <= 0 ||
+    ans === null ||
+    ans === undefined ||
+    !Number.isFinite(ans)
+  ) {
+    return 'No Answer';
+  }
+  const safeAns = Math.max(0, ans);
+  const scaled = safeAns * 100;
+  if (scaled >= 80 * dialed) return 'Ultra Active';
+  if (scaled >= 60 * dialed) return 'High Connect';
+  if (scaled >= 40 * dialed) return 'Steady Connect';
+  if (scaled >= 20 * dialed) return 'Low Connect';
+  return 'Dormant / Cold';
+}
+
 export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   // Acquisition
   '30+ S AQN Number': 'Acquisition',

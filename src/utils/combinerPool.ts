@@ -3,9 +3,11 @@ import {
   CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
+  ErrorColumnSummary,
   ErrorFileSummary,
   ErrorHandlingStrategy,
   FileFormatReport,
+  FixAllSummary,
   RowOverrideMap,
   UniqueWrapupItem,
   WrapupMapping,
@@ -13,6 +15,7 @@ import {
 import {
   buildMergedUnifiedColumns,
   canonicalizeUnifiedHeaders,
+  describeColumnTargetFormat,
   formatTimestampUtc,
   normalizeHeaderKey,
 } from './typeEngine';
@@ -855,6 +858,7 @@ export async function runPooledScanErrors(params: {
     totalRowsScanned: number;
     capped: boolean;
     fileErrorSummaries: ErrorFileSummary[];
+    columnErrorSummaries: ErrorColumnSummary[];
   }) => void;
   onError: (message: string) => void;
 }): Promise<void> {
@@ -881,6 +885,7 @@ export async function runPooledScanErrors(params: {
       totalRowsScanned: 0,
       capped: false,
       fileErrorSummaries: [],
+      columnErrorSummaries: [],
     });
     return;
   }
@@ -921,6 +926,7 @@ export async function runPooledScanErrors(params: {
     errorRows: CombinedErrorRow[];
     totalErrors: number;
     totalRowsScanned: number;
+    columnErrorCounts?: number[];
   }
 
   const pending = new Map<
@@ -1044,7 +1050,9 @@ export async function runPooledScanErrors(params: {
     }
 
     const errorRows: CombinedErrorRow[] = [];
+    const seenKeys = new Set<string>();
     const fileErrorSummaries: ErrorFileSummary[] = [];
+    const totalColCounts = new Array<number>(unifiedHeaders.length).fill(0);
     let totalErrors = 0;
     let totalRowsScanned = 0;
     let capped = false;
@@ -1054,6 +1062,11 @@ export async function runPooledScanErrors(params: {
       if (!r) continue;
       totalRowsScanned += r.totalRowsScanned;
       totalErrors += r.totalErrors;
+      if (r.columnErrorCounts) {
+        for (let c = 0; c < totalColCounts.length && c < r.columnErrorCounts.length; c++) {
+          totalColCounts[c] += r.columnErrorCounts[c] ?? 0;
+        }
+      }
       fileErrorSummaries.push({
         fileId: files[i].id,
         fileName: files[i].file.name,
@@ -1062,8 +1075,11 @@ export async function runPooledScanErrors(params: {
         rowsScanned: r.totalRowsScanned,
       });
       for (let j = 0; j < r.errorRows.length; j++) {
+        const er = r.errorRows[j];
+        if (seenKeys.has(er.key)) continue;
+        seenKeys.add(er.key);
         if (errorRows.length < maxDisplayErrors) {
-          errorRows.push(r.errorRows[j]);
+          errorRows.push(er);
         } else {
           capped = true;
           break;
@@ -1071,6 +1087,20 @@ export async function runPooledScanErrors(params: {
       }
       if (totalErrors > errorRows.length) capped = true;
     }
+
+    const columnErrorSummaries: ErrorColumnSummary[] = [];
+    for (let c = 0; c < baseColumns.length && c < totalColCounts.length; c++) {
+      if (totalColCounts[c] > 0) {
+        columnErrorSummaries.push({
+          colIndex: c,
+          colName: baseColumns[c].name,
+          targetType: baseColumns[c].type,
+          targetFormatLabel: describeColumnTargetFormat(baseColumns[c]),
+          errorCount: totalColCounts[c],
+        });
+      }
+    }
+    columnErrorSummaries.sort((a, b) => b.errorCount - a.errorCount || a.colIndex - b.colIndex);
 
     onComplete({
       headers: unifiedHeaders,
@@ -1080,10 +1110,339 @@ export async function runPooledScanErrors(params: {
       totalRowsScanned,
       capped,
       fileErrorSummaries,
+      columnErrorSummaries,
     });
   } catch (err) {
     if (token !== activeRunToken) return;
     onError(err instanceof Error ? err.message : 'Validation failed.');
+  } finally {
+    releasePoolWorkers(token, workers);
+  }
+}
+
+/**
+ * Multi-core automatic Fix All Errors pass across all files in the combiner.
+ * Mutates row cells using each column's configured target format & error strategy
+ * and returns override patches + re-verified remaining errors.
+ */
+export async function runPooledFixAllErrors(params: {
+  files: CombinerFileItem[];
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  customColumns?: ColumnConfig[];
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+  maxDisplayErrors?: number;
+  onProgress: (prog: {
+    phase: string;
+    rowsScanned: number;
+    fixedCells: number;
+    percent: number;
+    filesDone: number;
+    totalFiles: number;
+  }) => void;
+  onComplete: (result: {
+    headers: string[];
+    columns: ColumnConfig[];
+    overridesByFile: Array<{ fileId: string; patches: Array<[number, number, string]> }>;
+    errorRows: CombinedErrorRow[];
+    totalErrors: number;
+    totalRowsScanned: number;
+    capped: boolean;
+    fileErrorSummaries: ErrorFileSummary[];
+    columnErrorSummaries: ErrorColumnSummary[];
+    summary: FixAllSummary;
+  }) => void;
+  onError: (message: string) => void;
+}): Promise<void> {
+  const {
+    files,
+    applyRules,
+    globalStrategy,
+    customColumns,
+    overrides,
+    wrapupMap,
+    maxDisplayErrors = 5_000,
+    onProgress,
+    onComplete,
+    onError,
+  } = params;
+
+  if (files.length === 0) {
+    onComplete({
+      headers: [],
+      columns: [],
+      overridesByFile: [],
+      errorRows: [],
+      totalErrors: 0,
+      totalRowsScanned: 0,
+      capped: false,
+      fileErrorSummaries: [],
+      columnErrorSummaries: [],
+      summary: {
+        fixedCellsCount: 0,
+        fixedRowsCount: 0,
+        columnFixCounts: [],
+        remainingErrors: 0,
+      },
+    });
+    return;
+  }
+
+  const token = beginPoolToken();
+  let workers: Worker[] = [];
+  onProgress({
+    phase: 'Starting Fix All Errors across files…',
+    rowsScanned: 0,
+    fixedCells: 0,
+    percent: 2,
+    filesDone: 0,
+    totalFiles: files.length,
+  });
+
+  const { unifiedHeaders, baseColumns } = await buildUnifiedHeaderPlan(
+    files,
+    applyRules,
+    customColumns
+  );
+  if (token !== activeRunToken) {
+    releasePoolWorkers(token, workers);
+    return;
+  }
+
+  const poolSize = getConcurrencyLimit(files.length, 10);
+  workers = getWarmWorkers(poolSize);
+
+  const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+  const fileBytesDone = new Float64Array(files.length);
+  const fileRowsDone = new Float64Array(files.length);
+  const fileFixedDone = new Float64Array(files.length);
+
+  interface FixTaskResult {
+    ok: boolean;
+    error?: string;
+    fileId: string;
+    fileOrder: number;
+    overridesPatch: Array<[number, number, string]>;
+    fixedCellsCount: number;
+    fixedRowsCount: number;
+    columnFixCounts: number[];
+    remainingErrorRows: CombinedErrorRow[];
+    remainingTotalErrors: number;
+    remainingColumnErrorCounts: number[];
+    totalRowsScanned: number;
+  }
+
+  const pending = new Map<
+    number,
+    { fileIdx: number; resolve: (res: FixTaskResult) => void }
+  >();
+  let nextTaskId = 1;
+  let filesDone = 0;
+  let maxPct = 2;
+  let lastEmit = 0;
+
+  const emitProgress = (label: string, force = false) => {
+    if (token !== activeRunToken) return;
+    const now = performance.now();
+    if (!force && now - lastEmit < 80) return;
+    lastEmit = now;
+
+    let bytesSum = 0;
+    let rowsSum = 0;
+    let fixedSum = 0;
+    for (let i = 0; i < files.length; i++) {
+      bytesSum += fileBytesDone[i];
+      rowsSum += fileRowsDone[i];
+      fixedSum += fileFixedDone[i];
+    }
+    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
+    maxPct = pct;
+
+    onProgress({
+      phase: label,
+      rowsScanned: rowsSum,
+      fixedCells: fixedSum,
+      percent: pct,
+      filesDone,
+      totalFiles: files.length,
+    });
+  };
+
+  for (const worker of workers) {
+    worker.onmessage = (e: MessageEvent) => {
+      if (token !== activeRunToken) return;
+      const msg = e.data;
+      if (msg.type === 'POOL_TASK_PROGRESS') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          const fIdx = entry.fileIdx;
+          const fileSize = files[fIdx].file.size;
+          const bd = Math.min(fileSize, msg.bytesDone ?? 0);
+          if (bd > fileBytesDone[fIdx]) fileBytesDone[fIdx] = bd;
+          if ((msg.rowsCount ?? 0) > fileRowsDone[fIdx]) fileRowsDone[fIdx] = msg.rowsCount;
+          if ((msg.extraCount ?? 0) > fileFixedDone[fIdx]) fileFixedDone[fIdx] = msg.extraCount;
+          emitProgress(`Fixing (${filesDone}/${files.length} files · ${poolSize} threads)…`);
+        }
+      } else if (msg.type === 'POOL_TASK_DONE') {
+        const entry = pending.get(msg.taskId);
+        if (entry) {
+          pending.delete(msg.taskId);
+          entry.resolve(msg as FixTaskResult);
+        }
+      }
+    };
+    worker.onerror = (err) => {
+      if (token !== activeRunToken) return;
+      onError(err.message || 'Worker error while fixing errors.');
+    };
+  }
+
+  let cursor = 0;
+  let firstError: string | null = null;
+  const perFileResults: FixTaskResult[] = new Array(files.length);
+
+  const runWorkerLoop = async (worker: Worker) => {
+    while (token === activeRunToken && !firstError && cursor < files.length) {
+      const fIdx = cursor++;
+      const item = files[fIdx];
+      const taskId = nextTaskId++;
+
+      const res = await new Promise<FixTaskResult>((resolve) => {
+        pending.set(taskId, { fileIdx: fIdx, resolve });
+        worker.postMessage({
+          type: 'POOL_FIX_ALL_ERRORS_FILE',
+          taskId,
+          fileId: item.id,
+          fileOrder: fIdx + 1,
+          file: item.file,
+          cachedMeta: combinerIndexCache.get(item.id),
+          unifiedHeaders,
+          baseColumns,
+          applyRules,
+          globalStrategy,
+          fileOverrides: extractFileOverrides(overrides, item.id),
+          wrapupMap,
+          maxDisplayErrors,
+        });
+      });
+
+      if (token !== activeRunToken) return;
+      if (!res.ok) {
+        const rawErr = res.error || 'Fix all errors failed';
+        firstError = rawErr.startsWith('[') ? rawErr : `[${item.file.name}] ${rawErr}`;
+        return;
+      }
+
+      fileBytesDone[fIdx] = item.file.size;
+      fileRowsDone[fIdx] = res.totalRowsScanned;
+      fileFixedDone[fIdx] = res.fixedCellsCount;
+      perFileResults[fIdx] = res;
+      filesDone++;
+      emitProgress(`Fixed ${filesDone}/${files.length} files (${item.file.name})`, true);
+    }
+  };
+
+  try {
+    await Promise.all(workers.map((w) => runWorkerLoop(w)));
+    if (token !== activeRunToken) return;
+    if (firstError) {
+      onError(firstError);
+      return;
+    }
+
+    const overridesByFile: Array<{ fileId: string; patches: Array<[number, number, string]> }> = [];
+    const remainingErrorRows: CombinedErrorRow[] = [];
+    const seenKeys = new Set<string>();
+    const fileErrorSummaries: ErrorFileSummary[] = [];
+    const totalFixedColCounts = new Array<number>(unifiedHeaders.length).fill(0);
+    const totalRemainingColCounts = new Array<number>(unifiedHeaders.length).fill(0);
+    let fixedCellsCount = 0;
+    let fixedRowsCount = 0;
+    let totalErrors = 0;
+    let totalRowsScanned = 0;
+    let capped = false;
+
+    for (let i = 0; i < files.length; i++) {
+      const r = perFileResults[i];
+      if (!r) continue;
+      totalRowsScanned += r.totalRowsScanned;
+      fixedCellsCount += r.fixedCellsCount;
+      fixedRowsCount += r.fixedRowsCount;
+      totalErrors += r.remainingTotalErrors;
+      if (r.overridesPatch.length > 0) {
+        overridesByFile.push({ fileId: files[i].id, patches: r.overridesPatch });
+      }
+      for (let c = 0; c < unifiedHeaders.length; c++) {
+        totalFixedColCounts[c] += r.columnFixCounts[c] ?? 0;
+        totalRemainingColCounts[c] += r.remainingColumnErrorCounts[c] ?? 0;
+      }
+      fileErrorSummaries.push({
+        fileId: files[i].id,
+        fileName: files[i].file.name,
+        fileOrder: i + 1,
+        errorCount: r.remainingTotalErrors,
+        rowsScanned: r.totalRowsScanned,
+      });
+      for (let j = 0; j < r.remainingErrorRows.length; j++) {
+        const er = r.remainingErrorRows[j];
+        if (seenKeys.has(er.key)) continue;
+        seenKeys.add(er.key);
+        if (remainingErrorRows.length < maxDisplayErrors) {
+          remainingErrorRows.push(er);
+        } else {
+          capped = true;
+          break;
+        }
+      }
+      if (totalErrors > remainingErrorRows.length) capped = true;
+    }
+
+    const columnErrorSummaries: ErrorColumnSummary[] = [];
+    const columnFixCounts: FixAllSummary['columnFixCounts'] = [];
+    for (let c = 0; c < baseColumns.length && c < unifiedHeaders.length; c++) {
+      if (totalRemainingColCounts[c] > 0) {
+        columnErrorSummaries.push({
+          colIndex: c,
+          colName: baseColumns[c].name,
+          targetType: baseColumns[c].type,
+          targetFormatLabel: describeColumnTargetFormat(baseColumns[c]),
+          errorCount: totalRemainingColCounts[c],
+        });
+      }
+      if (totalFixedColCounts[c] > 0) {
+        columnFixCounts.push({
+          colIndex: c,
+          colName: baseColumns[c].name,
+          targetFormatLabel: describeColumnTargetFormat(baseColumns[c]),
+          fixedCount: totalFixedColCounts[c],
+        });
+      }
+    }
+    columnErrorSummaries.sort((a, b) => b.errorCount - a.errorCount || a.colIndex - b.colIndex);
+    columnFixCounts.sort((a, b) => b.fixedCount - a.fixedCount || a.colIndex - b.colIndex);
+
+    onComplete({
+      headers: unifiedHeaders,
+      columns: baseColumns,
+      overridesByFile,
+      errorRows: remainingErrorRows,
+      totalErrors,
+      totalRowsScanned,
+      capped,
+      fileErrorSummaries,
+      columnErrorSummaries,
+      summary: {
+        fixedCellsCount,
+        fixedRowsCount,
+        columnFixCounts,
+        remainingErrors: totalErrors,
+      },
+    });
+  } catch (err) {
+    if (token !== activeRunToken) return;
+    onError(err instanceof Error ? err.message : 'Fix all errors failed.');
   } finally {
     releasePoolWorkers(token, workers);
   }

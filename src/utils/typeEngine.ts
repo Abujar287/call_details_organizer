@@ -1331,13 +1331,25 @@ export interface RowEvaluation {
  * - Same-month Universal_Date_time date != Date column -> error flagged on Date cell
  * - Universal_Date_time hour != Hour column -> error flagged on Hour cell
  */
+function getEffectiveDateOrderForCol(
+  col: ColumnConfig | undefined,
+  fallbackOrder: 'DMY' | 'MDY',
+  isOverridden: boolean
+): 'DMY' | 'MDY' {
+  if (!isOverridden || !col || col.type !== 'date') return col?.dateOrderHint || fallbackOrder;
+  if (col.dateFormat === 'MM/DD/YYYY') return 'MDY';
+  if (col.dateFormat === 'DD/MM/YYYY' || col.dateFormat === 'DD-MM-YYYY') return 'DMY';
+  return col.dateOrderHint || fallbackOrder;
+}
+
 export function evaluateRow(
   srcRow: string[],
   columns: ColumnConfig[],
   globalStrategy: ErrorHandlingStrategy,
   timeCtx: TimeRuleContext | null,
   wrapupMap?: WrapupMapping,
-  autoFix?: CombinedAutoFixOptions
+  autoFix?: CombinedAutoFixOptions,
+  overriddenRow?: Record<number, string>
 ): RowEvaluation {
   let dtParts: ParsedDateParts | null = null;
   let dtDate: string | null = null;
@@ -1353,11 +1365,24 @@ export function evaluateRow(
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
+  let dtHint: 'DMY' | 'MDY' = timeCtx?.dtDateOrderHint || 'DMY';
+  let dateHint: 'DMY' | 'MDY' = timeCtx?.dateDateOrderHint || 'DMY';
+  if (overriddenRow && timeCtx) {
+    if (timeCtx.dtColIndex !== null && overriddenRow[timeCtx.dtColIndex] !== undefined) {
+      const dtCol = columns.find((col) => col.index === timeCtx.dtColIndex);
+      dtHint = getEffectiveDateOrderForCol(dtCol, dtHint, true);
+    }
+    if (timeCtx.dateColIndex !== null && overriddenRow[timeCtx.dateColIndex] !== undefined) {
+      const dateCol = columns.find((col) => col.index === timeCtx.dateColIndex);
+      dateHint = getEffectiveDateOrderForCol(dateCol, dateHint, true);
+    }
+  }
+
   if (timeCtx) {
     const expMonthKey = timeCtx.expectedMonthKey ?? null;
     if (timeCtx.dtColIndex !== null) {
       const rawDt = srcRow[timeCtx.dtColIndex];
-      dtParts = parseDatePartsSmart(rawDt, timeCtx.dtDateOrderHint, expMonthKey);
+      dtParts = parseDatePartsSmart(rawDt, dtHint, expMonthKey);
       if (dtParts) {
         dtDate = `${dtParts.year}-${pad2(dtParts.month)}-${pad2(dtParts.day)}`;
         dtHour = dtParts.hour;
@@ -1365,7 +1390,7 @@ export function evaluateRow(
     }
     if (timeCtx.dateColIndex !== null) {
       const rawDateCell = srcRow[timeCtx.dateColIndex];
-      colDate = extractDateOnly(rawDateCell, timeCtx.dateDateOrderHint, expMonthKey);
+      colDate = extractDateOnly(rawDateCell, dateHint, expMonthKey);
       const dtMonthKey = dtDate ? dtDate.slice(0, 7) : null;
       const colMonthKey = colDate
         ? colDate.slice(0, 7)
@@ -1387,7 +1412,7 @@ export function evaluateRow(
     if (timeCtx.hourColIndex !== null) {
       colHour = extractHourSmart(
         srcRow[timeCtx.hourColIndex],
-        timeCtx.dtDateOrderHint,
+        dtHint,
         timeCtx.expectedMonthKey
       );
     }
@@ -1576,6 +1601,7 @@ export function evaluateRow(
       continue;
     }
 
+    const isColOverridden = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
     const base: CellConversionResult =
       timeCtx &&
       col.index === timeCtx.hourColIndex &&
@@ -1588,7 +1614,7 @@ export function evaluateRow(
             status: 'ok',
             original: rawCell ?? '',
           }
-        : convertCell(rawCell, col, globalStrategy);
+        : convertCell(rawCell, col, globalStrategy, isColOverridden);
 
     if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
       const strategy: ErrorHandlingStrategy =
@@ -1686,7 +1712,8 @@ export function convertCellDisplayOnly(
   rawValue: string | undefined | null,
   col: ColumnConfig,
   globalStrategy: ErrorHandlingStrategy,
-  forceErrorStrategy?: ErrorHandlingStrategy
+  forceErrorStrategy?: ErrorHandlingStrategy,
+  isOverridden = false
 ): string {
   const original = rawValue ?? '';
   if (isBlank(original)) return '';
@@ -1754,7 +1781,8 @@ export function convertCellDisplayOnly(
       return strategy === 'null' ? '' : strategy === 'zero' ? '0' : original;
     }
     case 'date': {
-      const parts = parseDatePartsSmart(trimmed, col.dateOrderHint || 'DMY', col.expectedMonthKey);
+      const orderHint = getEffectiveDateOrderForCol(col, col.dateOrderHint || 'DMY', isOverridden);
+      const parts = parseDatePartsSmart(trimmed, orderHint, col.expectedMonthKey);
       if (!parts) {
         return strategy === 'null' ? '' : strategy === 'zero' ? '0' : original;
       }
@@ -1770,7 +1798,8 @@ export function checkRowHasErrorFast(
   srcRow: string[],
   columns: ColumnConfig[],
   timeCtx: TimeRuleContext | null,
-  autoFix?: CombinedAutoFixOptions
+  autoFix?: CombinedAutoFixOptions,
+  overriddenRow?: Record<number, string>
 ): boolean {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -1781,15 +1810,28 @@ export function checkRowHasErrorFast(
   let hourMismatch = false;
   let autoFixHourFromDt = false;
 
+  let dtHint: 'DMY' | 'MDY' = timeCtx?.dtDateOrderHint || 'DMY';
+  let dateHint: 'DMY' | 'MDY' = timeCtx?.dateDateOrderHint || 'DMY';
+  if (overriddenRow && timeCtx) {
+    if (timeCtx.dtColIndex !== null && overriddenRow[timeCtx.dtColIndex] !== undefined) {
+      const dtCol = columns.find((col) => col.index === timeCtx.dtColIndex);
+      dtHint = getEffectiveDateOrderForCol(dtCol, dtHint, true);
+    }
+    if (timeCtx.dateColIndex !== null && overriddenRow[timeCtx.dateColIndex] !== undefined) {
+      const dateCol = columns.find((col) => col.index === timeCtx.dateColIndex);
+      dateHint = getEffectiveDateOrderForCol(dateCol, dateHint, true);
+    }
+  }
+
   if (timeCtx) {
     const expMonthKey = timeCtx.expectedMonthKey ?? null;
     if (timeCtx.dtColIndex !== null) {
-      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], timeCtx.dtDateOrderHint, expMonthKey);
+      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], dtHint, expMonthKey);
       if (dtParts) dtHour = dtParts.hour;
     }
     if (timeCtx.dateColIndex !== null) {
       const rawDateCell = srcRow[timeCtx.dateColIndex];
-      colParts = parseDatePartsSmart(rawDateCell, timeCtx.dateDateOrderHint, expMonthKey);
+      colParts = parseDatePartsSmart(rawDateCell, dateHint, expMonthKey);
       if (dtParts) {
         const expYm = parseYearMonthInts(expMonthKey);
         const dtMatchesFile = !expYm || (dtParts.year === expYm.year && dtParts.month === expYm.month);
@@ -1823,7 +1865,7 @@ export function checkRowHasErrorFast(
     if (timeCtx.hourColIndex !== null) {
       colHour = extractHourSmart(
         srcRow[timeCtx.hourColIndex],
-        timeCtx.dtDateOrderHint,
+        dtHint,
         timeCtx.expectedMonthKey
       );
       if (dtHour !== null && colHour !== null && dtHour !== colHour) {
@@ -1890,11 +1932,14 @@ export function checkRowHasErrorFast(
         if (!TRUTH_VALUES.has(lower) && !FALSE_VALUES.has(lower)) return true;
         break;
       }
-      case 'date':
-        if (!parseDatePartsSmart(trimmed, col.dateOrderHint || 'DMY', col.expectedMonthKey)) {
+      case 'date': {
+        const isOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
+        const orderHint = getEffectiveDateOrderForCol(col, col.dateOrderHint || 'DMY', isOv);
+        if (!parseDatePartsSmart(trimmed, orderHint, col.expectedMonthKey)) {
           return true;
         }
         break;
+      }
     }
   }
 
@@ -1911,7 +1956,8 @@ export function evaluateRowToDisplayArray(
   timeCtx: TimeRuleContext | null,
   outDisplay: string[],
   wrapupMap?: WrapupMapping,
-  autoFix?: CombinedAutoFixOptions
+  autoFix?: CombinedAutoFixOptions,
+  overriddenRow?: Record<number, string>
 ): void {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -1924,18 +1970,31 @@ export function evaluateRowToDisplayArray(
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
+  let dtHint: 'DMY' | 'MDY' = timeCtx?.dtDateOrderHint || 'DMY';
+  let dateHint: 'DMY' | 'MDY' = timeCtx?.dateDateOrderHint || 'DMY';
+  if (overriddenRow && timeCtx) {
+    if (timeCtx.dtColIndex !== null && overriddenRow[timeCtx.dtColIndex] !== undefined) {
+      const dtCol = columns.find((col) => col.index === timeCtx.dtColIndex);
+      dtHint = getEffectiveDateOrderForCol(dtCol, dtHint, true);
+    }
+    if (timeCtx.dateColIndex !== null && overriddenRow[timeCtx.dateColIndex] !== undefined) {
+      const dateCol = columns.find((col) => col.index === timeCtx.dateColIndex);
+      dateHint = getEffectiveDateOrderForCol(dateCol, dateHint, true);
+    }
+  }
+
   if (timeCtx) {
     const expMonthKey = timeCtx.expectedMonthKey ?? null;
     if (timeCtx.dtColIndex !== null) {
       const rawDt = srcRow[timeCtx.dtColIndex];
-      dtParts = parseDatePartsSmart(rawDt, timeCtx.dtDateOrderHint, expMonthKey);
+      dtParts = parseDatePartsSmart(rawDt, dtHint, expMonthKey);
       if (dtParts) {
         dtHour = dtParts.hour;
       }
     }
     if (timeCtx.dateColIndex !== null) {
       const rawDateCell = srcRow[timeCtx.dateColIndex];
-      colParts = parseDatePartsSmart(rawDateCell, timeCtx.dateDateOrderHint, expMonthKey);
+      colParts = parseDatePartsSmart(rawDateCell, dateHint, expMonthKey);
 
       if (dtParts) {
         const expYm = parseYearMonthInts(expMonthKey);
@@ -1958,7 +2017,7 @@ export function evaluateRowToDisplayArray(
     if (timeCtx.hourColIndex !== null) {
       colHour = extractHourSmart(
         srcRow[timeCtx.hourColIndex],
-        timeCtx.dtDateOrderHint,
+        dtHint,
         timeCtx.expectedMonthKey
       );
     }
@@ -2087,21 +2146,23 @@ export function evaluateRowToDisplayArray(
     if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
+      const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
       if (strategy === 'null') outDisplay[c] = '';
       else if (strategy === 'zero') outDisplay[c] = '0';
-      else outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
+      else outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy, isColOv);
       continue;
     }
 
     if (timeCtx && col.index === timeCtx.hourColIndex && hourMismatch) {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
+      const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
       if (strategy === 'null') outDisplay[c] = '';
       else if (strategy === 'zero') outDisplay[c] = '0';
       else if (col.type === 'integer' && !isBlank(rawCell) && colHour !== null) {
         outDisplay[c] = String(colHour);
       } else {
-        outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
+        outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy, isColOv);
       }
       continue;
     }
@@ -2117,7 +2178,8 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy);
+    const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
+    outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy, isColOv);
   }
 }
 
@@ -2182,7 +2244,8 @@ export function evaluateRowToExcelCells(
   preparedCols: PreparedExcelColumnMeta[],
   timeCtx: TimeRuleContext | null,
   wrapupMap?: WrapupMapping,
-  autoFix?: CombinedAutoFixOptions
+  autoFix?: CombinedAutoFixOptions,
+  overriddenRow?: Record<number, string>
 ): ExcelCellObjectLight[] {
   let dtParts: ParsedDateParts | null = null;
   let colParts: ParsedDateParts | null = null;
@@ -2195,15 +2258,28 @@ export function evaluateRowToExcelCells(
   let effectiveHour: number | null = null;
   let talktimeSec: number | null = null;
 
+  let dtHint: 'DMY' | 'MDY' = timeCtx?.dtDateOrderHint || 'DMY';
+  let dateHint: 'DMY' | 'MDY' = timeCtx?.dateDateOrderHint || 'DMY';
+  if (overriddenRow && timeCtx) {
+    if (timeCtx.dtColIndex !== null && overriddenRow[timeCtx.dtColIndex] !== undefined) {
+      const dtMeta = preparedCols.find((m) => m.col.index === timeCtx.dtColIndex);
+      dtHint = getEffectiveDateOrderForCol(dtMeta?.col, dtHint, true);
+    }
+    if (timeCtx.dateColIndex !== null && overriddenRow[timeCtx.dateColIndex] !== undefined) {
+      const dateMeta = preparedCols.find((m) => m.col.index === timeCtx.dateColIndex);
+      dateHint = getEffectiveDateOrderForCol(dateMeta?.col, dateHint, true);
+    }
+  }
+
   if (timeCtx) {
     const expMonthKey = timeCtx.expectedMonthKey ?? null;
     if (timeCtx.dtColIndex !== null) {
-      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], timeCtx.dtDateOrderHint, expMonthKey);
+      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], dtHint, expMonthKey);
       if (dtParts) dtHour = dtParts.hour;
     }
     if (timeCtx.dateColIndex !== null) {
       const rawDateCell = srcRow[timeCtx.dateColIndex];
-      colParts = parseDatePartsSmart(rawDateCell, timeCtx.dateDateOrderHint, expMonthKey);
+      colParts = parseDatePartsSmart(rawDateCell, dateHint, expMonthKey);
       if (dtParts) {
         const expYm = parseYearMonthInts(expMonthKey);
         const dtMatchesFile = !expYm || (dtParts.year === expYm.year && dtParts.month === expYm.month);
@@ -2223,7 +2299,7 @@ export function evaluateRowToExcelCells(
     if (timeCtx.hourColIndex !== null) {
       colHour = extractHourSmart(
         srcRow[timeCtx.hourColIndex],
-        timeCtx.dtDateOrderHint,
+        dtHint,
         timeCtx.expectedMonthKey
       );
     }
@@ -2477,7 +2553,9 @@ export function evaluateRowToExcelCells(
         break;
       }
       case 'date': {
-        const parts = parseDatePartsSmart(trimmed, col.dateOrderHint || 'DMY', col.expectedMonthKey);
+        const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
+        const orderHint = getEffectiveDateOrderForCol(col, col.dateOrderHint || 'DMY', isColOv);
+        const parts = parseDatePartsSmart(trimmed, orderHint, col.expectedMonthKey);
         if (!parts) {
           outRow[c] = errorCell();
         } else {
@@ -2643,7 +2721,8 @@ function applyErrorFallback(
 export function convertCell(
   rawValue: string | undefined | null,
   col: ColumnConfig,
-  globalStrategy: ErrorHandlingStrategy
+  globalStrategy: ErrorHandlingStrategy,
+  isOverridden = false
 ): CellConversionResult {
   const original = rawValue ?? '';
   if (isBlank(original)) {
@@ -2735,9 +2814,10 @@ export function convertCell(
       return applyErrorFallback(original, 'Expected true/false, 1/0, or yes/no', strategy);
     }
     case 'date': {
+      const orderHint = getEffectiveDateOrderForCol(col, col.dateOrderHint || 'DMY', isOverridden);
       const parts = parseDatePartsSmart(
         trimmed,
-        col.dateOrderHint || 'DMY',
+        orderHint,
         col.expectedMonthKey
       );
       if (!parts) {
@@ -2747,6 +2827,274 @@ export function convertCell(
       return { display: formatted, exportValue: formatted, status: 'ok', original };
     }
   }
+}
+
+export function describeColumnTargetFormat(col: ColumnConfig): string {
+  switch (col.type) {
+    case 'date':
+      return col.dateFormat === 'custom'
+        ? col.customDateFormat.trim() || 'YYYY-MM-DD'
+        : col.dateFormat;
+    case 'duration':
+      return col.durationFormat;
+    case 'integer':
+      return 'Integer';
+    case 'decimal':
+      return `Decimal (${col.decimalPlaces}dp)`;
+    case 'currency':
+      return `Currency (${col.decimalPlaces}dp)`;
+    case 'boolean':
+      return 'Boolean';
+    case 'time_period':
+      return 'Time Period';
+    case 'talktime_mapping':
+      return 'Talktime Map';
+    default:
+      return 'Text';
+  }
+}
+
+export interface RowCellFix {
+  colIndex: number;
+  colName: string;
+  value: string;
+  targetFormat: string;
+}
+
+/**
+ * Computes concrete cell mutations that eliminate every detectable validation/format error
+ * on `srcRow` using the active column target formats and error-handling strategy.
+ * Guarantees that applying these mutations leaves zero false-positive errors on re-scan.
+ */
+export function computeRowErrorFixes(
+  srcRow: string[],
+  columns: ColumnConfig[],
+  globalStrategy: ErrorHandlingStrategy,
+  timeCtx: TimeRuleContext | null,
+  overriddenRow?: Record<number, string>
+): RowCellFix[] {
+  const fixes: RowCellFix[] = [];
+  const fixedColSet = new Set<number>();
+
+  let dtParts: ParsedDateParts | null = null;
+  let colParts: ParsedDateParts | null = null;
+  let autoFixDateFromDt = false;
+  let dateMismatch = false;
+  let dtHour: number | null = null;
+  let colHour: number | null = null;
+  let hourMismatch = false;
+
+  let dtHint: 'DMY' | 'MDY' = timeCtx?.dtDateOrderHint || 'DMY';
+  let dateHint: 'DMY' | 'MDY' = timeCtx?.dateDateOrderHint || 'DMY';
+  if (overriddenRow && timeCtx) {
+    if (timeCtx.dtColIndex !== null && overriddenRow[timeCtx.dtColIndex] !== undefined) {
+      const dtCol = columns.find((c) => c.index === timeCtx.dtColIndex);
+      dtHint = getEffectiveDateOrderForCol(dtCol, dtHint, true);
+    }
+    if (timeCtx.dateColIndex !== null && overriddenRow[timeCtx.dateColIndex] !== undefined) {
+      const dateCol = columns.find((c) => c.index === timeCtx.dateColIndex);
+      dateHint = getEffectiveDateOrderForCol(dateCol, dateHint, true);
+    }
+  }
+
+  if (timeCtx) {
+    const expMonthKey = timeCtx.expectedMonthKey ?? null;
+    if (timeCtx.dtColIndex !== null) {
+      dtParts = parseDatePartsSmart(srcRow[timeCtx.dtColIndex], dtHint, expMonthKey);
+      if (dtParts) dtHour = dtParts.hour;
+    }
+
+    if (timeCtx.dateColIndex !== null) {
+      const dateCol = columns.find((c) => c.index === timeCtx.dateColIndex);
+      const rawDateCell = srcRow[timeCtx.dateColIndex];
+      colParts = parseDatePartsSmart(rawDateCell, dateHint, expMonthKey);
+      if (dtParts) {
+        const expYm = parseYearMonthInts(expMonthKey);
+        const dtMatchesFile = !expYm || (dtParts.year === expYm.year && dtParts.month === expYm.month);
+        const colYm = colParts
+          ? { year: colParts.year, month: colParts.month }
+          : parseYearMonthInts(parseMonthYearToken(rawDateCell));
+        if (colYm) {
+          const dateDiffersByMonth = colYm.year !== dtParts.year || colYm.month !== dtParts.month;
+          const dateOffFileMonth = expYm !== null && (colYm.year !== expYm.year || colYm.month !== expYm.month);
+          if ((dateDiffersByMonth || dateOffFileMonth) && dtMatchesFile) {
+            autoFixDateFromDt = true;
+          }
+        }
+        if (!autoFixDateFromDt && colParts) {
+          if (
+            dtParts.year !== colParts.year ||
+            dtParts.month !== colParts.month ||
+            dtParts.day !== colParts.day
+          ) {
+            dateMismatch = true;
+          }
+        }
+        const dateInvalidNonBlank = !isBlank(rawDateCell) && colParts === null;
+        if (dateMismatch || dateInvalidNonBlank || autoFixDateFromDt) {
+          const formatted =
+            dateCol && dateCol.type === 'date'
+              ? formatDateParts(dtParts, dateCol.dateFormat, dateCol.customDateFormat)
+              : `${dtParts.year}-${pad2(dtParts.month)}-${pad2(dtParts.day)}`;
+          if ((rawDateCell ?? '').trim() !== formatted) {
+            fixes.push({
+              colIndex: timeCtx.dateColIndex,
+              colName: dateCol?.name || 'Date',
+              value: formatted,
+              targetFormat: dateCol ? describeColumnTargetFormat(dateCol) : 'YYYY-MM-DD',
+            });
+            fixedColSet.add(timeCtx.dateColIndex);
+          }
+        }
+      }
+    }
+
+    if (timeCtx.hourColIndex !== null) {
+      const hourCol = columns.find((c) => c.index === timeCtx.hourColIndex);
+      const rawHourCell = srcRow[timeCtx.hourColIndex];
+      colHour = extractHourSmart(rawHourCell, dtHint, timeCtx.expectedMonthKey);
+      if (dtHour !== null && colHour !== null && dtHour !== colHour) {
+        hourMismatch = true;
+      }
+      if (dtHour !== null && (hourMismatch || (colHour === null && !isBlank(rawHourCell)))) {
+        const formatted = String(dtHour);
+        if ((rawHourCell ?? '').trim() !== formatted) {
+          fixes.push({
+            colIndex: timeCtx.hourColIndex,
+            colName: hourCol?.name || 'Hour',
+            value: formatted,
+            targetFormat: hourCol ? describeColumnTargetFormat(hourCol) : 'Integer',
+          });
+          fixedColSet.add(timeCtx.hourColIndex);
+        }
+      }
+    }
+  }
+
+  for (let c = 0; c < columns.length; c++) {
+    const col = columns[c];
+    if (
+      col.type === 'time_period' ||
+      col.type === 'talktime_mapping' ||
+      col.type === 'string' ||
+      col.index < 0 ||
+      fixedColSet.has(col.index)
+    ) {
+      continue;
+    }
+
+    const rawCell = srcRow[col.index];
+    if (timeCtx) {
+      if (col.index === timeCtx.statusColIndex) continue;
+      if (col.index === timeCtx.talktimeColIndex && isNullLikeValue(rawCell)) continue;
+      if (col.index === timeCtx.talktimeHisColIndex && isZeroDurationValue(rawCell)) continue;
+      if (col.index === timeCtx.wrapupColIndex) continue;
+      if (col.index === timeCtx.dateColIndex && autoFixDateFromDt && dtParts) continue;
+    }
+
+    if (isBlank(rawCell)) continue;
+    const trimmed = rawCell.trim();
+    const strategy: ErrorHandlingStrategy =
+      col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
+    const fallbackZeroOrBlank = strategy === 'zero' ? '0' : '';
+
+    switch (col.type) {
+      case 'duration': {
+        if (parseDurationSeconds(trimmed, true) === null) {
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: fallbackZeroOrBlank,
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+      case 'integer': {
+        if (timeCtx && col.index === timeCtx.hourColIndex && colHour !== null) {
+          break;
+        }
+        const parsed = parseLocalizedNumber(trimmed);
+        if (!parsed.valid) {
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: fallbackZeroOrBlank,
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        } else if (!parsed.isIntegerToken || !Number.isInteger(parsed.value)) {
+          const fixedInt =
+            strategy === 'null'
+              ? ''
+              : strategy === 'zero'
+                ? '0'
+                : String(Math.round(parsed.value));
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: fixedInt,
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+      case 'decimal': {
+        const parsed = parseLocalizedNumber(trimmed);
+        if (!parsed.valid) {
+          const precision = Math.max(0, Math.min(8, col.decimalPlaces));
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: strategy === 'zero' ? (0).toFixed(precision) : '',
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+      case 'currency': {
+        const { cleaned } = stripCurrency(trimmed);
+        const parsed = parseLocalizedNumber(cleaned);
+        if (!parsed.valid) {
+          const precision = Math.max(0, Math.min(8, col.decimalPlaces));
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: strategy === 'zero' ? (0).toFixed(precision) : '',
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+      case 'boolean': {
+        const lower = trimmed.toLowerCase();
+        if (!TRUTH_VALUES.has(lower) && !FALSE_VALUES.has(lower)) {
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: strategy === 'zero' ? 'false' : '',
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+      case 'date': {
+        const isOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
+        const orderHint = getEffectiveDateOrderForCol(col, col.dateOrderHint || 'DMY', isOv);
+        if (!parseDatePartsSmart(trimmed, orderHint, col.expectedMonthKey)) {
+          // Date columns cannot safely take '0' (would fail re-scan); clear invalid unrecoverable dates to empty.
+          fixes.push({
+            colIndex: col.index,
+            colName: col.name,
+            value: '',
+            targetFormat: describeColumnTargetFormat(col),
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  return fixes;
 }
 
 export function createColumnsFromSamples(

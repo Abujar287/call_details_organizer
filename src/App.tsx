@@ -26,9 +26,11 @@ import {
   CustomerMappingRow,
   CustomerMappingSummaryStats,
   DatasetMeta,
+  ErrorColumnSummary,
   ErrorFileSummary,
   ErrorHandlingStrategy,
   ExportFormat,
+  FixAllSummary,
   OrderedCustomerRefMeta,
   ParseProgress,
   ReferenceFilesMetaMap,
@@ -219,7 +221,11 @@ export default function App() {
   const errorScanStartRef = useRef<number>(0);
   const [errorScanDurationMs, setErrorScanDurationMs] = useState<number | null>(null);
   const [errorFileSummaries, setErrorFileSummaries] = useState<ErrorFileSummary[]>([]);
+  const [errorColumnSummaries, setErrorColumnSummaries] = useState<ErrorColumnSummary[]>([]);
+  const [isFixingErrors, setIsFixingErrors] = useState(false);
+  const [lastFixSummary, setLastFixSummary] = useState<FixAllSummary | null>(null);
   const [combinerOverrides, setCombinerOverrides] = useState<RowOverrideMap>({});
+  const [combinerOverridesVersion, setCombinerOverridesVersion] = useState(0);
 
   const [isCombining, setIsCombining] = useState(false);
   const [combineProgress, setCombineProgress] =
@@ -674,10 +680,78 @@ export default function App() {
           setTotalRowsScanned(msg.totalRowsScanned ?? 0);
           setErrorsCapped(Boolean(msg.capped));
           setErrorFileSummaries(msg.fileErrorSummaries ?? []);
+          setErrorColumnSummaries(msg.columnErrorSummaries ?? []);
           setHasScannedErrors(true);
           setIsScanningErrors(false);
           setErrorScanProgress(null);
           if (errElapsed !== null) setErrorScanDurationMs(errElapsed);
+          break;
+        }
+        case 'COMBINED_FIX_PROGRESS': {
+          setErrorScanProgress((prev) => ({
+            phase: msg.phase,
+            rowsScanned: msg.rowsScanned,
+            errorsFound: msg.fixedCells ?? 0,
+            percent: msg.percent,
+            filesDone: msg.filesDone,
+            totalFiles: msg.totalFiles,
+            startedAt: prev?.startedAt ?? Date.now(),
+          }));
+          break;
+        }
+        case 'COMBINED_FIX_DONE': {
+          const fixElapsed =
+            errorScanStartRef.current > 0
+              ? Math.max(0, performance.now() - errorScanStartRef.current)
+              : null;
+          const overridesByFile = (msg.overridesByFile ?? []) as Array<{
+            fileId: string;
+            patches: Array<[number, number, string]>;
+          }>;
+          setCombinerOverrides((prev) => {
+            if (overridesByFile.length === 0) return prev;
+            const next: RowOverrideMap = { ...prev };
+            for (const fEntry of overridesByFile) {
+              for (const [rowIdx, colIdx, val] of fEntry.patches) {
+                const key = `${fEntry.fileId}:${rowIdx}`;
+                next[key] = {
+                  ...(next[key] ?? {}),
+                  [colIdx]: val,
+                };
+              }
+            }
+            return next;
+          });
+          setCombinerOverridesVersion((v) => v + 1);
+          const resetFix: CombinedAutoFixOptions = {
+            fixDateFromUniversal: false,
+            fixHourFromUniversal: false,
+            fixTypeErrors: 'none',
+          };
+          combinerAutoFixRef.current = resetFix;
+          setCombinerAutoFix(resetFix);
+          setCustomerMappingStale(true);
+          setErrorHeaders(msg.headers ?? []);
+          setErrorColumns(msg.columns ?? []);
+          setErrorRows(msg.errorRows ?? []);
+          setTotalErrors(msg.totalErrors ?? 0);
+          setTotalRowsScanned(msg.totalRowsScanned ?? 0);
+          setErrorsCapped(Boolean(msg.capped));
+          setErrorFileSummaries(msg.fileErrorSummaries ?? []);
+          setErrorColumnSummaries(msg.columnErrorSummaries ?? []);
+          setLastFixSummary(msg.summary ?? null);
+          setHasScannedErrors(true);
+          setIsFixingErrors(false);
+          setErrorScanProgress(null);
+          if (fixElapsed !== null) setErrorScanDurationMs(fixElapsed);
+          const sum = msg.summary as FixAllSummary | undefined;
+          if (sum) {
+            showToast(
+              sum.fixedCellsCount > 0
+                ? `Fixed ${sum.fixedCellsCount.toLocaleString()} cell${sum.fixedCellsCount === 1 ? '' : 's'} across ${sum.fixedRowsCount.toLocaleString()} row${sum.fixedRowsCount === 1 ? '' : 's'}`
+                : 'No fixable errors remaining'
+            );
+          }
           break;
         }
         case 'COMBINE_PROGRESS': {
@@ -1856,7 +1930,11 @@ export default function App() {
     setErrorScanDurationMs(null);
     setErrorsCapped(false);
     setErrorFileSummaries([]);
+    setErrorColumnSummaries([]);
+    setIsFixingErrors(false);
+    setLastFixSummary(null);
     setCombinerOverrides({});
+    setCombinerOverridesVersion((v) => v + 1);
     setCombinerWrapupMap({});
     setCombinerPreviewData({
       mode: 'combined',
@@ -1892,6 +1970,7 @@ export default function App() {
         prev.map((col) => (col.id === colId ? { ...col, ...patch } : col))
       );
       setCustomerMappingStale(true);
+      setLastFixSummary(null);
     },
     []
   );
@@ -1950,6 +2029,7 @@ export default function App() {
         )
       );
       setCustomerMappingStale(true);
+      setLastFixSummary(null);
       showToast('Auto-detected column types');
     };
     if (typeEngineModuleCache) {
@@ -1965,6 +2045,7 @@ export default function App() {
       prev.map((col) => (col.isComputed ? col : { ...col, type: 'string' }))
     );
     setCustomerMappingStale(true);
+    setLastFixSummary(null);
     showToast('All columns set to Text');
   }, [showToast]);
 
@@ -2045,6 +2126,7 @@ export default function App() {
       const startedAt = Date.now();
       errorScanStartRef.current = performance.now();
       setErrorScanDurationMs(null);
+      setLastFixSummary(null);
       setIsScanningErrors(true);
       setCombineError(null);
       setErrorScanProgress({
@@ -2077,6 +2159,7 @@ export default function App() {
               setTotalRowsScanned(res.totalRowsScanned);
               setErrorsCapped(res.capped);
               setErrorFileSummaries(res.fileErrorSummaries ?? []);
+              setErrorColumnSummaries(res.columnErrorSummaries ?? []);
               setHasScannedErrors(true);
               setIsScanningErrors(false);
               setErrorScanProgress(null);
@@ -2115,9 +2198,124 @@ export default function App() {
     ]
   );
 
+  const handleFixAllCombinerErrors = useCallback(() => {
+    if (combinerFiles.length === 0) return;
+    const customCols = combinerColumnsRef.current;
+    const worker = ensureWorker();
+    const startedAt = Date.now();
+    errorScanStartRef.current = performance.now();
+    setErrorScanDurationMs(null);
+    setIsFixingErrors(true);
+    setCombineError(null);
+    setErrorScanProgress({
+      phase: 'Applying target column formats & fixing errors…',
+      rowsScanned: 0,
+      errorsFound: 0,
+      percent: 2,
+      filesDone: 0,
+      totalFiles: combinerFiles.length,
+      startedAt,
+    });
+
+    if (combinerFiles.length > 1) {
+      void loadCombinerPool().then(({ runPooledFixAllErrors }) =>
+        runPooledFixAllErrors({
+          files: combinerFiles,
+          applyRules: combinerApplyRules,
+          globalStrategy: globalErrorHandling,
+          customColumns: customCols.length > 0 ? customCols : undefined,
+          overrides: combinerOverrides,
+          wrapupMap: combinerWrapupMap,
+          onProgress: (prog) =>
+            setErrorScanProgress({
+              phase: prog.phase,
+              rowsScanned: prog.rowsScanned,
+              errorsFound: prog.fixedCells,
+              percent: prog.percent,
+              filesDone: prog.filesDone,
+              totalFiles: prog.totalFiles,
+              startedAt,
+            }),
+          onComplete: (res) => {
+            const fixElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
+            setCombinerOverrides((prev) => {
+              if (res.overridesByFile.length === 0) return prev;
+              const next: RowOverrideMap = { ...prev };
+              for (const fEntry of res.overridesByFile) {
+                for (const [rowIdx, colIdx, val] of fEntry.patches) {
+                  const key = `${fEntry.fileId}:${rowIdx}`;
+                  next[key] = {
+                    ...(next[key] ?? {}),
+                    [colIdx]: val,
+                  };
+                }
+              }
+              return next;
+            });
+            setCombinerOverridesVersion((v) => v + 1);
+            const resetFix: CombinedAutoFixOptions = {
+              fixDateFromUniversal: false,
+              fixHourFromUniversal: false,
+              fixTypeErrors: 'none',
+            };
+            combinerAutoFixRef.current = resetFix;
+            setCombinerAutoFix(resetFix);
+            setCustomerMappingStale(true);
+            workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+
+            setErrorHeaders(res.headers);
+            setErrorColumns(res.columns);
+            setErrorRows(res.errorRows);
+            setTotalErrors(res.totalErrors);
+            setTotalRowsScanned(res.totalRowsScanned);
+            setErrorsCapped(res.capped);
+            setErrorFileSummaries(res.fileErrorSummaries ?? []);
+            setErrorColumnSummaries(res.columnErrorSummaries ?? []);
+            setLastFixSummary(res.summary);
+            setHasScannedErrors(true);
+            setIsFixingErrors(false);
+            setErrorScanProgress(null);
+            setErrorScanDurationMs(fixElapsed);
+            showToast(
+              res.summary.fixedCellsCount > 0
+                ? `Fixed ${res.summary.fixedCellsCount.toLocaleString()} cell${res.summary.fixedCellsCount === 1 ? '' : 's'} across ${res.summary.fixedRowsCount.toLocaleString()} row${res.summary.fixedRowsCount === 1 ? '' : 's'}`
+                : 'No fixable errors remaining'
+            );
+          },
+          onError: (message) => {
+            setIsFixingErrors(false);
+            setErrorScanProgress(null);
+            setCombineError(message);
+            showToast(message);
+          },
+        })
+      );
+      return;
+    }
+
+    worker.postMessage({
+      type: 'FIX_ALL_COMBINED_ERRORS',
+      files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+      applyRules: combinerApplyRules,
+      globalStrategy: globalErrorHandling,
+      overrides: combinerOverrides,
+      wrapupMap: combinerWrapupMap,
+      customColumns: customCols.length > 0 ? customCols : undefined,
+    });
+  }, [
+    combinerFiles,
+    combinerApplyRules,
+    globalErrorHandling,
+    combinerOverrides,
+    combinerWrapupMap,
+    showToast,
+    ensureWorker,
+  ]);
+
   const handleUpdateCombinerOverride = useCallback(
     (rowKey: string, colIndex: number, value: string) => {
       setCustomerMappingStale(true);
+      setLastFixSummary(null);
       setCombinerOverrides((prev) => ({
         ...prev,
         [rowKey]: {
@@ -2125,6 +2323,8 @@ export default function App() {
           [colIndex]: value,
         },
       }));
+      setCombinerOverridesVersion((v) => v + 1);
+      workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
     },
     []
   );
@@ -2132,6 +2332,7 @@ export default function App() {
   const handleBulkUpdateCombinerOverrides = useCallback(
     (updates: { rowKey: string; colIndex: number; value: string }[]) => {
       setCustomerMappingStale(true);
+      setLastFixSummary(null);
       setCombinerOverrides((prev) => {
         const next: RowOverrideMap = { ...prev };
         for (const u of updates) {
@@ -2142,6 +2343,8 @@ export default function App() {
         }
         return next;
       });
+      setCombinerOverridesVersion((v) => v + 1);
+      workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
       showToast(`Fixed ${updates.length} cell${updates.length === 1 ? '' : 's'}`);
     },
     [showToast]
@@ -2149,7 +2352,10 @@ export default function App() {
 
   const handleClearCombinerOverrides = useCallback(() => {
     setCustomerMappingStale(true);
+    setLastFixSummary(null);
     setCombinerOverrides({});
+    setCombinerOverridesVersion((v) => v + 1);
+    workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
     showToast('Edits reset');
   }, [showToast]);
 
@@ -2503,7 +2709,7 @@ export default function App() {
             }`}
           >
             <Layers className="h-4 w-4" />
-            <span>Combined Organized File</span>
+            <span>Combine Organize File</span>
             {combinerFiles.length > 0 && (
               <span
                 className={`font-mono text-xs tabular-nums ${
@@ -2616,8 +2822,13 @@ export default function App() {
             errorScanProgress={errorScanProgress}
             errorScanDurationMs={errorScanDurationMs}
             errorFileSummaries={errorFileSummaries}
+            errorColumnSummaries={errorColumnSummaries}
+            isFixingErrors={isFixingErrors}
+            lastFixSummary={lastFixSummary}
             onScanErrors={handleScanCombinedErrors}
+            onFixAllErrors={handleFixAllCombinerErrors}
             overrides={combinerOverrides}
+            overridesVersion={combinerOverridesVersion}
             onUpdateCellOverride={handleUpdateCombinerOverride}
             onBulkUpdateOverrides={handleBulkUpdateCombinerOverrides}
             onClearOverrides={handleClearCombinerOverrides}

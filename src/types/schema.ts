@@ -187,9 +187,11 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Night (9PM-11PM)',
   'Time_Period',
   'Ans_Ratio',
+  'Customer Level',
   'Final Call Status',
   'Order_Count',
   'TS_Order',
+  'Lead Conversion Ratio',
   'Customer_Status_Details',
   'Category',
   'not_required_now',
@@ -217,9 +219,11 @@ export interface CustomerMappingRow {
   night: number;
   timePeriod: string;
   ansRatio: number;
+  customerLevel: string;
   finalCallStatus: string;
   orderCount: string;
   tsOrder: string;
+  leadConversionRatio: number;
   customerStatusDetails: string;
   category: string;
   notRequiredNow: number;
@@ -309,6 +313,26 @@ export interface CombinedErrorRow {
   hourColValue: number | null;
   errorCols: number[]; // indices in unified columns
   reasons: string[];
+}
+
+export interface ErrorColumnSummary {
+  colIndex: number;
+  colName: string;
+  targetType: ColumnType;
+  targetFormatLabel: string;
+  errorCount: number;
+}
+
+export interface FixAllSummary {
+  fixedCellsCount: number;
+  fixedRowsCount: number;
+  columnFixCounts: Array<{
+    colIndex: number;
+    colName: string;
+    targetFormatLabel: string;
+    fixedCount: number;
+  }>;
+  remainingErrors: number;
 }
 
 export type RowOverrideMap = Record<string, Record<number, string>>;
