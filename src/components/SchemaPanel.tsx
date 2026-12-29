@@ -28,6 +28,9 @@ interface SchemaPanelProps {
   onChangeGlobalErrorHandling?: (strategy: ErrorHandlingStrategy) => void;
   showColumnErrorHandling?: boolean;
   onClose?: () => void;
+  rawSamples?: string[];
+  formattedSamples?: string[];
+  fullWidth?: boolean;
 }
 
 const COLUMN_TYPE_OPTIONS: ColumnType[] = [
@@ -58,6 +61,9 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
   onChangeGlobalErrorHandling,
   showColumnErrorHandling = false,
   onClose,
+  rawSamples,
+  formattedSamples,
+  fullWidth = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -108,8 +114,30 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
 
   const unmatchedCount = columns.length - mappedCount;
 
+  const activePreviewColIdx = useMemo(() => {
+    if (!formattedSamples || columns.length === 0) return -1;
+    if (selectedColumnId) {
+      const idx = columns.findIndex((c) => c.id === selectedColumnId);
+      if (idx >= 0) return idx;
+    }
+    const firstWithSample = columns.findIndex(
+      (_, idx) => (formattedSamples[idx] ?? '').trim() !== '' || (rawSamples?.[idx] ?? '').trim() !== ''
+    );
+    return firstWithSample >= 0 ? firstWithSample : 0;
+  }, [columns, selectedColumnId, formattedSamples, rawSamples]);
+
+  const activePreviewCol = activePreviewColIdx >= 0 ? columns[activePreviewColIdx] : null;
+  const activeRawSample = activePreviewColIdx >= 0 ? (rawSamples?.[activePreviewColIdx] ?? '') : '';
+  const activeFmtSample = activePreviewColIdx >= 0 ? (formattedSamples?.[activePreviewColIdx] ?? '') : '';
+
   return (
-    <aside className="flex flex-col w-full lg:w-[440px] xl:w-[470px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[45vh] lg:max-h-none">
+    <aside
+      className={
+        fullWidth
+          ? 'flex flex-col w-full h-full bg-white min-h-0'
+          : 'flex flex-col w-full lg:w-[440px] xl:w-[470px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] bg-white min-h-0 max-h-[45vh] lg:max-h-none'
+      }
+    >
       {(title || onClose) && (
         <div className="px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between gap-2 shrink-0">
           <span className="text-xs font-semibold text-[#0f172a]">
@@ -187,6 +215,33 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
         </div>
       )}
 
+      {formattedSamples && activePreviewCol && (
+        <div className="px-3 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-[#14532d] truncate">
+              {activePreviewCol.name}
+            </span>
+            <span className="font-mono text-[10px] text-[#15803d] uppercase shrink-0">
+              {COLUMN_TYPE_LABELS[activePreviewCol.type]}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <div className="rounded border border-[#dcfce7] bg-white px-2 py-1 min-w-0">
+              <div className="text-[10px] text-[#64748b]">Original</div>
+              <div className="font-mono text-[#475569] truncate" title={activeRawSample || '—'}>
+                {activeRawSample || '—'}
+              </div>
+            </div>
+            <div className="rounded border border-[#86efac] bg-white px-2 py-1 min-w-0">
+              <div className="text-[10px] font-semibold text-[#15803d]">After Formatting</div>
+              <div className="font-mono font-semibold text-[#0f172a] truncate" title={activeFmtSample || '—'}>
+                {activeFmtSample || '—'}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Header Row */}
       <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] text-[11px] font-semibold text-[#475569] shrink-0">
         <span className="w-[126px] shrink-0">
@@ -211,7 +266,12 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
             No column matches &ldquo;{searchQuery}&rdquo;
           </div>
         ) : (
-          filteredColumns.map((col) => {
+          filteredColumns.map((col, visibleIdx) => {
+            const colIdx = columns.indexOf(col);
+            const effectiveIdx = colIdx >= 0 ? colIdx : visibleIdx;
+            const rawVal = rawSamples?.[effectiveIdx] ?? '';
+            const fmtVal = formattedSamples?.[effectiveIdx] ?? '';
+            const hasLivePreview = Boolean(formattedSamples && (rawVal !== '' || fmtVal !== ''));
             const isSelected = selectedColumnId === col.id;
             const needsPrecision = col.type === 'decimal' || col.type === 'currency';
             const needsDateFormat = col.type === 'date';
@@ -234,7 +294,7 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                   rowRefs.current[col.id] = el;
                 }}
                 onClick={() => onSelectColumn(col.id)}
-                className={`px-3 py-1.5 flex items-center gap-1.5 transition-colors ${
+                className={`px-3 py-1.5 flex flex-col gap-1 transition-colors ${
                   isUnmatched
                     ? isSelected
                       ? 'bg-[#fee2e2] border-l-2 border-l-[#dc2626]'
@@ -244,6 +304,7 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                       : 'hover:bg-[#f8fafc]'
                 }`}
               >
+                <div className="flex items-center gap-1.5 min-w-0">
                 <span
                   title={isUnmatched ? `${col.name} (unmatched — select source column)` : col.name}
                   className={`${
@@ -426,6 +487,18 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                     </select>
                   )}
                 </div>
+                </div>
+                {hasLivePreview && (
+                  <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 font-mono text-[10.5px] leading-tight text-[#475569] pl-0.5 min-w-0">
+                    <span className="truncate text-[#64748b]" title={rawVal || '—'}>
+                      {rawVal || '—'}
+                    </span>
+                    <span className="text-[#94a3b8] shrink-0" aria-hidden="true">→</span>
+                    <span className="truncate font-semibold text-[#15803d]" title={fmtVal || '—'}>
+                      {fmtVal || '—'}
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })

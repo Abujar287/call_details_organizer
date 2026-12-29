@@ -7,6 +7,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { AlertTriangle, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
 import type {
   CombineProgressState,
+  CombinerPreviewState,
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
   CustomerMappingSortField,
@@ -15,7 +16,6 @@ import type {
 } from './components/CombinerView';
 import { DropzoneView } from './components/DropzoneView';
 import type { PreviewRowItem } from './components/PreviewTable';
-import type { UploadSummaryModalData } from './components/UploadCompleteModal';
 import {
   AppTab,
   ColumnConfig,
@@ -66,9 +66,6 @@ const ExportModal = lazy(() =>
 );
 const SheetPickerModal = lazy(() =>
   import('./components/SheetPickerModal').then((m) => ({ default: m.SheetPickerModal }))
-);
-const UploadCompleteModal = lazy(() =>
-  import('./components/UploadCompleteModal').then((m) => ({ default: m.UploadCompleteModal }))
 );
 const WrapupMappingModal = lazy(() =>
   import('./components/WrapupMappingModal').then((m) => ({ default: m.WrapupMappingModal }))
@@ -208,8 +205,6 @@ export default function App() {
     fixHourFromUniversal: false,
     fixTypeErrors: 'none',
   });
-  const [uploadSummaryModal, setUploadSummaryModal] =
-    useState<UploadSummaryModalData | null>(null);
 
   const [errorRows, setErrorRows] = useState<CombinedErrorRow[]>([]);
   const [errorHeaders, setErrorHeaders] = useState<string[]>([]);
@@ -235,18 +230,7 @@ export default function App() {
 
   // Streaming Combiner Preview state (individual file, reference file, OR combined organized dataset)
   const combinerPreviewReqIdRef = useRef(0);
-  const [combinerPreviewData, setCombinerPreviewData] = useState<{
-    mode: 'file' | 'combined' | 'reference';
-    fileId?: string;
-    role?: ReferenceFileRole;
-    headers: string[];
-    rows: CombinerPreviewRow[];
-    totalRows: number;
-    totalFiltered: number;
-    duplicatesRemoved?: number;
-    minDate?: string | null;
-    maxDate?: string | null;
-  }>({
+  const [combinerPreviewData, setCombinerPreviewData] = useState<CombinerPreviewState>({
     mode: 'combined',
     headers: [],
     rows: [],
@@ -641,6 +625,7 @@ export default function App() {
               role: msg.role,
               headers: msg.headers ?? [],
               rows: msg.rows ?? [],
+              rawSamples: msg.rawSamples,
               totalRows: msg.totalRows ?? 0,
               totalFiltered: msg.totalFiltered ?? 0,
               duplicatesRemoved: msg.duplicatesRemoved ?? 0,
@@ -654,38 +639,15 @@ export default function App() {
         }
         case 'ALL_FILES_INSPECTED': {
           setInspectBatchProgress(null);
-          const allFiles = combinerFilesRef.current;
-          let schemaMatched = true;
-          const firstHeaders = allFiles.find((f) => f.headers && f.headers.length > 0)?.headers;
-          if (firstHeaders) {
-            const base = new Set(
-              firstHeaders.map((h) => normalizeHeaderKey(h) || h.toLowerCase())
+          if (msg.errorCount > 0) {
+            showToast(
+              `Loaded ${msg.successCount}/${msg.totalFiles} files (${msg.errorCount} failed)`
             );
-            for (const f of allFiles) {
-              if (!f.headers) continue;
-              const ks = new Set(
-                f.headers.map((h) => normalizeHeaderKey(h) || h.toLowerCase())
-              );
-              if (ks.size !== base.size || Array.from(base).some((k) => !ks.has(k))) {
-                schemaMatched = false;
-                break;
-              }
-            }
+          } else {
+            showToast(
+              `Ready: ${msg.totalFiles} ${msg.totalFiles === 1 ? 'file' : 'files'} (${(msg.totalRows ?? 0).toLocaleString()} rows)`
+            );
           }
-          const failedFiles = allFiles
-            .filter((f) => f.status === 'error')
-            .map((f) => ({
-              fileName: f.file.name,
-              error: f.error || 'Could not inspect file.',
-            }));
-          setUploadSummaryModal({
-            totalFiles: msg.totalFiles,
-            successCount: msg.successCount,
-            errorCount: msg.errorCount,
-            totalRows: msg.totalRows,
-            schemaMatched,
-            failedFiles,
-          });
           break;
         }
         case 'COMBINED_ERRORS_PROGRESS': {
@@ -1772,38 +1734,15 @@ export default function App() {
                   items: summary.cachedMetas,
                 });
               }
-              const metaHeaderMap = new Map<string, string[]>();
-              for (const f of combinerFilesRef.current) {
-                if (f.headers && f.headers.length > 0) metaHeaderMap.set(f.id, f.headers);
-              }
-              for (const m of summary.cachedMetas) {
-                if (m.headers.length > 0) metaHeaderMap.set(m.id, m.headers);
-              }
-              let schemaMatched = true;
-              const headerLists = Array.from(metaHeaderMap.values());
-              const firstHeaders = headerLists[0];
-              if (firstHeaders) {
-                const base = new Set(
-                  firstHeaders.map((h) => normalizeHeaderKey(h) || h.toLowerCase())
+              if (summary.errorCount > 0) {
+                showToast(
+                  `Loaded ${summary.successCount}/${summary.totalFiles} files (${summary.errorCount} failed)`
                 );
-                for (const hList of headerLists) {
-                  const ks = new Set(
-                    hList.map((h) => normalizeHeaderKey(h) || h.toLowerCase())
-                  );
-                  if (ks.size !== base.size || Array.from(base).some((k) => !ks.has(k))) {
-                    schemaMatched = false;
-                    break;
-                  }
-                }
+              } else {
+                showToast(
+                  `Ready: ${summary.totalFiles} ${summary.totalFiles === 1 ? 'file' : 'files'} (${summary.totalRows.toLocaleString()} rows)`
+                );
               }
-              setUploadSummaryModal({
-                totalFiles: summary.totalFiles,
-                successCount: summary.successCount,
-                errorCount: summary.errorCount,
-                totalRows: summary.totalRows,
-                schemaMatched,
-                failedFiles: summary.failedFiles,
-              });
             },
             onError: (message) => {
               setInspectBatchProgress(null);
@@ -3085,15 +3024,6 @@ export default function App() {
             customMapping={customLeadStatusMap}
             onApply={handleApplyLeadStatusMapping}
             onClose={() => setShowLeadStatusModal(false)}
-          />
-        </Suspense>
-      )}
-
-      {uploadSummaryModal && (
-        <Suspense fallback={null}>
-          <UploadCompleteModal
-            summary={uploadSummaryModal}
-            onClose={() => setUploadSummaryModal(null)}
           />
         </Suspense>
       )}

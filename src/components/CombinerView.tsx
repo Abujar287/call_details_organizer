@@ -100,6 +100,7 @@ export interface CombinerPreviewState {
   duplicatesRemoved?: number;
   minDate?: string | null;
   maxDate?: string | null;
+  rawSamples?: string[];
 }
 
 export interface CustomerMappingProgressState {
@@ -343,6 +344,13 @@ function summarizeFormatMismatch(item: CombinerFileItem): string {
   return parts.join(' · ') || 'Mismatch';
 }
 
+function formatDateOnlyLabel(val?: string | null): string | null {
+  if (!val) return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  return extractDateOnly(trimmed, 'DMY') ?? trimmed.split(/[\sT]+/)[0] ?? trimmed;
+}
+
 const LiveElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -464,7 +472,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   // Preview state (shared pagination controls for File Preview and Combined Preview)
   const [selectedFileId, setSelectedFileId] = useState<string | undefined>(undefined);
-  const [showSchemaDetails, setShowSchemaDetails] = useState(true);
   const [showCombinerSchemaPanel, setShowCombinerSchemaPanel] = useState(true);
   const [previewPage, setPreviewPage] = useState(1);
   const [previewPageSize, setPreviewPageSize] = useState<50 | 100>(50);
@@ -643,6 +650,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     onRequestPreview,
     files.length,
   ]);
+
+  const combinerFormattedSamples = useMemo(() => {
+    if (subTab !== 'combinedPreview' || previewData.rows.length === 0) return undefined;
+    return previewData.headers.map((_, colIdx) => {
+      for (const row of previewData.rows) {
+        const val = row.cells[colIdx]?.display ?? '';
+        if (val !== '') return val;
+      }
+      return '';
+    });
+  }, [subTab, previewData.rows, previewData.headers]);
 
   // Fetch Customer Mapping page whenever pagination, search, sort, or sheet tab changes
   useEffect(() => {
@@ -900,7 +918,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     setPreviewPage(1);
     setPreviewSearch('');
     setDebouncedSearch('');
-    setShowSchemaDetails(true);
     setSubTab('filePreview');
   };
 
@@ -1064,8 +1081,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const effectiveUnmatchedLeadCount =
     customerMappingStats?.unmatchedLeadStatusCount ?? unmatchedLeadStatusCount;
 
-  const renderExtraFileCards = () => (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+  const renderExtraFileCards = (minimal = false) => (
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
       {(
         [
           {
@@ -1089,6 +1106,85 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         const prog = referenceProgress?.[slot.role];
         const errMsg = effectiveRefErrors[slot.role];
         const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
+
+        if (minimal) {
+          return (
+            <div
+              key={slot.role}
+              className={`rounded-lg border px-3.5 py-2.5 text-xs transition-colors ${
+                loading
+                  ? 'border-[#86efac] bg-[#f0fdf4]'
+                  : meta
+                    ? 'border-[#cbd5e1] bg-white'
+                    : 'border-dashed border-[#cbd5e1] bg-[#f8fafc]'
+              }`}
+            >
+              {loading ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[#14532d] tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
+                      <span className="font-sans font-semibold text-[#0f172a] truncate">
+                        {prog?.fileName || slot.label}
+                      </span>
+                    </span>
+                    <span className="shrink-0 font-bold text-[#15803d]">{pct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#15803d] transition-all duration-150 ease-out"
+                      style={{ width: `${Math.max(2, pct)}%` }}
+                    />
+                  </div>
+                </div>
+              ) : meta ? (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+                      <span className="font-semibold text-[#0f172a] truncate" title={meta.fileName}>
+                        {meta.fileName}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#475569] tabular-nums pl-5">
+                      <span>{formatBytes(meta.fileSize)}</span>
+                      <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
+                      <span>{meta.totalRows.toLocaleString()} rows</span>
+                    </div>
+                    {errMsg && (
+                      <div className="truncate text-[10.5px] font-medium text-[#dc2626] pl-5" title={errMsg}>
+                        {errMsg}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenReferencePreview(slot.role)}
+                    title={`Preview ${meta.fileName}`}
+                    className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#ecfdf5] hover:bg-[#dcfce7] px-2.5 py-1 text-[11px] font-semibold text-[#15803d] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Eye className="h-3 w-3 shrink-0" />
+                    Preview
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 py-0.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#94a3b8]" />
+                    <span className="font-semibold text-[#0f172a] truncate">{slot.label}</span>
+                  </div>
+                  <span className="text-[11px] text-[#94a3b8] shrink-0">Not loaded</span>
+                </div>
+              )}
+              {errMsg && !meta && (
+                <div className="mt-1 truncate text-[10.5px] font-medium text-[#dc2626]" title={errMsg}>
+                  {errMsg}
+                </div>
+              )}
+            </div>
+          );
+        }
+
         return (
           <div
             key={slot.role}
@@ -1488,36 +1584,22 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       </div>
 
       {/* Main Content Viewport */}
-      <div className="flex-1 w-full overflow-auto min-h-0">
+      <div className={`flex-1 w-full min-h-0 ${subTab === 'files' ? 'overflow-auto' : 'overflow-hidden'}`}>
         {subTab === 'files' ? (
           <div className="w-full px-6 py-4 space-y-4">
-            {/* Section 1: Extra File Folder + 2 Reference Files directly underneath */}
+            {/* Section 1: Main Cohort & All City Cold (Side-by-Side Minimal Row) */}
             <section className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
-                    <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
-                    Extra File Folder
-                  </span>
-                  {extraFolderName ? (
-                    <span
-                      className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 font-mono text-[10.5px] text-[#14532d]"
-                      title={`Selected folder: ${extraFolderName}`}
-                    >
-                      {extraFolderName}
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-[#64748b]">
-                      Auto-picks Main Cohort.xlsx &amp; Extra_File\All City Cold.csv
-                    </span>
-                  )}
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
+                  <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
+                  Main Cohort &amp; All City Cold
+                </span>
                 <div className="flex items-center gap-2 shrink-0">
                   {onOpenLeadStatusMapping && (
                     <button
                       type="button"
                       onClick={onOpenLeadStatusMapping}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                         effectiveUnmatchedLeadCount > 0
                           ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
                           : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
@@ -1540,15 +1622,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     type="button"
                     disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
                     onClick={() => refFolderInputRef.current?.click()}
-                    title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    title="Select folder containing Main Cohort.xlsx and All City Cold.csv"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1 text-[11px] font-semibold text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    Extra File Folder Select
+                    Select Folder
                   </button>
                 </div>
               </div>
-              <div className="p-3.5">{renderExtraFileCards()}</div>
+              <div className="p-3">{renderExtraFileCards(true)}</div>
             </section>
 
             {/* Section 2: Call Details header + Empty Dropzone (table appears directly below when files exist) */}
@@ -1660,60 +1742,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
-            {/* Unified 15-Column Verification Summary + Global Min/Max Date */}
-            {formatSummary.inspectedCount > 0 && (
-              <div
-                className={`w-full flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
-                  formatSummary.allMatch
-                    ? 'border-[#bbf7d0] bg-white text-[#14532d]'
-                    : 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
-                }`}
-              >
-                <div className="flex flex-wrap items-center gap-2.5 font-medium min-w-0">
-                  {formatSummary.allMatch ? (
-                    <>
-                      <ShieldCheck className="h-4 w-4 text-[#15803d] shrink-0" />
-                      <span>
-                        All {formatSummary.inspectedCount} file
-                        {formatSummary.inspectedCount === 1 ? '' : 's'} verified against the 15-column standard format.
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldAlert className="h-4 w-4 text-[#dc2626] shrink-0" />
-                      <span>
-                        {formatSummary.mismatchedCount} of {formatSummary.inspectedCount} file
-                        {formatSummary.inspectedCount === 1 ? '' : 's'} differ from standard format:{' '}
-                        <span className="font-mono font-semibold">
-                          {formatSummary.mismatchedFiles.map((m) => m.name).join(', ')}
-                        </span>
-                      </span>
-                    </>
-                  )}
-                  {(overallDateRange.minDate || overallDateRange.maxDate) && (
-                    <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
-                      <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                      <span>
-                        Min Date: <strong className="text-[#0f172a]">{overallDateRange.minDate ?? '—'}</strong>
-                      </span>
-                      <span className="text-[#cbd5e1]">·</span>
-                      <span>
-                        Max Date: <strong className="text-[#0f172a]">{overallDateRange.maxDate ?? '—'}</strong>
-                      </span>
-                    </div>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={handleOpenCombinedPreview}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] cursor-pointer whitespace-nowrap"
-                >
-                  <Layers className="h-3.5 w-3.5 text-[#15803d]" />
-                  Open Combined Preview
-                </button>
-              </div>
-            )}
-
             {/* Organized File Queue Table (also accepts drag-and-drop to append more files) */}
             {files.length > 0 && (
               <div
@@ -1737,27 +1765,31 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
                       <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                      Call Details
+                      Call Details ({files.length} {files.length === 1 ? 'file' : 'files'})
                     </span>
-                    <span className="font-mono text-[11px] text-[#64748b] tabular-nums">
-                      {files.length} {files.length === 1 ? 'File' : 'Files'}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
                     {(overallDateRange.minDate || overallDateRange.maxDate) && (
-                      <span className="inline-flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#334155]">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#475569]">
+                        <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
                         <span>
-                          Min Date: <strong className="text-[#0f172a]">{overallDateRange.minDate ?? '—'}</strong>
+                          Min Date:{' '}
+                          <strong className="text-[#0f172a]">
+                            {formatDateOnlyLabel(overallDateRange.minDate) ?? '—'}
+                          </strong>
                         </span>
-                        <span className="text-[#cbd5e1]">·</span>
+                        <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
                         <span>
-                          Max Date: <strong className="text-[#0f172a]">{overallDateRange.maxDate ?? '—'}</strong>
+                          Max Date:{' '}
+                          <strong className="text-[#0f172a]">
+                            {formatDateOnlyLabel(overallDateRange.maxDate) ?? '—'}
+                          </strong>
                         </span>
                       </span>
                     )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
                     <span className="font-mono text-[11px] tabular-nums text-[#64748b]">
                       {totalRows.toLocaleString()} total rows · {formatBytes(totalSize)}
                     </span>
@@ -1892,9 +1924,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#475569] whitespace-nowrap">
                               {item.minDate || item.maxDate ? (
                                 <span>
-                                  {item.minDate ?? '—'}{' '}
+                                  {formatDateOnlyLabel(item.minDate) ?? '—'}{' '}
                                   <span className="text-[#94a3b8]">→</span>{' '}
-                                  {item.maxDate ?? '—'}
+                                  {formatDateOnlyLabel(item.maxDate) ?? '—'}
                                 </span>
                               ) : (
                                 <span className="text-[#94a3b8]">—</span>
@@ -2123,33 +2155,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       </div>
                     ) : (
                       <>
-                        {activePreviewFile?.formatReport && (
-                          <button
-                            type="button"
-                            onClick={() => setShowSchemaDetails((v) => !v)}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
-                              activePreviewFile.formatReport.isMatch
-                                ? 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
-                                : 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
-                            }`}
-                          >
-                            {activePreviewFile.formatReport.isMatch ? (
-                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                            ) : (
-                              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                            )}
-                            <span>
-                              {activePreviewFile.formatReport.isMatch
-                                ? '15/15 Format Verified'
-                                : `Format Mismatch (${activePreviewFile.formatReport.matchedCount}/15)`}
-                            </span>
-                            {showSchemaDetails ? (
-                              <ChevronUp className="h-3.5 w-3.5 opacity-75" />
-                            ) : (
-                              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
-                            )}
-                          </button>
-                        )}
                         {(activePreviewFile?.minDate ||
                           activePreviewFile?.maxDate ||
                           previewData.minDate ||
@@ -2159,18 +2164,46 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             <span>
                               Min Date:{' '}
                               <strong className="text-[#0f172a]">
-                                {activePreviewFile?.minDate ?? previewData.minDate ?? '—'}
+                                {formatDateOnlyLabel(
+                                  activePreviewFile?.minDate ?? previewData.minDate
+                                ) ?? '—'}
                               </strong>
                             </span>
                             <span className="text-[#cbd5e1]">·</span>
                             <span>
                               Max Date:{' '}
                               <strong className="text-[#0f172a]">
-                                {activePreviewFile?.maxDate ?? previewData.maxDate ?? '—'}
+                                {formatDateOnlyLabel(
+                                  activePreviewFile?.maxDate ?? previewData.maxDate
+                                ) ?? '—'}
                               </strong>
                             </span>
                           </div>
                         )}
+                        {activePreviewFile?.error ? (
+                          <span
+                            title={activePreviewFile.error}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span className="max-w-[260px] truncate">{activePreviewFile.error}</span>
+                          </span>
+                        ) : activePreviewFile?.formatReport ? (
+                          activePreviewFile.formatReport.isMatch ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-xs font-semibold text-[#15803d]">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                              <span>OK</span>
+                            </span>
+                          ) : (
+                            <span
+                              title={summarizeFormatMismatch(activePreviewFile)}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
+                            >
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span>{summarizeFormatMismatch(activePreviewFile)}</span>
+                            </span>
+                          )
+                        ) : null}
                       </>
                     )}
                   </>
@@ -2202,14 +2235,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         <span>
                           Min Date:{' '}
                           <strong className="text-[#0f172a]">
-                            {previewData.minDate ?? overallDateRange.minDate ?? '—'}
+                            {formatDateOnlyLabel(
+                              previewData.minDate ?? overallDateRange.minDate
+                            ) ?? '—'}
                           </strong>
                         </span>
                         <span className="text-[#cbd5e1]">·</span>
                         <span>
                           Max Date:{' '}
                           <strong className="text-[#0f172a]">
-                            {previewData.maxDate ?? overallDateRange.maxDate ?? '—'}
+                            {formatDateOnlyLabel(
+                              previewData.maxDate ?? overallDateRange.maxDate
+                            ) ?? '—'}
                           </strong>
                         </span>
                       </div>
@@ -2378,99 +2415,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
-            {/* Organized 15-Column Schema Matrix (Structured Hairline Grid) */}
-            {subTab === 'filePreview' && activePreviewFile?.formatReport && showSchemaDetails && (
-              <div className="w-full border-b border-[#e2e8f0] bg-[#f8fafc] px-6 py-3 shrink-0 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#0f172a]">
-                    {activePreviewFile.formatReport.isMatch ? (
-                      <ShieldCheck className="h-4 w-4 text-[#15803d]" />
-                    ) : (
-                      <ShieldAlert className="h-4 w-4 text-[#dc2626]" />
-                    )}
-                    <span>
-                      {activePreviewFile.formatReport.isMatch
-                        ? '15-Column Standard Schema Verified'
-                        : `Schema Differences Detected (${activePreviewFile.formatReport.matchedCount}/15 Matched)`}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowSchemaDetails(false)}
-                    className="text-xs font-medium text-[#64748b] hover:text-[#0f172a] cursor-pointer"
-                  >
-                    Collapse matrix
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 rounded-lg border border-[#e2e8f0] bg-white overflow-hidden">
-                  {activePreviewFile.formatReport.columnChecks.map((chk, idx) => {
-                    const isOk = chk.status === 'match';
-                    const isMissing = chk.status === 'missing';
-                    return (
-                      <div
-                        key={chk.expectedKey}
-                        title={chk.detail || `${chk.expectedName} (${chk.expectedTypeLabel})`}
-                        className={`px-3 py-2 text-[11px] border-b border-r border-[#f1f5f9] ${
-                          isOk
-                            ? 'bg-white'
-                            : isMissing
-                              ? 'bg-[#fef2f2]'
-                              : 'bg-[#fffbeb]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="font-semibold text-[#0f172a] truncate">
-                            <span className="font-mono text-[10px] text-[#94a3b8] mr-1">
-                              {String(idx + 1).padStart(2, '0')}
-                            </span>
-                            {chk.expectedName}
-                          </span>
-                          {isOk ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                          ) : (
-                            <AlertTriangle
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                isMissing ? 'text-[#dc2626]' : 'text-[#d97706]'
-                              }`}
-                            />
-                          )}
-                        </div>
-                        <div className="mt-1 flex items-center justify-between gap-1 font-mono text-[10px]">
-                          <span className="text-[#64748b]">req: {chk.expectedTypeLabel}</span>
-                          <span
-                            className={`font-semibold ${
-                              isOk
-                                ? 'text-[#15803d]'
-                                : isMissing
-                                  ? 'text-[#dc2626]'
-                                  : 'text-[#b45309]'
-                            }`}
-                          >
-                            {chk.detectedTypeLabel}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {activePreviewFile.formatReport.extraColumns.length > 0 && (
-                  <div className="text-xs text-[#92400e] flex items-center gap-2">
-                    <AlertTriangle className="h-3.5 w-3.5 text-[#d97706] shrink-0" />
-                    <span>
-                      Extra columns ignored during combine:{' '}
-                      <span className="font-mono font-semibold">
-                        {activePreviewFile.formatReport.extraColumns.join(', ')}
-                      </span>
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
             {/* Streaming Paginated Preview Data Grid (+ Live Post-Combine Column Formatter) */}
-            <div className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden bg-white">
+            <div className="flex-1 w-full flex flex-col md:flex-row min-h-0 overflow-hidden bg-white">
               {subTab === 'combinedPreview' &&
                 showCombinerSchemaPanel &&
                 combinerColumns.length > 0 &&
@@ -2478,7 +2424,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 onAutoDetectCombinerColumns &&
                 onSetAllCombinerColumnsText &&
                 onSelectCombinerColumn && (
-                  <div className="w-full lg:w-[370px] xl:w-[410px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#e2e8f0] max-h-[45%] lg:max-h-full flex flex-col min-h-0 overflow-hidden">
+                  <div className="w-full md:w-[460px] xl:w-[500px] shrink-0 h-[300px] md:h-full border-b md:border-b-0 md:border-r border-[#e2e8f0] flex flex-col min-h-0 overflow-hidden">
                     <SchemaPanel
                       columns={combinerColumns}
                       selectedColumnId={combinerSelectedColId}
@@ -2492,12 +2438,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       globalErrorHandling={globalErrorHandling}
                       onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
                       showColumnErrorHandling
+                      fullWidth
+                      rawSamples={previewData.rawSamples}
+                      formattedSamples={combinerFormattedSamples}
                       onClose={() => setShowCombinerSchemaPanel(false)}
                     />
                   </div>
                 )}
 
-              <div className="flex-1 min-w-0 min-h-0 overflow-auto bg-white">
+              <div className="flex-1 min-w-0 min-h-0 h-full overflow-auto bg-white">
                 {previewData.rows.length === 0 && !isLoadingPreview ? (
                   <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
                     {debouncedSearch
@@ -2510,11 +2459,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   <table className="w-max min-w-full border-collapse text-left text-xs">
                     <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                       <tr>
-                        <th className="sticky left-0 z-30 w-16 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
+                        <th className="sticky left-0 z-30 w-14 min-w-[56px] max-w-[56px] bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
                           #
                         </th>
                         {subTab === 'combinedPreview' && (
-                          <th className="sticky left-16 z-30 w-52 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap">
+                          <th className="sticky left-14 z-30 w-44 min-w-[176px] max-w-[176px] bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap">
                             Source File
                           </th>
                         )}
@@ -2555,12 +2504,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           key={`${row.fileId}:${row.rowIndex}:${row.globalIndex}`}
                           className="hover:bg-[#f8fafc]"
                         >
-                          <td className="sticky left-0 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                          <td className="sticky left-0 z-10 w-14 min-w-[56px] max-w-[56px] bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
                             {(row.globalIndex + 1).toLocaleString()}
                           </td>
                           {subTab === 'combinedPreview' && (
-                            <td className="sticky left-16 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2">
-                              <div className="flex items-center gap-2 max-w-[200px]">
+                            <td className="sticky left-14 z-10 w-44 min-w-[176px] max-w-[176px] bg-white border-r border-[#e2e8f0] px-3 py-2">
+                              <div className="flex items-center gap-2 max-w-[152px]">
                                 <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
                                   #{row.fileOrder}
                                 </span>

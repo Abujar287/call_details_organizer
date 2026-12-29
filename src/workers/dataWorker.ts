@@ -169,9 +169,12 @@ function getChronoBucketKey(tsMs: number): number {
 
 interface CombinedPreviewPlanCache {
   sig: string;
+  baseSortSig: string;
   unifiedHeaders: string[];
   outHeaders: string[];
   unifiedKeyMap: Map<string, number>;
+  alignedFirstSamples: string[][];
+  rawSampleValues: string[];
   baseColumns: ColumnConfig[];
   perFileCols: ColumnConfig[][];
   perFileTimeCtx: TimeRuleContext[];
@@ -4405,10 +4408,51 @@ async function getCombinerPreviewPage(params: {
   const autoFixSig = autoFix
     ? `${autoFix.fixDateFromUniversal ? '1' : '0'}:${autoFix.fixHourFromUniversal ? '1' : '0'}:${autoFix.fixTypeErrors}`
     : '';
-  const planSig = `${filesSig}::${applyRules ? '1' : '0'}::${globalStrategy}::${overridesSig}::${wrapupSig}::${customColsSig}::${autoFixSig}`;
+  const baseSortSig = `${filesSig}::${applyRules ? '1' : '0'}::${overridesSig}::${wrapupSig}::${autoFixSig}`;
+  const planSig = `${baseSortSig}::${globalStrategy}::${customColsSig}`;
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
 
-  if (!combinedPreviewPlanCache || combinedPreviewPlanCache.sig !== planSig) {
+  if (
+    combinedPreviewPlanCache &&
+    combinedPreviewPlanCache.baseSortSig === baseSortSig &&
+    combinedPreviewPlanCache.sig !== planSig
+  ) {
+    // Fast-path: formatting rules or global error strategy changed without changing source files/sort/dedup.
+    // Recompute column configs cleanly in memory (~1ms) so formatting applies automatically in backend.
+    const nextBaseCols = buildMergedUnifiedColumns(
+      combinedPreviewPlanCache.unifiedHeaders,
+      combinedPreviewPlanCache.alignedFirstSamples,
+      metas[0]?.fileName,
+      applyRules,
+      customColumns
+    );
+    const nextOutHeaders = nextBaseCols.map((c) => c.name);
+    const nextPerFileCols: ColumnConfig[][] = new Array(files.length);
+    const nextPerFileTimeCtx: TimeRuleContext[] = new Array(files.length);
+    for (let f = 0; f < files.length; f++) {
+      const m = metas[f];
+      const fileColToUnified = m.headers.map(
+        (h) => combinedPreviewPlanCache!.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+      );
+      const { fileColumns, fileTimeCtx } = buildPerFileColumnsAndContext(
+        nextBaseCols,
+        combinedPreviewPlanCache.unifiedHeaders,
+        m.fileName,
+        fileColToUnified,
+        m.sampleRows
+      );
+      nextPerFileCols[f] = fileColumns;
+      nextPerFileTimeCtx[f] = fileTimeCtx!;
+    }
+    combinedPreviewPlanCache = {
+      ...combinedPreviewPlanCache,
+      sig: planSig,
+      outHeaders: nextOutHeaders,
+      baseColumns: nextBaseCols,
+      perFileCols: nextPerFileCols,
+      perFileTimeCtx: nextPerFileTimeCtx,
+    };
+  } else if (!combinedPreviewPlanCache || combinedPreviewPlanCache.baseSortSig !== baseSortSig) {
     self.postMessage({
       type: 'COMBINER_PREVIEW_PROGRESS',
       phase: 'Preparing chronological sort & deduplication…',
@@ -4458,6 +4502,17 @@ async function getCombinerPreviewPage(params: {
       applyRules,
       customColumns
     );
+
+    const rawSampleValues = new Array<string>(unifiedHeaders.length).fill('');
+    for (let c = 0; c < unifiedHeaders.length; c++) {
+      for (let r = 0; r < alignedFirstSamples.length; r++) {
+        const val = (alignedFirstSamples[r]?.[c] ?? '').trim();
+        if (val !== '') {
+          rawSampleValues[c] = val;
+          break;
+        }
+      }
+    }
 
     const outHeaders = baseColumns.map((c) => c.name);
     const totalColCount = unifiedHeaders.length;
@@ -4815,9 +4870,12 @@ async function getCombinerPreviewPage(params: {
 
     combinedPreviewPlanCache = {
       sig: planSig,
+      baseSortSig,
       unifiedHeaders,
       outHeaders,
       unifiedKeyMap,
+      alignedFirstSamples,
+      rawSampleValues,
       baseColumns,
       perFileCols,
       perFileTimeCtx,
@@ -4930,6 +4988,7 @@ async function getCombinerPreviewPage(params: {
       mode: 'combined',
       headers: plan.outHeaders,
       columns: plan.baseColumns,
+      rawSamples: plan.rawSampleValues,
       rows,
       totalRows: plan.totalUniqueRows,
       totalFiltered: plan.totalUniqueRows,
@@ -5101,6 +5160,7 @@ async function getCombinerPreviewPage(params: {
     mode: 'combined',
     headers: plan.outHeaders,
     columns: plan.baseColumns,
+    rawSamples: plan.rawSampleValues,
     rows,
     totalRows: plan.totalUniqueRows,
     totalFiltered: matchedGlobals.length,
