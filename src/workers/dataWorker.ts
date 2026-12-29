@@ -6059,7 +6059,7 @@ function resolveJoinedFieldsForRow(
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   let orderCountNum: number | null = null;
   let tsOrderNum: number | null = null;
-  let customerStatusDetails = 'Create Zero';
+  let customerStatusDetails = 'Created=0';
   let mcStatusDetails = '';
   let mcLeadSource = '';
   let coldLeadSource = '';
@@ -6111,18 +6111,21 @@ function resolveJoinedFieldsForRow(
       }
       if (mcRef.hasLeadSourceCol) {
         mcLeadSource = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
-      } else if (mcRef.hasLeadStatusCol) {
+      }
+      if ((!mcLeadSource || isNullLikeValue(mcLeadSource)) && mcRef.hasLeadStatusCol) {
         mcLeadSource = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
       }
     }
 
-    // All City Cold Lead_Source (or Lead_Status / Status_Details)
+    // All City Cold Lead_Source (fallback per row to Lead_Status / Status_Details for multi-sheet files)
     if (accRef) {
       if (accRef.hasLeadSourceCol) {
         coldLeadSource = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
-      } else if (accRef.hasLeadStatusCol) {
+      }
+      if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasLeadStatusCol) {
         coldLeadSource = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
-      } else if (accRef.hasStatusDetailsCol) {
+      }
+      if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasStatusDetailsCol) {
         coldLeadSource = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
       }
     }
@@ -6134,7 +6137,7 @@ function resolveJoinedFieldsForRow(
     // Customer_Status_Details column:
     // 1st check All City Cold Lead Source
     // 2nd fallback to Main Cohort status/details
-    // Otherwise 'Create Zero'
+    // Otherwise 'Created=0'
     if (cleanCold && !isNullLikeValue(cleanCold)) {
       customerStatusDetails = cleanCold;
     } else if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
@@ -6142,7 +6145,7 @@ function resolveJoinedFieldsForRow(
     } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
       customerStatusDetails = cleanMcLead;
     } else {
-      customerStatusDetails = 'Create Zero';
+      customerStatusDetails = 'Created=0';
     }
 
     // DND fallback from reference files
@@ -6320,12 +6323,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const accHasTsOrder = Boolean(accRef && (accRef.tsOrderNums.size > 0 || accRef.tsOrderStrs.size > 0));
   const mcHasStatusDetails = Boolean(mcRef && mcRef.hasStatusDetailsCol);
   const mcHasLeadSource = Boolean(mcRef && mcRef.hasLeadSourceCol);
-  const mcHasLeadStatus = Boolean(mcRef && !mcRef.hasLeadSourceCol && mcRef.hasLeadStatusCol);
+  const mcHasLeadStatus = Boolean(mcRef && mcRef.hasLeadStatusCol);
   const accHasLeadSource = Boolean(accRef && accRef.hasLeadSourceCol);
-  const accHasLeadStatus = Boolean(accRef && !accRef.hasLeadSourceCol && accRef.hasLeadStatusCol);
-  const accHasStatusDetails = Boolean(
-    accRef && !accRef.hasLeadSourceCol && !accRef.hasLeadStatusCol && accRef.hasStatusDetailsCol
-  );
+  const accHasLeadStatus = Boolean(accRef && accRef.hasLeadStatusCol);
+  const accHasStatusDetails = Boolean(accRef && accRef.hasStatusDetailsCol);
   const mcHasDnd = Boolean(mcRef && mcRef.hasDndStatusCol);
   const ordHasDnd = Boolean(ordRef && ordRef.hasDndStatusCol);
   const accHasDnd = Boolean(accRef && accRef.hasDndStatusCol);
@@ -6391,7 +6392,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
     let lifetimeServedNum: number | null = null;
-    let customerStatusDetails = 'Create Zero';
+    let customerStatusDetails = 'Created=0';
     let mcStatusDetails = '';
     let mcLeadSource = '';
     let coldLeadSource = '';
@@ -6468,22 +6469,25 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       }
       if (mcHasLeadSource) {
         mcLeadSource = lookupRefString(mcRef!, mcRef!.leadSourceNums, mcRef!.leadSourceStrs, rowKeys);
-      } else if (mcHasLeadStatus) {
+      }
+      if (mcHasLeadStatus && (!mcLeadSource || !getCleanNonNull(mcLeadSource))) {
         mcLeadSource = lookupRefString(mcRef!, mcRef!.leadStatusNums, mcRef!.leadStatusStrs, rowKeys);
       }
 
       if (accHasLeadSource) {
         coldLeadSource = lookupRefString(accRef!, accRef!.leadSourceNums, accRef!.leadSourceStrs, rowKeys);
-      } else if (accHasLeadStatus) {
+      }
+      if (accHasLeadStatus && (!coldLeadSource || !getCleanNonNull(coldLeadSource))) {
         coldLeadSource = lookupRefString(accRef!, accRef!.leadStatusNums, accRef!.leadStatusStrs, rowKeys);
-      } else if (accHasStatusDetails) {
+      }
+      if (accHasStatusDetails && (!coldLeadSource || !getCleanNonNull(coldLeadSource))) {
         coldLeadSource = lookupRefString(accRef!, accRef!.statusDetailsNums, accRef!.statusDetailsStrs, rowKeys);
       }
 
-      // Customer Status Details:
+      // Customer_Status_Details:
       // 1st check All City Cold Lead Source
       // 2nd fallback to Main Cohort (Status Details or Lead Source)
-      // Otherwise 'Create Zero'
+      // Otherwise 'Created=0'
       const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
       if (cleanCold) {
         customerStatusDetails = cleanCold;
