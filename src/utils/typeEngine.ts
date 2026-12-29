@@ -19,6 +19,7 @@ import {
   getUniqueExportName,
   normalizeHeaderKey,
 } from './formatters';
+import { getDefaultWrapupTarget } from './defaultWrapupMapping';
 export { formatBytes, formatDuration, getUniqueExportName, normalizeHeaderKey };
 
 const CURRENCY_PREFIX_RE = /^(?:Rp\.?|IDR|USD|EUR|GBP|SGD|MYR|AUD|CAD|JPY|CNY|INR|CHF|THB|VND|PHP|HKD|KRW|[$€£¥₹₩₱฿])\s*/i;
@@ -276,24 +277,49 @@ function trimFast(s: string): string {
   return s.trim();
 }
 
-const WRAPUP_MAP_CACHE = new WeakMap<WrapupMapping, Map<string, string> | null>();
+interface WrapupLookupTables {
+  exact: Map<string, string>;
+  norm: Map<string, string>;
+}
 
-function getWrapupLookupMap(wrapupMap?: WrapupMapping): Map<string, string> | null {
+const WRAPUP_MAP_CACHE = new WeakMap<WrapupMapping, WrapupLookupTables | null>();
+
+function getWrapupLookupMap(wrapupMap?: WrapupMapping): WrapupLookupTables | null {
   if (!wrapupMap) return null;
-  let cached = WRAPUP_MAP_CACHE.get(wrapupMap);
+  const cached = WRAPUP_MAP_CACHE.get(wrapupMap);
   if (cached !== undefined) return cached;
   const keys = Object.keys(wrapupMap);
   if (keys.length === 0) {
     WRAPUP_MAP_CACHE.set(wrapupMap, null);
     return null;
   }
-  const map = new Map<string, string>();
+  const exact = new Map<string, string>();
+  const norm = new Map<string, string>();
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    map.set(k, wrapupMap[k]);
+    const v = wrapupMap[k];
+    exact.set(k, v);
+    const nk = k.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (nk && !norm.has(nk)) {
+      norm.set(nk, v);
+    }
   }
-  WRAPUP_MAP_CACHE.set(wrapupMap, map);
-  return map;
+  const tables: WrapupLookupTables = { exact, norm };
+  WRAPUP_MAP_CACHE.set(wrapupMap, tables);
+  return tables;
+}
+
+function lookupWrapupValue(
+  tables: WrapupLookupTables | null,
+  raw: string
+): string | undefined {
+  if (tables === null) return undefined;
+  const direct = tables.exact.get(raw);
+  if (direct !== undefined) return direct;
+  if (!raw) return undefined;
+  const nk = raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!nk) return undefined;
+  return tables.norm.get(nk);
 }
 
 export function hasSignificantLeadingZero(s: string): boolean {
@@ -1260,10 +1286,19 @@ function toTitleCaseClean(input: string): string {
  * Groups case/spacing/hyphen variants together and picks the cleanest canonical label.
  */
 export function buildAutoWrapupMapping(items: UniqueWrapupItem[]): WrapupMapping {
+  const nextMap: WrapupMapping = {};
   const groups = new Map<string, UniqueWrapupItem[]>();
 
   for (const item of items) {
-    if (!item.value || item.value === 'Wrap-up Missing') continue;
+    if (!item.value) continue;
+    const defaultTarget = getDefaultWrapupTarget(item.value);
+    if (defaultTarget !== undefined) {
+      if (defaultTarget !== item.value) {
+        nextMap[item.value] = defaultTarget;
+      }
+      continue;
+    }
+    if (item.value === 'Wrap-up Missing') continue;
     const key = item.value
       .trim()
       .replace(/[\s_-]+/g, ' ')
@@ -1274,7 +1309,6 @@ export function buildAutoWrapupMapping(items: UniqueWrapupItem[]): WrapupMapping
     else groups.set(key, [item]);
   }
 
-  const nextMap: WrapupMapping = {};
   groups.forEach((variants) => {
     // Pick best representative label: prefer mixed/Title Case without extra spaces, then highest count
     let best = variants[0];
@@ -1553,7 +1587,7 @@ export function evaluateRow(
       const isMissingWrapup =
         talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
       const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
-      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      const mappedVal = lookupWrapupValue(wrapLookup, baseWrapup);
       const hasMapped = mappedVal !== undefined;
 
       if (isMissingWrapup || hasMapped) {
@@ -2121,7 +2155,7 @@ export function evaluateRowToDisplayArray(
       const isMissingWrapup =
         talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
       const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
-      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      const mappedVal = lookupWrapupValue(wrapLookup, baseWrapup);
       const hasMapped = mappedVal !== undefined;
 
       if (isMissingWrapup || hasMapped) {
@@ -2461,7 +2495,7 @@ export function evaluateRowToExcelCells(
       const isMissingWrapup =
         talktimeSec !== null && talktimeSec > 0 && isNullLikeWrapup(rawCell);
       const baseWrapup = isMissingWrapup ? 'Wrap-up Missing' : (rawCell ?? '');
-      const mappedVal = wrapLookup !== null ? wrapLookup.get(baseWrapup) : undefined;
+      const mappedVal = lookupWrapupValue(wrapLookup, baseWrapup);
       if (isMissingWrapup || mappedVal !== undefined) {
         const finalWrapup = mappedVal !== undefined ? mappedVal : baseWrapup;
         outRow[c] =

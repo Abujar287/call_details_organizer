@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   Calendar,
   CheckCircle2,
   ChevronLeft,
@@ -45,10 +46,21 @@ import {
   ExportFormat,
   FixAllSummary,
   OrderedCustomerRefMeta,
+  ParseProgress,
   ReferenceFilesMetaMap,
   RowOverrideMap,
+  StagedImportFile,
+  UniqueLeadStatusItem,
+  UniqueWrapupItem,
+  WrapupMapping,
 } from '../types/schema';
 import { SchemaPanel } from './SchemaPanel';
+import { WrapupMappingPanel } from './WrapupMappingModal';
+import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
+import {
+  getCustomerStatusSortPriority,
+  type LeadStatusMapping,
+} from '../utils/leadStatusMapping';
 import {
   type LeadSourceFilterKey,
   type ReferenceFileRole,
@@ -145,8 +157,21 @@ export type CustomerMappingSortField =
   | 'finalDndStatus'
   | 'finalLeadMapping';
 
+export type StagedFileInput =
+  | FileList
+  | File[]
+  | Array<{ file: File; relativePath?: string }>;
+
 interface CombinerViewProps {
   files: CombinerFileItem[];
+  stagedFiles?: StagedImportFile[];
+  onStageFiles?: (
+    fileList: StagedFileInput,
+    opts?: { referenceOnly?: boolean }
+  ) => void;
+  onRemoveStagedFile?: (id: string) => void;
+  onClearStagedFiles?: () => void;
+  onUploadStagedFiles?: () => void;
   inspectBatchProgress?: InspectBatchProgressState | null;
   onAddFiles: (fileList: FileList | File[]) => void;
   onRemoveFile: (id: string) => void;
@@ -181,6 +206,14 @@ interface CombinerViewProps {
   onClearOverrides: () => void;
   wrapupMappedCount?: number;
   onOpenWrapupMapping?: () => void;
+  combinerWrapupMap?: WrapupMapping;
+  wrapupColumnName?: string;
+  wrapupTotalRows?: number;
+  wrapupItems?: UniqueWrapupItem[];
+  isLoadingWrapups?: boolean;
+  wrapupProgress?: ParseProgress | null;
+  onLoadWrapups?: () => void;
+  onApplyWrapupMapping?: (nextMap: WrapupMapping) => void;
   // Post-combine unified column formatting & all-files auto-fix
   combinerColumns?: ColumnConfig[];
   combinerSelectedColId?: string | null;
@@ -255,6 +288,9 @@ interface CombinerViewProps {
   onSelectReferenceFolder?: (fileList: FileList | File[]) => void;
   uniqueLeadStatusCount?: number;
   unmatchedLeadStatusCount?: number;
+  uniqueLeadStatusItems?: UniqueLeadStatusItem[];
+  customLeadStatusMap?: LeadStatusMapping;
+  onApplyLeadStatusMapping?: (nextCustomMap: LeadStatusMapping) => void;
   onOpenLeadStatusMapping?: () => void;
   // Combine & export
   onCombine: (opts: {
@@ -272,24 +308,45 @@ type WebkitEntryLike = {
   isFile: boolean;
   isDirectory: boolean;
   name: string;
+  fullPath?: string;
   file?: (cb: (f: File) => void, err?: () => void) => void;
   createReader?: () => {
     readEntries: (cb: (entries: WebkitEntryLike[]) => void, err?: () => void) => void;
   };
 };
 
-async function collectFilesFromEntry(entry: WebkitEntryLike): Promise<File[]> {
+interface ResolvedDroppedFile {
+  file: File;
+  relativePath: string;
+}
+
+async function collectFilesFromEntry(
+  entry: WebkitEntryLike,
+  parentPath = ''
+): Promise<ResolvedDroppedFile[]> {
+  const currentPath = entry.fullPath
+    ? entry.fullPath.replace(/^\/+/, '')
+    : parentPath
+      ? `${parentPath}/${entry.name}`
+      : entry.name;
+
   if (entry.isFile && entry.file) {
     return new Promise((resolve) => {
       entry.file!(
-        (f) => resolve([f]),
+        (f) => {
+          const rel =
+            ((f as File & { webkitRelativePath?: string }).webkitRelativePath || '').trim() ||
+            currentPath ||
+            f.name;
+          resolve([{ file: f, relativePath: rel.replace(/\\/g, '/') }]);
+        },
         () => resolve([])
       );
     });
   }
   if (entry.isDirectory && entry.createReader) {
     const reader = entry.createReader();
-    const collected: File[] = [];
+    const collected: ResolvedDroppedFile[] = [];
     const readBatch = (): Promise<WebkitEntryLike[]> =>
       new Promise((resolve) => {
         reader.readEntries(
@@ -300,7 +357,7 @@ async function collectFilesFromEntry(entry: WebkitEntryLike): Promise<File[]> {
     let batch = await readBatch();
     while (batch.length > 0) {
       for (const child of batch) {
-        const sub = await collectFilesFromEntry(child);
+        const sub = await collectFilesFromEntry(child, currentPath);
         collected.push(...sub);
       }
       batch = await readBatch();
@@ -310,7 +367,7 @@ async function collectFilesFromEntry(entry: WebkitEntryLike): Promise<File[]> {
   return [];
 }
 
-async function extractDroppedSpreadsheetFiles(dt: DataTransfer): Promise<File[]> {
+async function extractDroppedSpreadsheetFiles(dt: DataTransfer): Promise<ResolvedDroppedFile[]> {
   const items = dt.items;
   if (items && items.length > 0) {
     const entries: WebkitEntryLike[] = [];
@@ -324,12 +381,19 @@ async function extractDroppedSpreadsheetFiles(dt: DataTransfer): Promise<File[]>
     if (entries.length > 0) {
       const nested = await Promise.all(entries.map((entry) => collectFilesFromEntry(entry)));
       const flat = nested.flat();
-      const valid = flat.filter((f) => /\.(xlsx|xls|csv)$/i.test(f.name));
+      const valid = flat.filter(
+        (item) => !item.file.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(item.file.name)
+      );
       if (valid.length > 0) return valid;
       if (flat.length > 0) return flat;
     }
   }
-  return Array.from(dt.files || []);
+  return Array.from(dt.files || []).map((file) => ({
+    file,
+    relativePath: (
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+    ).replace(/\\/g, '/'),
+  }));
 }
 
 function summarizeFormatMismatch(item: CombinerFileItem): string {
@@ -493,12 +557,17 @@ const LiveElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
 
 export const CombinerView: React.FC<CombinerViewProps> = ({
   files,
+  stagedFiles = [],
+  onStageFiles,
+  onRemoveStagedFile,
+  onClearStagedFiles,
+  onUploadStagedFiles,
   inspectBatchProgress,
   onAddFiles,
   onRemoveFile,
   onMoveFile,
   onReorderFileToIndex,
-  onClearAll: _onClearAll,
+  onClearAll,
   applyRules,
   onChangeApplyRules,
   errorRows,
@@ -524,6 +593,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onClearOverrides,
   wrapupMappedCount = 0,
   onOpenWrapupMapping,
+  combinerWrapupMap = {},
+  wrapupColumnName = 'Wrap-up Description',
+  wrapupTotalRows = 0,
+  wrapupItems = [],
+  isLoadingWrapups = false,
+  wrapupProgress = null,
+  onLoadWrapups,
+  onApplyWrapupMapping,
   combinerColumns = [],
   combinerSelectedColId = null,
   onSelectCombinerColumn,
@@ -573,6 +650,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onSelectReferenceFolder,
   uniqueLeadStatusCount = 0,
   unmatchedLeadStatusCount = 0,
+  uniqueLeadStatusItems = [],
+  customLeadStatusMap = {},
+  onApplyLeadStatusMapping,
   onOpenLeadStatusMapping,
   onCombine,
   isCombining,
@@ -584,8 +664,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const refFolderInputRef = useRef<HTMLInputElement | null>(null);
   const fileNameEditedRef = useRef(false);
   const [subTab, setSubTab] = useState<
-    'files' | 'filePreview' | 'combinedPreview' | 'customerMapping' | 'errors'
+    | 'files'
+    | 'filePreview'
+    | 'mapping'
+    | 'combinedPreview'
+    | 'customerMapping'
+    | 'combinedSummary'
+    | 'errors'
   >('files');
+  const filePreviewCacheRef = useRef<Map<string, CombinerPreviewState>>(new Map());
+  const lastPreviewCacheFilesSigRef = useRef('');
+  const [combinedRefreshTick, setCombinedRefreshTick] = useState(0);
   const [isDraggingUpload, setIsDraggingUpload] = useState(false);
   const [draggedFileId, setDraggedFileId] = useState<string | null>(null);
   const [dragOverFileId, setDragOverFileId] = useState<string | null>(null);
@@ -674,7 +763,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         setSelectedFileId(undefined);
         if (subTab === 'filePreview') setSubTab('files');
       }
-      if (subTab === 'combinedPreview' || subTab === 'customerMapping') {
+      if (
+        subTab === 'combinedPreview' ||
+        subTab === 'customerMapping' ||
+        subTab === 'combinedSummary'
+      ) {
         setSubTab('files');
       }
     } else if (!selectedFileId || !files.some((f) => f.id === selectedFileId)) {
@@ -728,9 +821,41 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     [autoFix]
   );
 
+  // Clear File Preview cache only when the underlying uploaded file list changes
   useEffect(() => {
-    if (subTab !== 'filePreview' && subTab !== 'combinedPreview') return;
-    if (subTab === 'filePreview' && activeRefRolePreview) {
+    if (lastPreviewCacheFilesSigRef.current !== readyFilesSig) {
+      lastPreviewCacheFilesSigRef.current = readyFilesSig;
+      filePreviewCacheRef.current.clear();
+    }
+  }, [readyFilesSig]);
+
+  // Compute cache key for the currently selected File Preview page
+  const filePreviewCacheKey = useMemo(() => {
+    if (activeRefRolePreview) {
+      return `reference:${activeRefRolePreview}:${previewPage}:${previewPageSize}:${debouncedSearch}`;
+    }
+    if (!activePreviewFile?.id) return '';
+    return `file:${activePreviewFile.id}:${previewPage}:${previewPageSize}:${debouncedSearch}`;
+  }, [activeRefRolePreview, activePreviewFile?.id, previewPage, previewPageSize, debouncedSearch]);
+
+  // Persist File Preview responses in cache so Refresh / Mapping / other tabs never reload File Preview
+  useEffect(() => {
+    if (previewData.mode === 'file' && previewData.fileId && previewData.headers.length > 0) {
+      const k = `file:${previewData.fileId}:${previewPage}:${previewPageSize}:${debouncedSearch}`;
+      filePreviewCacheRef.current.set(k, previewData);
+    } else if (previewData.mode === 'reference' && previewData.role && previewData.headers.length > 0) {
+      const k = `reference:${previewData.role}:${previewPage}:${previewPageSize}:${debouncedSearch}`;
+      filePreviewCacheRef.current.set(k, previewData);
+    }
+  }, [previewData, previewPage, previewPageSize, debouncedSearch]);
+
+  // Isolated File Preview loader — NEVER depends on Refresh, combine rules, overrides, or mappings
+  useEffect(() => {
+    if (subTab !== 'filePreview') return;
+    if (!filePreviewCacheKey) return;
+    if (filePreviewCacheRef.current.has(filePreviewCacheKey)) return;
+
+    if (activeRefRolePreview) {
       if (effectiveRefLoadingObj[activeRefRolePreview]) return;
       onRequestPreview({
         mode: 'reference',
@@ -742,15 +867,37 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       return;
     }
 
-    if (files.length === 0 || isInspecting) return;
-
-    const mode: 'file' | 'combined' = subTab === 'filePreview' ? 'file' : 'combined';
-    const targetId = mode === 'file' ? activePreviewFile?.id : undefined;
-    if (mode === 'file' && !targetId) return;
+    if (files.length === 0 || isInspecting || !activePreviewFile?.id) return;
 
     onRequestPreview({
-      mode,
-      fileId: targetId,
+      mode: 'file',
+      fileId: activePreviewFile.id,
+      start: (previewPage - 1) * previewPageSize,
+      count: previewPageSize,
+      search: debouncedSearch,
+    });
+  }, [
+    subTab,
+    filePreviewCacheKey,
+    readyFilesSig,
+    isInspecting,
+    activePreviewFile?.id,
+    activeRefRolePreview,
+    effectiveRefLoadingObj,
+    previewPage,
+    previewPageSize,
+    debouncedSearch,
+    onRequestPreview,
+    files.length,
+  ]);
+
+  // Isolated Combine Preview loader — runs on Combine Preview tab and Refresh ticks only
+  useEffect(() => {
+    if (subTab !== 'combinedPreview') return;
+    if (files.length === 0 || isInspecting) return;
+
+    onRequestPreview({
+      mode: 'combined',
       start: (previewPage - 1) * previewPageSize,
       count: previewPageSize,
       search: debouncedSearch,
@@ -759,9 +906,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     subTab,
     readyFilesSig,
     isInspecting,
-    activePreviewFile?.id,
-    activeRefRolePreview,
-    effectiveRefLoadingObj,
     previewPage,
     previewPageSize,
     debouncedSearch,
@@ -772,8 +916,37 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     combinerColumnsSig,
     globalErrorHandling,
     autoFixSig,
+    combinedRefreshTick,
     onRequestPreview,
     files.length,
+  ]);
+
+  // Serve cached File Preview when viewing File Preview so Refresh updates never touch it
+  const activePreviewData = useMemo<CombinerPreviewState>(() => {
+    if (subTab === 'filePreview') {
+      const cached = filePreviewCacheKey ? filePreviewCacheRef.current.get(filePreviewCacheKey) : undefined;
+      if (cached) return cached;
+      if (previewData.mode !== 'combined') return previewData;
+      return {
+        mode: activeRefRolePreview ? 'reference' : 'file',
+        fileId: activePreviewFile?.id,
+        role: activeRefRolePreview ?? undefined,
+        headers: [],
+        rows: [],
+        totalRows: 0,
+        totalFiltered: 0,
+        duplicatesRemoved: 0,
+        minDate: null,
+        maxDate: null,
+      };
+    }
+    return previewData;
+  }, [
+    subTab,
+    filePreviewCacheKey,
+    previewData,
+    activeRefRolePreview,
+    activePreviewFile?.id,
   ]);
 
   const combinerFormattedSamples = useMemo(() => {
@@ -804,10 +977,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     }
   }, [files.length, dynamicExportBase, format]);
 
-  // Auto-rebuild Customer Mapping whenever it becomes stale while viewing the tab
+  // Auto-rebuild Customer Mapping whenever it becomes stale while viewing Customer Mapping or Combined Summary
   useEffect(() => {
     if (
-      subTab === 'customerMapping' &&
+      (subTab === 'customerMapping' || subTab === 'combinedSummary') &&
       customerMappingStale &&
       files.length > 0 &&
       !isBuildingCustomerMapping &&
@@ -987,7 +1160,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     if (isCombining || isScanningErrors) return;
     const extracted = await extractDroppedSpreadsheetFiles(e.dataTransfer);
     if (extracted.length > 0) {
-      onAddFiles(extracted);
+      if (onStageFiles) {
+        onStageFiles(extracted);
+      } else {
+        onAddFiles(extracted.map((it) => it.file));
+      }
     }
   };
 
@@ -1005,6 +1182,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     setPreviewSearch('');
     setDebouncedSearch('');
     setSubTab('filePreview');
+  };
+
+  const handleOpenMappingTab = () => {
+    setSubTab('mapping');
+    if (
+      files.length > 0 &&
+      wrapupItems.length === 0 &&
+      !isLoadingWrapups &&
+      !isInspecting &&
+      onLoadWrapups
+    ) {
+      onLoadWrapups();
+    }
   };
 
   const handleOpenCombinedPreview = () => {
@@ -1025,6 +1215,36 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       setCmPage(1);
       onBuildCustomerMapping();
     }
+  };
+
+  const handleOpenCombinedSummaryTab = () => {
+    setSubTab('combinedSummary');
+    if (
+      files.length > 0 &&
+      (!customerMappingStats || customerMappingStale) &&
+      !isBuildingCustomerMapping &&
+      !isInspecting
+    ) {
+      setCmPage(1);
+      onBuildCustomerMapping();
+    }
+    if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
+      onScanErrors();
+    }
+  };
+
+  // Refresh ONLY recomputes Combine Preview, Customer Mapping Data, and Combined Summary (never File Preview)
+  const handleRefreshCombined = () => {
+    if (files.length === 0 || isInspecting) return;
+    setCombinedRefreshTick((t) => t + 1);
+    onRequestPreview({
+      mode: 'combined',
+      start: 0,
+      count: previewPageSize,
+      search: '',
+    });
+    setCmPage(1);
+    onBuildCustomerMapping();
   };
 
   const handleOpenErrorsTab = (filterFileId?: string) => {
@@ -1083,7 +1303,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   }, [cmLeadSourceFilter, cmDebouncedSearch]);
   const willSplitXlsx = format === 'xlsx' && totalRows > 1_000_000;
   const willSplitCmXlsx = cmFormat === 'xlsx' && cmEffectiveExportCount > CUSTOMER_MAPPING_SHEET_SIZE;
-  const totalPreviewPages = Math.max(1, Math.ceil(previewData.totalFiltered / previewPageSize));
+  const totalPreviewPages = Math.max(1, Math.ceil(activePreviewData.totalFiltered / previewPageSize));
   const totalCmPages = Math.max(1, Math.ceil(customerMappingTotalFiltered / cmPageSize));
 
   const commitPageJump = () => {
@@ -1235,7 +1455,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
           if (e.target.files?.length) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            onAddFiles(snapshot);
+            if (onStageFiles) {
+              onStageFiles(snapshot);
+            } else {
+              onAddFiles(snapshot);
+            }
           } else {
             e.target.value = '';
           }
@@ -1250,10 +1474,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         webkitdirectory=""
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length && onSelectReferenceFolder) {
+          if (e.target.files?.length) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            onSelectReferenceFolder(snapshot);
+            if (onStageFiles) {
+              onStageFiles(snapshot, { referenceOnly: true });
+            } else if (onSelectReferenceFolder) {
+              onSelectReferenceFolder(snapshot);
+            }
           } else {
             e.target.value = '';
           }
@@ -1289,10 +1517,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             <FolderOpen
               className={`h-3.5 w-3.5 ${subTab === 'files' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
             />
-            <span>Files &amp; Folder</span>
-            <span className="font-mono text-[11px] tabular-nums text-[#64748b]">
-              {files.length}
-            </span>
+            <span>Files &amp; Folders</span>
           </button>
 
           <button
@@ -1323,6 +1548,22 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
+            disabled={files.length === 0 && uniqueLeadStatusItems.length === 0}
+            onClick={handleOpenMappingTab}
+            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
+              subTab === 'mapping'
+                ? 'border-[#15803d] text-[#0f172a]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            <Tag
+              className={`h-3.5 w-3.5 ${subTab === 'mapping' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
+            />
+            <span>Mapping</span>
+          </button>
+
+          <button
+            type="button"
             disabled={files.length === 0}
             onClick={handleOpenCombinedPreview}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
@@ -1334,7 +1575,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             <Layers
               className={`h-3.5 w-3.5 ${subTab === 'combinedPreview' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
             />
-            <span>Combined Preview</span>
+            <span>Combine Preview</span>
           </button>
 
           <button
@@ -1351,11 +1592,22 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               className={`h-3.5 w-3.5 ${subTab === 'customerMapping' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
             />
             <span>Customer Mapping Data</span>
-            {customerMappingStats && (
-              <span className="font-mono text-[11px] tabular-nums text-[#15803d]">
-                {customerMappingStats.totalCustomers.toLocaleString()}
-              </span>
-            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={files.length === 0}
+            onClick={handleOpenCombinedSummaryTab}
+            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
+              subTab === 'combinedSummary'
+                ? 'border-[#15803d] text-[#0f172a]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            <BarChart3
+              className={`h-3.5 w-3.5 ${subTab === 'combinedSummary' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
+            />
+            <span>Combined Summary</span>
           </button>
 
           <button
@@ -1372,101 +1624,82 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 subTab === 'errors' ? 'text-[#d97706]' : hasScannedErrors && totalErrors > 0 ? 'text-[#d97706]' : 'text-[#94a3b8]'
               }`}
             />
-            <span>Errors Only</span>
-            {hasScannedErrors && (
-              <span
-                className={`font-mono text-[11px] tabular-nums ${
-                  totalErrors > 0 ? 'text-[#d97706] font-bold' : 'text-[#15803d]'
-                }`}
-              >
-                {totalErrors.toLocaleString()}
-              </span>
-            )}
+            <span>Error Data</span>
           </button>
         </nav>
-
-        {/* Right Context Summary (Reset stays strictly in the global header) */}
-        <div className="flex items-center gap-2.5 py-2 shrink-0">
-          {files.length > 0 && (
-            <span className="font-mono text-xs tabular-nums text-[#64748b] whitespace-nowrap">
-              {totalRows.toLocaleString()} rows · {formatBytes(totalSize)}
-            </span>
-          )}
-        </div>
       </div>
 
       {/* Main Content Viewport */}
       <div className={`flex-1 w-full min-h-0 ${subTab === 'files' ? 'overflow-auto' : 'overflow-hidden'}`}>
         {subTab === 'files' ? (
           <div className="w-full px-6 py-4 space-y-4">
-            {/* Single Horizontal Action Bar (Left to Right: Upload File, Upload More File, Wrap Up Unique, Lead Status Mapping) */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-              <button
-                type="button"
-                disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
-                onClick={() => refFolderInputRef.current?.click()}
-                title="Select folder containing Main Cohort.xlsx and All City Cold.csv"
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>Extra Required File</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isCombining || isScanningErrors}
-                onClick={() => inputRef.current?.click()}
-                title="Upload main CSV or Excel files"
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span>Upload More File</span>
-              </button>
-
-              {onOpenWrapupMapping && (
+            {/* Single Horizontal Action Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
+              <div className="flex items-center gap-2 overflow-x-auto">
                 <button
                   type="button"
-                  disabled={files.length === 0 || isInspecting || isCombining}
-                  onClick={onOpenWrapupMapping}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
-                    wrapupMappedCount > 0
-                      ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
-                      : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f8fafc]'
-                  }`}
+                  disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
+                  onClick={() => refFolderInputRef.current?.click()}
+                  title="Select folder containing Main Cohort.xlsx and All City Cold.csv (stages files until Upload is clicked)"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
-                  <Tag className="h-3.5 w-3.5 text-[#15803d]" />
-                  <span>Wrap Up Unique</span>
-                  {wrapupMappedCount > 0 && (
-                    <span className="font-mono tabular-nums">({wrapupMappedCount})</span>
-                  )}
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Extra Required Files</span>
                 </button>
-              )}
 
-              {onOpenLeadStatusMapping && (
                 <button
                   type="button"
-                  onClick={onOpenLeadStatusMapping}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-                    effectiveUnmatchedLeadCount > 0
-                      ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
-                      : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
-                  }`}
+                  disabled={isCombining || isScanningErrors}
+                  onClick={() => inputRef.current?.click()}
+                  title="Select individual CSV or Excel files into the pending queue"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
-                  {effectiveUnmatchedLeadCount > 0 ? (
-                    <AlertTriangle className="h-3.5 w-3.5 text-[#d97706]" />
-                  ) : (
-                    <Tag className="h-3.5 w-3.5" />
-                  )}
-                  <span>Lead Status Mapping</span>
-                  {effectiveUnmatchedLeadCount > 0 ? (
-                    <span className="font-mono tabular-nums">
-                      ({effectiveUnmatchedLeadCount} unmatched)
-                    </span>
-                  ) : uniqueLeadStatusCount > 0 ? (
-                    <span className="font-mono tabular-nums">({uniqueLeadStatusCount})</span>
-                  ) : null}
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                  <span>Select Files</span>
                 </button>
-              )}
+
+                <button
+                  type="button"
+                  disabled={
+                    stagedFiles.length === 0 ||
+                    isCombining ||
+                    isScanningErrors ||
+                    isInspecting ||
+                    isExportingCustomerMapping
+                  }
+                  onClick={() => onUploadStagedFiles?.()}
+                  title="Import and process all staged files in one action"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>
+                    {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    (stagedFiles.length === 0 && files.length === 0) ||
+                    isCombining ||
+                    isScanningErrors ||
+                    isInspecting ||
+                    isExportingCustomerMapping
+                  }
+                  onClick={() => {
+                    if (stagedFiles.length > 0) {
+                      onClearStagedFiles?.();
+                    } else {
+                      onClearAll();
+                    }
+                  }}
+                  title={stagedFiles.length > 0 ? 'Cancel pending selected files' : 'Cancel imported files'}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-3 py-1.5 text-xs font-semibold text-[#475569] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Cancel</span>
+                </button>
+              </div>
             </div>
 
             {/* Section 1: Extra File (Main Cohort & All City Cold) */}
@@ -1490,6 +1723,111 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
               <div className="p-3">{renderExtraFileCards()}</div>
             </section>
+
+            {/* Staged / Pending Selection Queue (Deferred Import before clicking Upload) */}
+            {stagedFiles.length > 0 && (
+              <section
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!isDraggingUpload) setIsDraggingUpload(true);
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                  setIsDraggingUpload(false);
+                }}
+                onDrop={handleDropUpload}
+                className={`w-full rounded-xl border overflow-hidden transition-colors ${
+                  isDraggingUpload
+                    ? 'border-[#15803d] bg-[#ecfdf5]/40 ring-2 ring-[#15803d]/15'
+                    : 'border-[#bbf7d0] bg-white'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#bbf7d0] bg-[#f0fdf4]">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
+                    <Clock className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                    <span className="font-semibold text-[#14532d] whitespace-nowrap">
+                      Pending Selection ({stagedFiles.length} {stagedFiles.length === 1 ? 'file' : 'files'})
+                    </span>
+                    <span className="text-[#86efac]" aria-hidden="true">·</span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#166534] whitespace-nowrap">
+                      {formatBytes(stagedFiles.reduce((sum, s) => sum + s.file.size, 0))}
+                    </span>
+                    <span className="text-[#166534]/80 text-[11px] whitespace-nowrap">
+                      Ready to import — click Upload to process all
+                    </span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                  <table className="w-max min-w-full border-collapse text-left text-xs">
+                    <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+                      <tr>
+                        <th className="w-12 px-4 py-2 font-semibold text-right">#</th>
+                        <th className="px-4 py-2 font-semibold">File Name</th>
+                        <th className="px-4 py-2 font-semibold">Resolved Path</th>
+                        <th className="w-32 px-4 py-2 font-semibold">Detected As</th>
+                        <th className="w-16 px-4 py-2 font-semibold">Format</th>
+                        <th className="w-24 px-4 py-2 font-semibold text-right">Size</th>
+                        <th className="w-16 px-4 py-2 font-semibold text-right">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#f1f5f9]">
+                      {stagedFiles.map((item, idx) => (
+                        <tr key={item.id} className="hover:bg-[#f8fafc]">
+                          <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                            {idx + 1}
+                          </td>
+                          <td className="px-4 py-2 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+                              <span
+                                className="font-semibold text-[#0f172a] truncate max-w-[260px]"
+                                title={item.file.name}
+                              >
+                                {item.file.name}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2 font-mono text-[11px] text-[#475569]">
+                            <span
+                              className="block truncate max-w-[380px]"
+                              title={item.relativePath}
+                            >
+                              {item.relativePath}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2 whitespace-nowrap text-[11px] font-semibold">
+                            {item.role === 'mainCohort' ? (
+                              <span className="text-[#0369a1]">Main Cohort</span>
+                            ) : item.role === 'allCityCold' ? (
+                              <span className="text-[#7c3aed]">All City Cold</span>
+                            ) : (
+                              <span className="text-[#15803d]">Call Details</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                            {item.fileExt}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b] whitespace-nowrap">
+                            {formatBytes(item.file.size)}
+                          </td>
+                          <td className="px-4 py-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => onRemoveStagedFile?.(item.id)}
+                              aria-label={`Remove ${item.file.name} from pending queue`}
+                              className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
 
             {/* Section 2: Main File (Call Details) Empty Dropzone */}
             {files.length === 0 && (
@@ -1525,15 +1863,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <div className="px-4 py-6 flex flex-col sm:flex-row items-center justify-center gap-2 text-xs text-[#64748b]">
                   <Upload className="h-4 w-4 text-[#94a3b8] shrink-0" />
                   <span>
-                    Drag &amp; drop Main File CSV or Excel files here, or click{' '}
+                    Drag &amp; drop folders or files here, or use{' '}
                     <button
                       type="button"
                       disabled={isCombining || isScanningErrors}
                       onClick={() => inputRef.current?.click()}
                       className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                     >
-                      Upload More File
+                      Select Files
                     </button>
+                    , then click <strong className="text-[#0f172a]">Upload</strong>.
                   </span>
                 </div>
               </section>
@@ -1907,6 +2246,34 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
           </div>
+        ) : subTab === 'mapping' ? (
+          /* MAPPING TAB — Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
+          <div className="w-full h-full bg-[#f8fafc] p-4 overflow-auto lg:overflow-hidden">
+            <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-4 min-h-0">
+              <div className="min-h-[420px] xl:min-h-0 xl:h-full">
+                <WrapupMappingPanel
+                  inline
+                  columnName={wrapupColumnName}
+                  totalRows={wrapupTotalRows}
+                  items={wrapupItems}
+                  isLoading={isLoadingWrapups}
+                  progress={wrapupProgress}
+                  activeMapping={combinerWrapupMap}
+                  hasFiles={files.length > 0 && !isInspecting}
+                  onReload={onLoadWrapups}
+                  onApply={(nextMap) => onApplyWrapupMapping?.(nextMap)}
+                />
+              </div>
+              <div className="min-h-[420px] xl:min-h-0 xl:h-full">
+                <LeadStatusMappingPanel
+                  inline
+                  items={uniqueLeadStatusItems}
+                  customMapping={customLeadStatusMap}
+                  onApply={(nextCustomMap) => onApplyLeadStatusMapping?.(nextCustomMap)}
+                />
+              </div>
+            </div>
+          </div>
         ) : isPreviewTab ? (
           /* ORGANIZED FILE PREVIEW + 15-COLUMN VERIFICATION MATRIX OR COMBINED PREVIEW */
           <div className="w-full h-full flex flex-col min-h-0">
@@ -1965,8 +2332,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           {activeRefRolePreview === 'mainCohort' ? 'Main Cohort' : 'All City Cold'}
                         </span>
                         <span className="text-[#86efac]">·</span>
-                        <span>{formatBytes(effectiveRefs[activeRefRolePreview]!.fileSize)}</span>
-                        <span className="text-[#86efac]">·</span>
                         <span>
                           {effectiveRefs[activeRefRolePreview]!.totalRows.toLocaleString()} rows
                         </span>
@@ -1979,15 +2344,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       <>
                         {(activePreviewFile?.minDate ||
                           activePreviewFile?.maxDate ||
-                          previewData.minDate ||
-                          previewData.maxDate) && (
+                          activePreviewData.minDate ||
+                          activePreviewData.maxDate) && (
                           <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
                             <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
                             <span>
                               Min Date:{' '}
                               <strong className="text-[#0f172a]">
                                 {formatDateOnlyLabel(
-                                  activePreviewFile?.minDate ?? previewData.minDate
+                                  activePreviewFile?.minDate ?? activePreviewData.minDate
                                 ) ?? '—'}
                               </strong>
                             </span>
@@ -1996,7 +2361,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               Max Date:{' '}
                               <strong className="text-[#0f172a]">
                                 {formatDateOnlyLabel(
-                                  activePreviewFile?.maxDate ?? previewData.maxDate
+                                  activePreviewFile?.maxDate ?? activePreviewData.maxDate
                                 ) ?? '—'}
                               </strong>
                             </span>
@@ -2141,7 +2506,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
 
                 <span className="font-mono tabular-nums text-[#64748b]">
-                  {previewData.totalFiltered.toLocaleString()} rows
+                  {activePreviewData.totalFiltered.toLocaleString()} rows
                 </span>
 
                 <select
@@ -2269,7 +2634,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
 
               <div className="flex-1 min-w-0 min-h-0 h-full overflow-auto bg-white">
-                {previewData.rows.length === 0 && !isLoadingPreview ? (
+                {activePreviewData.rows.length === 0 && !(isLoadingPreview && !(subTab === 'filePreview' && activePreviewData.headers.length > 0)) ? (
                   <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
                     {debouncedSearch
                       ? 'No matching rows found.'
@@ -2281,7 +2646,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   <table className="w-max min-w-full border-collapse text-left text-xs">
                     <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                       <tr>
-                        <th className="sticky left-0 z-30 w-14 min-w-[56px] max-w-[56px] bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
+                        <th className="sticky left-0 z-30 w-14 min-w-[56px] max-w-[56px] bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-numeric font-semibold text-right">
                           #
                         </th>
                         {subTab === 'combinedPreview' && (
@@ -2289,7 +2654,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             Source File
                           </th>
                         )}
-                        {previewData.headers.map((h, colIdx) => {
+                        {activePreviewData.headers.map((h, colIdx) => {
                           const matchedCol =
                             subTab === 'combinedPreview' ? combinerColumns[colIdx] : undefined;
                           const isSelectedCol =
@@ -2321,12 +2686,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#f1f5f9]">
-                      {previewData.rows.map((row) => (
+                      {activePreviewData.rows.map((row) => (
                         <tr
                           key={`${row.fileId}:${row.rowIndex}:${row.globalIndex}`}
                           className="hover:bg-[#f8fafc]"
                         >
-                          <td className="sticky left-0 z-10 w-14 min-w-[56px] max-w-[56px] bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                          <td className="sticky left-0 z-10 w-14 min-w-[56px] max-w-[56px] bg-white border-r border-[#e2e8f0] px-3 py-2 font-numeric text-[11px] tabular-nums text-[#64748b] text-right">
                             {(row.globalIndex + 1).toLocaleString()}
                           </td>
                           {subTab === 'combinedPreview' && (
@@ -2335,7 +2700,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
                                   #{row.fileOrder}
                                 </span>
-                                <span className="truncate font-medium text-[#0f172a]" title={row.fileName}>
+                                <span className="truncate leading-[1.45] font-medium text-[#0f172a]" title={row.fileName}>
                                   {row.fileName}
                                 </span>
                               </div>
@@ -2344,6 +2709,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           {row.cells.map((cell, cIdx) => {
                             const isErr = cell.status === 'error';
                             const isAutoFixed = Boolean(cell.autoFixedFrom);
+                            const headerLabel = activePreviewData.headers[cIdx] ?? '';
+                            const isCodeOrPhoneCol =
+                              /\b(msisdn|phone|mobile|contact|id|code|ref|sku|cli|number)\b/i.test(
+                                headerLabel
+                              ) && !/\b(count|total|qty|amount|order|ratio)\b/i.test(headerLabel);
+                            const matchedCol =
+                              subTab === 'combinedPreview' ? combinerColumns[cIdx] : undefined;
+                            const isNumericCol =
+                              !isCodeOrPhoneCol &&
+                              (matchedCol?.type === 'integer' ||
+                                matchedCol?.type === 'decimal' ||
+                                matchedCol?.type === 'currency');
                             return (
                               <td
                                 key={cIdx}
@@ -2354,7 +2731,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                       ? `Auto-updated from: ${cell.autoFixedFrom}`
                                       : undefined
                                 }
-                                className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
+                                className={`border-r border-[#f1f5f9] px-3 py-2 text-[12px] whitespace-nowrap ${
+                                  isCodeOrPhoneCol
+                                    ? 'font-mono'
+                                    : isNumericCol
+                                      ? 'font-numeric tabular-nums text-right'
+                                      : 'font-sans tabular-nums'
+                                } ${
                                   isErr
                                     ? 'bg-[#fef3c7] text-[#92400e] font-semibold'
                                     : isAutoFixed
@@ -2379,32 +2762,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         ) : subTab === 'customerMapping' ? (
           /* CUSTOMER MAPPING DATA VIEW (Minimal Summary + Category Counts + Mapped Data Table) */
           <div className="w-full h-full flex flex-col min-h-0">
-            {/* Slim Control & Pagination Bar */}
-            <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0">
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  disabled={files.length === 0 || isBuildingCustomerMapping || isInspecting}
-                  onClick={() => {
-                    setCmPage(1);
-                    onBuildCustomerMapping();
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap ${
-                    customerMappingStale && customerMappingStats
-                      ? 'bg-[#d97706] hover:bg-[#b45309] text-white'
-                      : 'bg-[#0f172a] hover:bg-[#1e293b] text-white'
-                  }`}
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${isBuildingCustomerMapping ? 'animate-spin' : ''}`}
-                  />
-                  {isBuildingCustomerMapping
-                    ? 'Calculating…'
-                    : customerMappingStale && customerMappingStats
-                      ? 'Recalculate (Updated)'
-                      : 'Recalculate'}
-                </button>
-
+            {/* Slim Control, Segment Filter & Pagination Bar */}
+            <div className="w-full flex flex-wrap items-center justify-between gap-2.5 px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
                   <Search className="h-3.5 w-3.5 text-[#94a3b8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -2414,8 +2774,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       setCmSearch(e.target.value);
                       setCmPage(1);
                     }}
-                    placeholder="Search MSISDN / DND / Status…"
-                    className="w-52 sm:w-64 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                    placeholder="Search MSISDN…"
+                    aria-label="Search MSISDN"
+                    className="w-40 sm:w-48 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white pl-8 pr-7 py-1.5 font-mono text-xs text-[#0f172a] placeholder-[#94a3b8] placeholder:font-sans focus:border-[#15803d] focus:outline-none"
                   />
                   {cmSearch && (
                     <button
@@ -2424,16 +2785,49 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         setCmSearch('');
                         setCmPage(1);
                       }}
-                      aria-label="Clear customer search"
+                      aria-label="Clear MSISDN search"
                       className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#0f172a] cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   )}
                 </div>
+
+                {/* Inline Lead Segment Filter Buttons (single source of truth — counts live only in Combine Summary) */}
+                <div className="inline-flex items-center gap-1 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-0.5 text-xs">
+                  {(
+                    [
+                      { key: 'all' as LeadSourceFilterKey, label: 'Total' },
+                      { key: 'mainCohort' as LeadSourceFilterKey, label: 'Regular Lead' },
+                      { key: 'allCityCold' as LeadSourceFilterKey, label: 'External Lead' },
+                      { key: 'notFound' as LeadSourceFilterKey, label: 'Internal Lead' },
+                    ] as const
+                  ).map((item) => {
+                    const isActive = cmLeadSourceFilter === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => {
+                          setCmLeadSourceFilter((prev) =>
+                            item.key !== 'all' && prev === item.key ? 'all' : item.key
+                          );
+                          setCmPage(1);
+                        }}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          isActive
+                            ? 'bg-[#15803d] text-white shadow-xs'
+                            : 'text-[#475569] hover:text-[#0f172a] hover:bg-white/70'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              {/* Pagination Controls */}
+              {/* Matching Row Count & Pagination Controls */}
               <div className="flex flex-wrap items-center gap-2.5 text-xs">
                 {isLoadingCustomerMappingPage && (
                   <span className="inline-flex items-center gap-1 text-[#15803d] font-medium">
@@ -2442,7 +2836,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </span>
                 )}
 
-                <span className="font-mono tabular-nums text-[#64748b]">
+                <span className="font-numeric tabular-nums text-[#64748b]">
                   {customerMappingTotalFiltered.toLocaleString()} rows
                 </span>
 
@@ -2453,7 +2847,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     setCmPageSize(Number(e.target.value) as 50 | 100);
                     setCmPage(1);
                   }}
-                  className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 font-mono text-xs text-[#0f172a] cursor-pointer"
+                  className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 font-numeric tabular-nums text-xs text-[#0f172a] cursor-pointer"
                 >
                   <option value={50}>50 / page</option>
                   <option value={100}>100 / page</option>
@@ -2483,7 +2877,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       e.preventDefault();
                       commitCmPageJump();
                     }}
-                    className="inline-flex items-center gap-1 font-mono px-1"
+                    className="inline-flex items-center gap-1 font-numeric tabular-nums px-1"
                   >
                     <input
                       type="text"
@@ -2519,66 +2913,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {/* Final Lead Mapping Summary Cards */}
-            {customerMappingStats && (
-              <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-w-4xl">
-                  {(
-                    [
-                      {
-                        key: 'all' as LeadSourceFilterKey,
-                        label: 'Total',
-                        count:
-                          customerMappingStats.leadSourceCounts?.all ??
-                          customerMappingStats.totalCustomers,
-                      },
-                      {
-                        key: 'mainCohort' as LeadSourceFilterKey,
-                        label: 'Regular Lead',
-                        count: customerMappingStats.leadSourceCounts?.mainCohort ?? 0,
-                      },
-                      {
-                        key: 'allCityCold' as LeadSourceFilterKey,
-                        label: 'External Lead',
-                        count: customerMappingStats.leadSourceCounts?.allCityCold ?? 0,
-                      },
-                      {
-                        key: 'notFound' as LeadSourceFilterKey,
-                        label: 'Internal Lead',
-                        count: customerMappingStats.leadSourceCounts?.notFound ?? 0,
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const isActive = cmLeadSourceFilter === item.key;
-                    return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        onClick={() => {
-                          setCmLeadSourceFilter((prev) =>
-                            prev === item.key ? 'all' : item.key
-                          );
-                          setCmPage(1);
-                        }}
-                        className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
-                          isActive
-                            ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d]'
-                            : 'border-[#e2e8f0] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
-                        }`}
-                      >
-                        <div className="text-[11px] font-medium text-[#64748b] truncate">
-                          {item.label}
-                        </div>
-                        <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#0f172a]">
-                          {item.count.toLocaleString()}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {isBuildingCustomerMapping && customerMappingProgress && (
               <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
@@ -2586,7 +2920,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
                     <span>{customerMappingProgress.phase}</span>
                   </div>
-                  <div className="flex items-center gap-3 font-mono tabular-nums">
+                  <div className="flex items-center gap-3 font-numeric tabular-nums">
                     {customerMappingProgress.totalFiles !== undefined && (
                       <span className="text-[#64748b]">
                         Files: {customerMappingProgress.filesDone ?? 0}/
@@ -2639,7 +2973,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <table className="w-max min-w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                     <tr>
-                      <th className="sticky left-0 z-30 w-14 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-mono font-semibold text-right">
+                      <th className="sticky left-0 z-30 w-14 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-numeric font-semibold text-right">
                         #
                       </th>
                       {CUSTOMER_MAPPING_HEADERS.map((header) => {
@@ -2713,53 +3047,53 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
                       return (
                         <tr key={row.msisdn} className="hover:bg-[#f8fafc]">
-                          <td className="sticky left-0 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                          <td className="sticky left-0 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-numeric text-[11px] tabular-nums text-[#64748b] text-right">
                             {rowNum.toLocaleString()}
                           </td>
                           <td className="sticky left-14 z-10 bg-white border-r border-[#e2e8f0] px-3 py-2 font-mono font-semibold text-[#0f172a] whitespace-nowrap">
                             {row.msisdn}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#0f172a]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#0f172a]">
                             {row.dialed.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right font-semibold text-[#15803d]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right font-semibold text-[#15803d]">
                             {row.ans.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.s30.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.s30Plus.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.s45Plus.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.s80Plus.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.midnight.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.earlyMorning.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.morning.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.noon.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.afternoon.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.evening.toLocaleString()}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#475569]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#475569]">
                             {row.night.toLocaleString()}
                           </td>
                           <td
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
+                            className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap ${
                               isUnansweredPeriod ? 'text-[#92400e]' : 'text-[#0f172a]'
                             }`}
                           >
@@ -2767,14 +3101,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           </td>
                           <td
                             title={row.ansRatio.toFixed(6)}
-                            className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right font-semibold text-[#0f172a]"
+                            className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right font-semibold text-[#0f172a]"
                           >
                             {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                           </td>
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                             {row.lastTalkingDate}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.foundMonthCount.toLocaleString()}
                           </td>
                           <td
@@ -2787,7 +3121,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                   }${row.dialed < 5 ? ' · Low sample' : ''}`
                                 : 'No calls dialed (denominator 0)'
                             }
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap ${
+                            className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[11px] font-semibold whitespace-nowrap ${
                               row.category.startsWith('Ultra Active')
                                 ? 'bg-[#f0fdf4] text-[#15803d]'
                                 : row.category.startsWith('High Connected')
@@ -2804,16 +3138,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             <span>{row.category || 'No Answer'}</span>
                           </td>
                           <td
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] font-semibold whitespace-nowrap ${
+                            className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] font-semibold whitespace-nowrap ${
                               row.finalCallStatus === 'No Ans' ? 'text-[#64748b]' : 'text-[#15803d]'
                             }`}
                           >
                             {row.finalCallStatus}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#0f172a]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#0f172a]">
                             {row.orderCount || <span className="text-[#cbd5e1]">—</span>}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#0f172a]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#0f172a]">
                             {row.tsOrder || <span className="text-[#cbd5e1]">—</span>}
                           </td>
                           <td
@@ -2822,24 +3156,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 ? `${row.leadConversionRatio.toFixed(6)} (${row.tsOrder} / ${row.ans})`
                                 : ''
                             }
-                            className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right font-semibold text-[#0f172a]"
+                            className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right font-semibold text-[#0f172a]"
                           >
                             {row.leadConversionRatio !== null
                               ? `${(row.leadConversionRatio * 100).toFixed(2)}%`
                               : ''}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap text-[#334155]">
                             {row.customerStatusDetails || <span className="text-[#cbd5e1]">—</span>}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.notRequiredNow > 0 ? row.notRequiredNow.toLocaleString() : ''}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.disconnectedCall > 0 ? row.disconnectedCall.toLocaleString() : ''}
                           </td>
                           <td
                             title={row.notRequiredNowRatio.toFixed(6)}
-                            className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]"
+                            className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                           >
                             {row.notRequiredNowRatio === 0
                               ? '0%'
@@ -2847,14 +3181,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           </td>
                           <td
                             title={row.disconnectedCallRatio.toFixed(6)}
-                            className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]"
+                            className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                           >
                             {row.disconnectedCallRatio === 0
                               ? '0%'
                               : `${(row.disconnectedCallRatio * 100).toFixed(2)}%`}
                           </td>
                           <td
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
+                            className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap ${
                               row.finalDndStatus === 'Non DND'
                                 ? 'text-[#475569]'
                                 : row.finalDndStatus === 'Never_Answer'
@@ -2867,7 +3201,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.finalDndStatus || '—'}
                           </td>
                           <td
-                            className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[12px] whitespace-nowrap ${
+                            className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap ${
                               row.finalLeadMapping === 'External Lead'
                                 ? 'bg-[#f0f9ff] text-[#0369a1] font-semibold'
                                 : row.finalLeadMapping === 'Regular Lead'
@@ -2888,6 +3222,335 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               )}
             </div>
           </div>
+        ) : subTab === 'combinedSummary' ? (
+          /* COMBINED SUMMARY TAB (Full-Width 3-Row Color-Coded KPIs + 6 Breakdown Tables) */
+          (() => {
+            const uniqueCustomers = customerMappingStats?.totalCustomers ?? 0;
+            const regularLeads = customerMappingStats?.leadSourceCounts?.mainCohort ?? 0;
+            const externalLeads = customerMappingStats?.leadSourceCounts?.allCityCold ?? 0;
+            const internalLeads = customerMappingStats?.leadSourceCounts?.notFound ?? 0;
+            const totalDialsRaw = customerMappingStats?.totalDialed ?? 0;
+            const dialDenominator = totalDialsRaw > 0 ? totalDialsRaw : totalRows;
+            const totalAnswered = customerMappingStats?.totalAnswered ?? 0;
+            const answerRatioPct =
+              dialDenominator > 0 ? `${((totalAnswered / dialDenominator) * 100).toFixed(2)}%` : '0%';
+            const sum = customerMappingStats?.summary;
+            const neverCallAgain = sum?.neverCallAgain ?? 0;
+            const outOfArea = sum?.outOfArea ?? 0;
+            const neverAnswered = sum?.neverAnswer ?? 0;
+            const totalOrders = sum?.totalTsOrder ?? 0;
+            const conversionRatioPct =
+              totalAnswered > 0 ? `${((totalOrders / totalAnswered) * 100).toFixed(2)}%` : '0%';
+            const errorCountDisplay = isScanningErrors
+              ? '…'
+              : hasScannedErrors
+                ? totalErrors.toLocaleString()
+                : '0';
+
+            type KpiCardItem = {
+              label: string;
+              value: string;
+              valueColor?: string;
+            };
+
+            const row1: KpiCardItem[] = [
+              { label: 'Total Files', value: files.length.toLocaleString() },
+              { label: 'Total Rows', value: totalRows.toLocaleString() },
+              {
+                label: 'Total Error Count',
+                value: errorCountDisplay,
+                valueColor: hasScannedErrors && totalErrors > 0 ? 'text-[#dc2626]' : undefined,
+              },
+              { label: 'Regular Lead', value: regularLeads.toLocaleString() },
+              { label: 'External Lead', value: externalLeads.toLocaleString() },
+              { label: 'Internal Lead', value: internalLeads.toLocaleString() },
+            ];
+
+            const row2: KpiCardItem[] = [
+              { label: 'Total Calls', value: totalRows.toLocaleString() },
+              { label: 'Answer', value: totalAnswered.toLocaleString() },
+              { label: 'Answer Ratio', value: answerRatioPct, valueColor: 'text-[#1d4ed8]' },
+              { label: 'Total Orders', value: totalOrders.toLocaleString() },
+              {
+                label: 'Conversion Ratio',
+                value: conversionRatioPct,
+                valueColor: 'text-[#6d28d9]',
+              },
+            ];
+
+            const row3: KpiCardItem[] = [
+              { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },
+              { label: 'Out of Area', value: outOfArea.toLocaleString() },
+              { label: 'Never Answer', value: neverAnswered.toLocaleString() },
+            ];
+
+            const renderRowCard = (
+              card: KpiCardItem,
+              tone: 'slate' | 'forest' | 'deepRed'
+            ) => {
+              const cardClass =
+                tone === 'deepRed'
+                  ? 'border-[#e2e8f0] bg-white'
+                  : tone === 'forest'
+                    ? 'border-[#a7f3d0] bg-[#ecfdf5]'
+                    : 'border-[#cbd5e1] bg-[#f1f5f9]';
+              const labelClass =
+                tone === 'deepRed'
+                  ? 'text-[#64748b]'
+                  : tone === 'forest'
+                    ? 'text-[#065f46]'
+                    : 'text-[#475569]';
+              const valClass =
+                card.valueColor ??
+                (tone === 'deepRed'
+                  ? 'text-[#dc2626]'
+                  : tone === 'forest'
+                    ? 'text-[#064e3b]'
+                    : 'text-[#0f172a]');
+
+              return (
+                <div
+                  key={card.label}
+                  className={`rounded-xl border px-5 py-5 flex flex-col justify-between shadow-xs ${cardClass}`}
+                >
+                  <div className={`text-xs font-semibold leading-[1.45] truncate ${labelClass}`}>
+                    {card.label}
+                  </div>
+                  <div
+                    className={`mt-2 font-numeric text-2xl sm:text-3xl font-bold tabular-nums leading-[1.25] ${valClass}`}
+                  >
+                    {card.value}
+                  </div>
+                </div>
+              );
+            };
+
+            const timePeriodRows = sum?.timePeriodBreakdown ?? [];
+            const answerRatioRows = sum?.answerRatioBreakdown ?? [];
+            const categoryRows = sum?.categoryBreakdown ?? [];
+            const finalCallStatusRows = sum?.finalCallStatusBreakdown ?? [];
+            const conversionRatioRows = sum?.conversionRatioBreakdown ?? [];
+            const customerStatusRows = [...(sum?.customerStatusBreakdown ?? [])].sort((a, b) => {
+              const prioDiff =
+                getCustomerStatusSortPriority(a.label) - getCustomerStatusSortPriority(b.label);
+              if (prioDiff !== 0) return prioDiff;
+              return b.count - a.count || a.label.localeCompare(b.label);
+            });
+
+            const renderBreakdownTable = (
+              title: string,
+              dimensionHeader: string,
+              rows: Array<{ label: string; count: number }>,
+              emptyNote: string
+            ) => {
+              const totalCount = rows.reduce((acc, r) => acc + r.count, 0);
+              return (
+                <section
+                  key={title}
+                  className="rounded-xl border border-[#94a3b8] bg-white overflow-hidden flex flex-col shadow-xs"
+                >
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#cbd5e1] bg-[#f1f5f9] shrink-0">
+                    <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] leading-[1.4]">
+                      {title}
+                    </h3>
+                    <span className="font-numeric tabular-nums text-[11px] font-medium text-[#475569]">
+                      {rows.length.toLocaleString()} group
+                    </span>
+                  </div>
+
+                  {rows.length === 0 || totalCount === 0 ? (
+                    <div className="px-4 py-8 text-center text-xs text-[#64748b]">
+                      {emptyNote}
+                    </div>
+                  ) : (
+                    <div className="overflow-auto max-h-[340px]">
+                      <table className="w-full border-collapse text-xs">
+                        <thead className="sticky top-0 z-10 bg-[#e2e8f0] text-[#0f172a]">
+                          <tr>
+                            <th className="border-b border-r border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
+                              {dimensionHeader}
+                            </th>
+                            <th className="w-32 border-b border-r border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
+                              Customer Count
+                            </th>
+                            <th className="w-24 border-b border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
+                              Ratio
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map((item) => {
+                            const pct =
+                              totalCount > 0
+                                ? `${((item.count / totalCount) * 100).toFixed(2)}%`
+                                : '0%';
+                            return (
+                              <tr key={item.label} className="hover:bg-[#f8fafc] transition-colors">
+                                <td
+                                  title={item.label}
+                                  className="border-b border-r border-[#cbd5e1] px-3 py-2 text-left font-medium text-[#0f172a] leading-[1.45] max-w-[260px] truncate"
+                                >
+                                  {item.label}
+                                </td>
+                                <td className="border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums font-medium text-[#0f172a] whitespace-nowrap">
+                                  {item.count.toLocaleString()}
+                                </td>
+                                <td className="border-b border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums text-[#334155] whitespace-nowrap">
+                                  {pct}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        <tfoot className="sticky bottom-0 bg-[#ecfdf5] text-[#064e3b]">
+                          <tr>
+                            <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-left font-bold">
+                              Total
+                            </td>
+                            <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
+                              {totalCount.toLocaleString()}
+                            </td>
+                            <td className="border-t-2 border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
+                              100.00%
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              );
+            };
+
+            return (
+              <div className="w-full h-full flex flex-col min-h-0">
+                {isBuildingCustomerMapping && customerMappingProgress && (
+                  <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+                      <div className="flex items-center gap-2 font-semibold text-[#0f172a]">
+                        <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
+                        <span>{customerMappingProgress.phase}</span>
+                      </div>
+                      <div className="flex items-center gap-3 font-numeric tabular-nums">
+                        <span className="text-[#475569]">
+                          {customerMappingProgress.rowsProcessed.toLocaleString()} rows ·{' '}
+                          {customerMappingProgress.uniqueCustomers.toLocaleString()} MSISDNs
+                        </span>
+                        <LiveElapsedTimer startedAt={customerMappingProgress.startedAt} />
+                        <span className="font-bold text-[#15803d]">
+                          {customerMappingProgress.percent}%
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
+                      <div
+                        className="h-full bg-[#15803d] transition-all duration-150"
+                        style={{ width: `${Math.max(3, customerMappingProgress.percent)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex-1 w-full overflow-auto bg-[#f8fafc] px-6 py-5">
+                  <div className="w-full space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-[#64748b]">
+                        {customerMappingStats && (
+                          <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#cbd5e1] bg-white px-3 py-1.5 font-medium">
+                            <span>Unique Customers:</span>
+                            <strong className="font-numeric tabular-nums text-[#0f172a]">
+                              {uniqueCustomers.toLocaleString()}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={files.length === 0 || isBuildingCustomerMapping || isInspecting}
+                        onClick={handleRefreshCombined}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3.5 py-1.5 text-xs font-semibold text-[#0f172a] disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 text-[#15803d] ${isBuildingCustomerMapping ? 'animate-spin' : ''}`}
+                        />
+                        {isBuildingCustomerMapping ? 'Refreshing…' : 'Refresh'}
+                      </button>
+                    </div>
+
+                    {!customerMappingStats && !isBuildingCustomerMapping ? (
+                      <div className="rounded-xl border border-[#e2e8f0] bg-white flex flex-col items-center justify-center p-12 gap-3 text-center">
+                        <BarChart3 className="h-8 w-8 text-[#15803d]" />
+                        <p className="text-sm text-[#475569] max-w-md">
+                          Click Refresh to calculate Combined Summary metrics across the imported Call Details files.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="w-full space-y-5">
+                        {/* Row 1: Files & Leads Overview (Neutral Slate Tint) */}
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+                          {row1.map((card) => renderRowCard(card, 'slate'))}
+                        </div>
+
+                        {/* Row 2: Call, Order & Conversion Performance (Deep Forest / Teal-Green Tint) */}
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+                          {row2.map((card) => renderRowCard(card, 'forest'))}
+                        </div>
+
+                        {/* Row 3: DND / Call Outcomes (Neutral Card, Red Numeric Value Only) */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                          {row3.map((card) => renderRowCard(card, 'deepRed'))}
+                        </div>
+
+                        {/* Breakdown Summary Tables — Compact Full-Width 2-Row x 3-Column Grid */}
+                        <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-1">
+                          {/* Row 1: Time Period Wise | Answer Ratio Wise | Category Wise */}
+                          {renderBreakdownTable(
+                            'Time Period Wise',
+                            'Time Period',
+                            timePeriodRows,
+                            'No time period data available.'
+                          )}
+                          {renderBreakdownTable(
+                            'Answer Ratio Wise',
+                            'Answer Ratio',
+                            answerRatioRows,
+                            'No answer ratio data available.'
+                          )}
+                          {renderBreakdownTable(
+                            'Category Wise',
+                            'Category',
+                            categoryRows,
+                            'No category data available.'
+                          )}
+
+                          {/* Row 2: Final Call Status Wise | Lead Conversion Ratio Wise | Customer Status Details Wise */}
+                          {renderBreakdownTable(
+                            'Final Call Status Wise',
+                            'Final Call Status',
+                            finalCallStatusRows,
+                            'No call status data available.'
+                          )}
+                          {renderBreakdownTable(
+                            'Lead Conversion Ratio Wise',
+                            'Conversion Ratio',
+                            conversionRatioRows,
+                            'No non-blank lead conversion ratio values found.'
+                          )}
+                          {renderBreakdownTable(
+                            'Customer Status Details Wise',
+                            'Customer Status',
+                            customerStatusRows,
+                            'No customer status details available.'
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()
         ) : (
           /* ERRORS ONLY VIEW */
           <div className="w-full h-full flex flex-col min-h-0">
@@ -3272,7 +3935,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       </div>
 
       {/* Bottom Edge-to-Edge Export Bar */}
-      {subTab === 'customerMapping' ? (
+      {subTab === 'combinedSummary' || subTab === 'mapping' ? null : subTab === 'customerMapping' ? (
         <div className="w-full border-t border-[#e2e8f0] bg-white px-6 py-3 shrink-0 space-y-2.5">
 
 

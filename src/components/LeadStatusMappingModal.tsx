@@ -14,9 +14,18 @@ import {
   DEFAULT_LEAD_STATUS_MAP,
   type LeadStatusGroup,
   type LeadStatusMapping,
+  getCustomerStatusSortPriority,
   getDefaultLeadStatusMatch,
   resolveLeadStatusGroup,
 } from '../utils/leadStatusMapping';
+
+export interface LeadStatusMappingPanelProps {
+  items: UniqueLeadStatusItem[];
+  customMapping: LeadStatusMapping;
+  onApply: (nextCustomMapping: LeadStatusMapping) => void;
+  onClose?: () => void;
+  inline?: boolean;
+}
 
 interface LeadStatusMappingModalProps {
   isOpen: boolean;
@@ -32,12 +41,12 @@ const SOURCE_LABELS: Record<'ordered' | 'mainCohort' | 'allCityCold', string> = 
   allCityCold: 'All City Cold',
 };
 
-export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
-  isOpen,
+export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
   items,
   customMapping,
   onApply,
   onClose,
+  inline = false,
 }) => {
   const [draft, setDraft] = useState<LeadStatusMapping>({});
   const [search, setSearch] = useState('');
@@ -47,21 +56,15 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
   const [newStatusGroup, setNewStatusGroup] = useState<LeadStatusGroup>('Acquisition');
 
   useEffect(() => {
-    if (isOpen) {
-      setDraft({ ...customMapping });
-      setSearch('');
-      setSelectedValues(new Set());
-      setNewStatusName('');
-      // Default to Unmatched tab if there are any unmatched items, otherwise All
-      const hasUnmatched = items.some(
-        (it) => resolveLeadStatusGroup(it.value, customMapping).group === null
-      );
-      setFilterMode(hasUnmatched ? 'unmatched' : 'all');
-    }
-  }, [isOpen, customMapping, items]);
+    setDraft({ ...customMapping });
+    const hasUnmatched = items.some(
+      (it) => resolveLeadStatusGroup(it.value, customMapping).group === null
+    );
+    if (hasUnmatched) setFilterMode('unmatched');
+  }, [customMapping, items]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (inline || !onClose) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -70,7 +73,7 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose]);
+  }, [inline, onClose]);
 
   const combinedItems = useMemo(() => {
     const map = new Map<
@@ -112,9 +115,15 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
 
     const list = Array.from(map.values());
     list.sort((a, b) => {
+      const pa = getCustomerStatusSortPriority(a.value);
+      const pb = getCustomerStatusSortPriority(b.value);
+      if (pa < 20 || pb < 20) {
+        if (pa !== pb) return pa - pb;
+        return a.value.localeCompare(b.value);
+      }
       const ra = resolveLeadStatusGroup(a.value, draft).group === null ? 0 : 1;
       const rb = resolveLeadStatusGroup(b.value, draft).group === null ? 0 : 1;
-      if (ra !== rb) return ra - rb; // Unmatched always first
+      if (ra !== rb) return ra - rb; // Unmatched remaining statuses first
       if (b.count !== a.count) return b.count - a.count;
       return a.value.localeCompare(b.value);
     });
@@ -149,8 +158,6 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
       return true;
     });
   }, [combinedItems, draft, filterMode, search]);
-
-  if (!isOpen) return null;
 
   const setMappingForValue = (val: string, group: LeadStatusGroup) => {
     setDraft((prev) => {
@@ -195,29 +202,29 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/45 p-4 backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="lead-status-modal-title"
-      onClick={onClose}
+      className={
+        inline
+          ? 'w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
+          : 'w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden'
+      }
+      onClick={inline ? undefined : (e) => e.stopPropagation()}
     >
-      <div
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-4 shrink-0">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
               <Tag className="h-4 w-4" />
             </div>
-            <div>
-              <h2 id="lead-status-modal-title" className="text-base font-semibold text-[#0f172a]">
-                Lead_Status Mapping (Acquisition / Old Customer)
+            <div className="min-w-0">
+              <h2
+                id={inline ? undefined : 'lead-status-modal-title'}
+                className="text-sm sm:text-base font-semibold text-[#0f172a] truncate"
+              >
+                {inline ? 'Lead Status Mapping' : 'Lead_Status Mapping (Acquisition / Old Customer)'}
               </h2>
-              <p className="text-xs font-mono tabular-nums text-[#64748b]">
+              <p className="text-xs font-numeric tabular-nums text-[#64748b] truncate">
                 {items.length > 0
-                  ? `${items.length.toLocaleString()} unique in loaded files · ${counts.acq} Acquisition · ${counts.old} Old Customer`
+                  ? `${items.length.toLocaleString()} unique · ${counts.acq} Acquisition · ${counts.old} Old Customer`
                   : `${Object.keys(DEFAULT_LEAD_STATUS_MAP).length} default auto-match rules active`}
                 {counts.unmatched > 0 && (
                   <span className="ml-2 font-semibold text-[#b45309]">
@@ -228,14 +235,16 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {!inline && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         {/* Unmatched Warning Strip */}
@@ -555,18 +564,20 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
               : 'All values matched · Saved automatically'}
           </span>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
-            >
-              Cancel
-            </button>
+            {!inline && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
+              >
+                Cancel
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 onApply(draft);
-                onClose();
+                if (!inline && onClose) onClose();
               }}
               className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
             >
@@ -574,7 +585,32 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
             </button>
           </div>
         </div>
-      </div>
+    </div>
+  );
+};
+
+export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
+  isOpen,
+  items,
+  customMapping,
+  onApply,
+  onClose,
+}) => {
+  if (!isOpen) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/45 p-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="lead-status-modal-title"
+      onClick={onClose}
+    >
+      <LeadStatusMappingPanel
+        items={items}
+        customMapping={customMapping}
+        onApply={onApply}
+        onClose={onClose}
+      />
     </div>
   );
 };

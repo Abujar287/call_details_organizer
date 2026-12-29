@@ -1,7 +1,10 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  Download,
+  FileSpreadsheet,
+  FileText,
   RotateCcw,
   Search,
   Sparkles,
@@ -9,7 +12,27 @@ import {
   X,
 } from 'lucide-react';
 import { ParseProgress, UniqueWrapupItem, WrapupMapping } from '../types/schema';
+import {
+  DEFAULT_WRAPUP_CANONICAL_RULES,
+  DEFAULT_WRAPUP_MAPPING,
+} from '../utils/defaultWrapupMapping';
+import { FastXlsxWriter } from '../utils/fastXlsx';
+import { triggerBlobDownload } from '../utils/saveFile';
 import { buildAutoWrapupMapping } from '../utils/typeEngine';
+
+export interface WrapupMappingPanelProps {
+  columnName: string;
+  totalRows: number;
+  items: UniqueWrapupItem[];
+  isLoading: boolean;
+  progress: ParseProgress | null;
+  activeMapping: WrapupMapping;
+  onApply: (nextMapping: WrapupMapping) => void;
+  onClose?: () => void;
+  onReload?: () => void;
+  hasFiles?: boolean;
+  inline?: boolean;
+}
 
 interface WrapupMappingModalProps {
   isOpen: boolean;
@@ -23,8 +46,7 @@ interface WrapupMappingModalProps {
   onClose: () => void;
 }
 
-export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
-  isOpen,
+export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
   columnName,
   totalRows,
   items,
@@ -33,6 +55,9 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
   activeMapping,
   onApply,
   onClose,
+  onReload,
+  hasFiles = true,
+  inline = false,
 }) => {
   const datalistId = useId();
   const [draft, setDraft] = useState<WrapupMapping>({});
@@ -40,19 +65,27 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
   const [filterMode, setFilterMode] = useState<'all' | 'changed' | 'same'>('all');
   const [selectedValues, setSelectedValues] = useState<Set<string>>(new Set());
   const [bulkTarget, setBulkTarget] = useState('');
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setDraft({ ...activeMapping });
-      setSearch('');
-      setFilterMode('all');
-      setSelectedValues(new Set());
-      setBulkTarget('');
-    }
-  }, [isOpen, activeMapping]);
+    setDraft({ ...activeMapping });
+  }, [activeMapping]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!exportMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [exportMenuOpen]);
+
+  useEffect(() => {
+    if (inline || !onClose) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -61,7 +94,7 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose]);
+  }, [inline, onClose]);
 
   const getTarget = (source: string): string => {
     return Object.prototype.hasOwnProperty.call(draft, source) ? draft[source] : source;
@@ -79,28 +112,43 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
     });
   };
 
+  const effectiveItems = useMemo<UniqueWrapupItem[]>(() => {
+    if (items.length > 0) return items;
+    const keys = new Set<string>([
+      ...Object.keys(DEFAULT_WRAPUP_CANONICAL_RULES),
+      ...Object.keys(activeMapping),
+      ...Object.keys(draft),
+    ]);
+    return Array.from(keys)
+      .sort((a, b) => a.localeCompare(b))
+      .map((value) => ({ value, count: 0 }));
+  }, [items, activeMapping, draft]);
+
   const uniqueSuggestions = useMemo(() => {
     const set = new Set<string>();
-    for (const it of items) {
+    for (const it of effectiveItems) {
       if (it.value) set.add(it.value);
     }
+    Object.values(DEFAULT_WRAPUP_CANONICAL_RULES).forEach((v) => {
+      if (v) set.add(v);
+    });
     Object.values(draft).forEach((v) => {
       if (v) set.add(v);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [items, draft]);
+  }, [effectiveItems, draft]);
 
   const changedCount = useMemo(() => {
     let count = 0;
-    for (const it of items) {
+    for (const it of effectiveItems) {
       if (getTarget(it.value) !== it.value) count++;
     }
     return count;
-  }, [items, draft]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [effectiveItems, draft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return items.filter((it) => {
+    return effectiveItems.filter((it) => {
       const target = getTarget(it.value);
       const isChanged = target !== it.value;
       if (filterMode === 'changed' && !isChanged) return false;
@@ -112,14 +160,16 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
       }
       return true;
     });
-  }, [items, search, filterMode, draft]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (!isOpen) return null;
+  }, [effectiveItems, search, filterMode, draft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const allVisibleSelected =
     filteredItems.length > 0 && filteredItems.every((it) => selectedValues.has(it.value));
 
   const handleAutoMap = () => {
+    if (items.length === 0) {
+      setDraft({ ...DEFAULT_WRAPUP_MAPPING });
+      return;
+    }
     const auto = buildAutoWrapupMapping(items);
     setDraft(auto);
   };
@@ -164,53 +214,167 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
       }
     }
     onApply(cleaned);
-    onClose();
+    if (!inline && onClose) onClose();
+  };
+
+  const buildExportRows = () => {
+    return effectiveItems.map((it) => {
+      const target = getTarget(it.value);
+      return {
+        uniqueValue: it.value === '' ? '(Empty)' : it.value,
+        rows: it.count,
+        mappedOutput: target === '' ? '(Empty)' : target,
+        status: target === it.value ? 'Same' : 'Mapped',
+      };
+    });
+  };
+
+  const canExport = effectiveItems.length > 0 && !isLoading && !isExporting;
+
+  const handleExportCsv = () => {
+    const rows = buildExportRows();
+    if (rows.length === 0) return;
+    setExportMenuOpen(false);
+    const esc = (val: string | number) => {
+      const s = String(val);
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [
+      ['Unique Value', 'Rows', 'Mapped Output', 'Status'].map(esc).join(','),
+      ...rows.map((r) => [r.uniqueValue, r.rows, r.mappedOutput, r.status].map(esc).join(',')),
+    ];
+    const blob = new Blob(['\uFEFF', lines.join('\r\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    triggerBlobDownload(blob, 'wrapup_mapping.csv');
+  };
+
+  const handleExportXlsx = async () => {
+    const rows = buildExportRows();
+    if (rows.length === 0) return;
+    setExportMenuOpen(false);
+    setIsExporting(true);
+    try {
+      const writer = new FastXlsxWriter();
+      writer.beginSheet(
+        'Wrap Up Mapping',
+        ['Unique Value', 'Rows', 'Mapped Output', 'Status'],
+        [36, 12, 36, 12]
+      );
+      const types = [1, 2, 1, 1];
+      const styles = [1, 2, 1, 1];
+      for (const r of rows) {
+        writer.appendTypedRow(
+          types,
+          [r.uniqueValue, '', r.mappedOutput, r.status],
+          [0, r.rows, 0, 0],
+          styles,
+          4
+        );
+      }
+      await writer.finishSheet();
+      const blob = await writer.buildBlob();
+      triggerBlobDownload(blob, 'wrapup_mapping.xlsx');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/45 p-4 backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="wrapup-modal-title"
-      onClick={onClose}
+      className={
+        inline
+          ? 'w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
+          : 'w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden'
+      }
+      onClick={inline ? undefined : (e) => e.stopPropagation()}
     >
-      <div
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
         <datalist id={datalistId}>
           {uniqueSuggestions.map((val) => (
             <option key={val} value={val} />
           ))}
         </datalist>
 
-        {/* Modal Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-4 shrink-0">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
               <Tag className="h-4 w-4" />
             </div>
-            <div>
-              <h2 id="wrapup-modal-title" className="text-base font-semibold text-[#0f172a]">
-                {columnName} · Unique Values &amp; Mapping
+            <div className="min-w-0">
+              <h2
+                id={inline ? undefined : 'wrapup-modal-title'}
+                className="text-sm sm:text-base font-semibold text-[#0f172a] truncate"
+              >
+                {inline ? 'Wrap Up Mapping' : `${columnName} · Unique Values & Mapping`}
               </h2>
-              <p className="text-xs font-mono tabular-nums text-[#64748b]">
+              <p className="text-xs font-numeric tabular-nums text-[#64748b] truncate">
                 {isLoading
                   ? 'Scanning unique values…'
-                  : `${items.length.toLocaleString()} unique · ${totalRows.toLocaleString()} rows`}
+                  : items.length > 0
+                    ? `${items.length.toLocaleString()} unique · ${totalRows.toLocaleString()} rows`
+                    : `${effectiveItems.length.toLocaleString()} default rules active · ${changedCount.toLocaleString()} mapped`}
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="relative" ref={exportMenuRef}>
+              <button
+                type="button"
+                disabled={!canExport}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#86efac] bg-[#ecfdf5] hover:bg-[#dcfce7] px-2.5 py-1.5 text-xs font-semibold text-[#15803d] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                title="Export Wrap-up Mapping only"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {isExporting ? 'Exporting…' : 'Export'}
+              </button>
+              {exportMenuOpen && (
+                <div className="absolute right-0 top-full mt-1 z-30 min-w-[168px] rounded-lg border border-[#cbd5e1] bg-white py-1 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportXlsx()}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#0f172a] hover:bg-[#f1f5f9] cursor-pointer"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                    Excel (.xlsx)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#0f172a] hover:bg-[#f1f5f9] cursor-pointer"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[#475569]" />
+                    CSV (.csv)
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {inline ? (
+              onReload ? (
+                <button
+                  type="button"
+                  disabled={!hasFiles || isLoading}
+                  onClick={onReload}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2.5 py-1.5 text-xs font-semibold text-[#334155] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className={`h-3.5 w-3.5 text-[#15803d] ${isLoading ? 'animate-spin' : ''}`} />
+                  {items.length > 0 ? 'Rescan' : 'Scan Values'}
+                </button>
+              ) : null
+            ) : (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close"
+                className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Loading State */}
@@ -276,7 +440,7 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
                         : 'text-[#64748b] hover:text-[#0f172a]'
                     }`}
                   >
-                    All ({items.length})
+                    All ({effectiveItems.length})
                   </button>
                   <button
                     type="button"
@@ -298,7 +462,7 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
                         : 'text-[#64748b] hover:text-[#0f172a]'
                     }`}
                   >
-                    Same ({items.length - changedCount})
+                    Same ({effectiveItems.length - changedCount})
                   </button>
                 </div>
               </div>
@@ -439,7 +603,7 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
                           </td>
 
                           <td className="px-3 py-2 text-right font-mono tabular-nums text-[#64748b]">
-                            {item.count.toLocaleString()}
+                            {items.length > 0 || item.count > 0 ? item.count.toLocaleString() : '—'}
                           </td>
 
                           <td className="px-1 py-2 text-center text-[#94a3b8]">
@@ -492,13 +656,15 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
                   : `${changedCount} value${changedCount === 1 ? '' : 's'} mapped`}
               </span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
-                >
-                  Cancel
-                </button>
+                {!inline && onClose && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleSave}
@@ -510,7 +676,40 @@ export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
             </div>
           </>
         )}
-      </div>
+    </div>
+  );
+};
+
+export const WrapupMappingModal: React.FC<WrapupMappingModalProps> = ({
+  isOpen,
+  columnName,
+  totalRows,
+  items,
+  isLoading,
+  progress,
+  activeMapping,
+  onApply,
+  onClose,
+}) => {
+  if (!isOpen) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/45 p-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="wrapup-modal-title"
+      onClick={onClose}
+    >
+      <WrapupMappingPanel
+        columnName={columnName}
+        totalRows={totalRows}
+        items={items}
+        isLoading={isLoading}
+        progress={progress}
+        activeMapping={activeMapping}
+        onApply={onApply}
+        onClose={onClose}
+      />
     </div>
   );
 };

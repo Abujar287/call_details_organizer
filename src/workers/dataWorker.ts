@@ -29,6 +29,7 @@ import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
   computeCustomerLevel,
+  getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
   isZeroServeColdCohort,
   normalizeFinalLeadSource,
@@ -6273,6 +6274,45 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     notFound: 0,
   };
 
+  let neverAnswerCount = 0;
+  let finalCallStatus30s = 0;
+  let finalCallStatus30Plus = 0;
+  let finalCallStatus45Plus = 0;
+  let finalCallStatus80Plus = 0;
+  let finalCallStatusNoAns = 0;
+  let totalTsOrder = 0;
+  let totalNotRequiredNow = 0;
+  let notRequiredNowCustomers = 0;
+  let outOfAreaCount = 0;
+  let neverCallAgainCount = 0;
+
+  // Single-pass breakdown accumulators for Combined Summary tables (no Final Lead summary)
+  const timePeriodMap = new Map<string, number>();
+  const categoryMap = new Map<string, number>();
+  const customerStatusMap = new Map<string, number>();
+  const ansRatioBuckets = new Uint32Array(9);
+  const ansRatioLabels = [
+    '0–20%',
+    '21–30%',
+    '31–40%',
+    '41–50%',
+    '51–60%',
+    '61–70%',
+    '71–80%',
+    '81–90%',
+    '91–100%',
+  ];
+  const convRatioBuckets = new Uint32Array(7);
+  const convRatioLabels = [
+    'Below 0.50%',
+    '0.50%\u00A0\u00A0-\u00A0\u00A01.00%',
+    '1.00%\u00A0\u00A0-\u00A0\u00A02.00%',
+    '2.00%\u00A0\u00A0-\u00A0\u00A03.00%',
+    '3.00%\u00A0\u00A0-\u00A0\u00A04.00%',
+    '4.00%\u00A0\u00A0-\u00A0\u00A05.00%',
+    '5.00%+',
+  ];
+
   const n = store.count;
   if (store.orderCountArr.length !== n) {
     store.orderCountArr = new Float64Array(n);
@@ -6529,6 +6569,30 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     const finalDnd = computedDnd === 'Non DND' && refDndStatus ? refDndStatus : computedDnd;
     dndArr[i] = internCached(dndStrCache, finalDnd);
 
+    // Combined summary aggregations (single pass, zero extra memory)
+    if (tsOrderNum !== null && Number.isFinite(tsOrderNum)) {
+      totalTsOrder += tsOrderNum;
+    }
+    const nrnCount = store.notRequiredNow[i];
+    if (nrnCount > 0) {
+      totalNotRequiredNow += nrnCount;
+      notRequiredNowCustomers++;
+    }
+    const dndNorm = finalDnd.trim().toLowerCase().replace(/[\s_-]+/g, '_');
+    if (dndNorm === 'never_answer') {
+      neverAnswerCount++;
+    } else if (dndNorm === 'out_of_area') {
+      outOfAreaCount++;
+    } else if (dndNorm === 'never_call_again') {
+      neverCallAgainCount++;
+    }
+    const fcs = computeFinalCallStatus(store, i);
+    if (fcs === '30S') finalCallStatus30s++;
+    else if (fcs === '30+ S') finalCallStatus30Plus++;
+    else if (fcs === '45+ S') finalCallStatus45Plus++;
+    else if (fcs === '80+ S') finalCallStatus80Plus++;
+    else finalCallStatusNoAns++;
+
     // Derive Final_Lead_Mapping directly from the resolved Customer_Status_Details
     // using the existing classification rules (Regular Lead / External Lead / Internal Lead).
     let leadEntry = finalLeadCache.get(customerStatusDetails);
@@ -6576,7 +6640,102 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       leadSourceLabel: rawLeadSourceLabel,
     });
     catIdArr[i] = internCached(catIdCache, categoryLabel);
+
+    // Breakdown counters (single pass)
+    const tpLabel = computeTimePeriodSummary(store, i) || 'Unknown';
+    timePeriodMap.set(tpLabel, (timePeriodMap.get(tpLabel) ?? 0) + 1);
+
+    const ansPct = dialed > 0 ? (ans / dialed) * 100 : 0;
+    if (ansPct <= 20) ansRatioBuckets[0]++;
+    else if (ansPct <= 30) ansRatioBuckets[1]++;
+    else if (ansPct <= 40) ansRatioBuckets[2]++;
+    else if (ansPct <= 50) ansRatioBuckets[3]++;
+    else if (ansPct <= 60) ansRatioBuckets[4]++;
+    else if (ansPct <= 70) ansRatioBuckets[5]++;
+    else if (ansPct <= 80) ansRatioBuckets[6]++;
+    else if (ansPct <= 90) ansRatioBuckets[7]++;
+    else ansRatioBuckets[8]++;
+
+    const catKey = categoryLabel || 'No Answer';
+    categoryMap.set(catKey, (categoryMap.get(catKey) ?? 0) + 1);
+
+    const lcr = computeLeadConversionRatio(ans, tsArr[i]);
+    if (lcr !== null && Number.isFinite(lcr)) {
+      const convPct = lcr * 100;
+      if (convPct < 0.5) convRatioBuckets[0]++;
+      else if (convPct < 1) convRatioBuckets[1]++;
+      else if (convPct < 2) convRatioBuckets[2]++;
+      else if (convPct < 3) convRatioBuckets[3]++;
+      else if (convPct < 4) convRatioBuckets[4]++;
+      else if (convPct < 5) convRatioBuckets[5]++;
+      else convRatioBuckets[6]++;
+    }
+
+    const csKey = customerStatusDetails.trim() || '(Blank)';
+    customerStatusMap.set(csKey, (customerStatusMap.get(csKey) ?? 0) + 1);
   }
+
+  const getCategorySubPriority = (label: string): number => {
+    const prio = getCustomerStatusSortPriority(label);
+    if (prio < 20) return prio;
+    if (/\bregular\b/i.test(label)) return 8;
+    return 20;
+  };
+
+  const getCategoryTierRank = (label: string): number => {
+    if (label.startsWith('Ultra Active')) return 0;
+    if (label.startsWith('High Connected')) return 1;
+    if (label.startsWith('Steady Connected')) return 2;
+    if (label.startsWith('Low Connected')) return 3;
+    if (label.startsWith('Poor Connected')) return 4;
+    if (label === 'No Answer' || label.startsWith('No Answer')) return 99;
+    return 50;
+  };
+
+  const getTimePeriodRank = (label: string): number => {
+    const idx = TIME_PERIOD_SUMMARY_LABELS.indexOf(
+      label as (typeof TIME_PERIOD_SUMMARY_LABELS)[number]
+    );
+    if (idx >= 0) return idx;
+    const lower = label.toLowerCase();
+    if (lower.startsWith('midnight')) return 0;
+    if (lower.startsWith('early morning')) return 1;
+    if (lower.startsWith('morning')) return 2;
+    if (lower.startsWith('noon')) return 3;
+    if (lower.startsWith('afternoon')) return 4;
+    if (lower.startsWith('evening')) return 5;
+    if (lower.startsWith('night')) return 6;
+    const dialMatch = lower.match(/^(\d+)\s*times?\s*dial/);
+    if (dialMatch) return 100 + Number(dialMatch[1]);
+    if (lower === 'never answered') return 998;
+    return 999;
+  };
+
+  const sortTimePeriod = (m: Map<string, number>) =>
+    Array.from(m.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => getTimePeriodRank(a.label) - getTimePeriodRank(b.label) || b.count - a.count);
+
+  const sortCategory = (m: Map<string, number>) =>
+    Array.from(m.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => {
+        const tierDiff = getCategoryTierRank(a.label) - getCategoryTierRank(b.label);
+        if (tierDiff !== 0) return tierDiff;
+        const prioDiff = getCategorySubPriority(a.label) - getCategorySubPriority(b.label);
+        if (prioDiff !== 0) return prioDiff;
+        return b.count - a.count || a.label.localeCompare(b.label);
+      });
+
+  const sortCustomerStatus = (m: Map<string, number>) =>
+    Array.from(m.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => {
+        const prioDiff =
+          getCustomerStatusSortPriority(a.label) - getCustomerStatusSortPriority(b.label);
+        if (prioDiff !== 0) return prioDiff;
+        return b.count - a.count || a.label.localeCompare(b.label);
+      });
 
   store.joinedStrTable = joinedStrTable;
   store.joinedValid = true;
@@ -6591,6 +6750,37 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   else delete store.stats.allCityColdMatchedCount;
 
   store.stats.leadSourceCounts = leadSourceCounts;
+  store.stats.summary = {
+    neverAnswer: neverAnswerCount,
+    finalCallStatus30s,
+    finalCallStatus30Plus,
+    finalCallStatus45Plus,
+    finalCallStatus80Plus,
+    finalCallStatusNoAns,
+    totalTsOrder,
+    totalNotRequiredNow,
+    notRequiredNowCustomers,
+    outOfArea: outOfAreaCount,
+    neverCallAgain: neverCallAgainCount,
+    timePeriodBreakdown: sortTimePeriod(timePeriodMap),
+    answerRatioBreakdown: ansRatioLabels.map((label, idx) => ({
+      label,
+      count: ansRatioBuckets[idx],
+    })),
+    categoryBreakdown: sortCategory(categoryMap),
+    finalCallStatusBreakdown: [
+      { label: '30S', count: finalCallStatus30s },
+      { label: '30+ S', count: finalCallStatus30Plus },
+      { label: '45+ S', count: finalCallStatus45Plus },
+      { label: '80+ S', count: finalCallStatus80Plus },
+      { label: 'No Ans', count: finalCallStatusNoAns },
+    ],
+    conversionRatioBreakdown: convRatioLabels.map((label, idx) => ({
+      label,
+      count: convRatioBuckets[idx],
+    })),
+    customerStatusBreakdown: sortCustomerStatus(customerStatusMap),
+  };
   const uniques = collectUniqueLeadStatuses();
   store.stats.unmatchedLeadStatusCount = countUnmatchedLeadStatuses(uniques);
 

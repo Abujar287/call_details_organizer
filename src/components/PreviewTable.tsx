@@ -487,7 +487,15 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                           onBlur={() => {
                             if (isError) setTooltip(null);
                           }}
-                          className={`max-w-[240px] border-r border-[#f1f5f9] px-2.5 py-1.5 font-mono text-[12px] tabular-nums whitespace-nowrap overflow-hidden text-ellipsis ${
+                          className={`max-w-[240px] border-r border-[#f1f5f9] px-2.5 py-1.5 text-[12px] leading-[1.45] whitespace-nowrap overflow-hidden text-ellipsis ${
+                            /\b(msisdn|phone|mobile|contact|id|code|ref|sku|cli|number)\b/i.test(
+                              col.name
+                            ) && !/\b(count|total|qty|amount|order|ratio)\b/i.test(col.name)
+                              ? 'font-mono'
+                              : alignRight
+                                ? 'font-numeric tabular-nums'
+                                : 'font-sans tabular-nums'
+                          } ${
                             alignRight ? 'text-right' : 'text-left'
                           } ${
                             isEdited || isAutoFixed

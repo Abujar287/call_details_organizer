@@ -278,6 +278,31 @@ export interface CustomerMappingLeadSourceCounts {
   notFound: number;
 }
 
+export interface SummaryBreakdownItem {
+  label: string;
+  count: number;
+}
+
+export interface CustomerMappingCombinedSummary {
+  neverAnswer: number;
+  finalCallStatus30s: number;
+  finalCallStatus30Plus: number;
+  finalCallStatus45Plus: number;
+  finalCallStatus80Plus: number;
+  finalCallStatusNoAns: number;
+  totalTsOrder: number;
+  totalNotRequiredNow: number;
+  notRequiredNowCustomers: number;
+  outOfArea: number;
+  neverCallAgain: number;
+  timePeriodBreakdown?: SummaryBreakdownItem[];
+  answerRatioBreakdown?: SummaryBreakdownItem[];
+  categoryBreakdown?: SummaryBreakdownItem[];
+  finalCallStatusBreakdown?: SummaryBreakdownItem[];
+  conversionRatioBreakdown?: SummaryBreakdownItem[];
+  customerStatusBreakdown?: SummaryBreakdownItem[];
+}
+
 export interface CustomerMappingSummaryStats {
   totalCustomers: number;
   totalDialed: number;
@@ -291,6 +316,15 @@ export interface CustomerMappingSummaryStats {
   allCityColdMatchedCount?: number;
   leadSourceCounts?: CustomerMappingLeadSourceCounts;
   unmatchedLeadStatusCount?: number;
+  summary?: CustomerMappingCombinedSummary;
+}
+
+export interface StagedImportFile {
+  id: string;
+  file: File;
+  relativePath: string;
+  fileExt: 'xlsx' | 'xls' | 'csv';
+  role: 'main' | 'mainCohort' | 'allCityCold';
 }
 
 export interface CombinedErrorRow {

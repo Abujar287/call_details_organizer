@@ -329,6 +329,59 @@ export function getFinalLeadMappingOriginCode(mappedLabel: string): 0 | 1 | 2 | 
   return 3;
 }
 
+/**
+ * Custom business ordering for Customer Status Details & Lead Status Mapping:
+ * 1. 0 Served cold
+ * 2. 1 Served
+ * 3. 2-5 Served
+ * 4. 6-10 Served
+ * 5. 11-20 Served
+ * 6. 20+ Served
+ * 7. Created=0
+ * 8. All remaining statuses/names after those
+ */
+export function getCustomerStatusSortPriority(raw: string): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === '(Blank)') return 999;
+
+  const lower = trimmed
+    .toLowerCase()
+    .replace(/[_–—-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1. 0 Served cold (plain 0 Served immediately after)
+  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?\s*cold(?:\b|$)/.test(lower)) return 0;
+  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) return 0.5;
+
+  // 2. 1 Served
+  if (/(?:^|\b)(?:one|1)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) return 1;
+
+  // 3. 2-5 Served
+  if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 2;
+
+  // 4. 6-10 Served
+  if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 3;
+
+  // 5. 11-20 Served (also covers 11-12 if present)
+  if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 4;
+
+  // 6. 20+ Served
+  if (
+    /(?:^|\b)(?:20\s*(?:\+|plus)|21\s*\+|above\s*20|more\s*than\s*20)(?:\s*serv(?:e|ed)?)?(?=\s|$)/.test(
+      lower
+    )
+  ) {
+    return 5;
+  }
+
+  // 7. Created=0 / Create Zero (exact label so campaign tags like "45+ S AQN Created=0" stay in remaining)
+  if (/^(?:create|created)\s*=?\s*(?:0|zero)$/.test(lower)) return 6;
+
+  // 8. All remaining statuses/names
+  return 20;
+}
+
 const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();
 for (const [k, v] of Object.entries(DEFAULT_LEAD_STATUS_MAP)) {
   DEFAULT_NORMALIZED_MAP.set(normalizeLeadKey(k), v);
