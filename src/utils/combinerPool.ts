@@ -1,4 +1,3 @@
-import Papa from 'papaparse';
 import {
   ColumnConfig,
   CombinedErrorRow,
@@ -211,6 +210,8 @@ async function readCsvHeadQuick(file: File): Promise<{ headers: string[]; sample
     bomLen = 2;
   }
   const text = new TextDecoder('utf-8').decode(bytes.subarray(bomLen));
+  const PapaMod = await import('papaparse');
+  const Papa = (PapaMod.default ?? PapaMod) as typeof PapaMod;
   const parsed = Papa.parse<string[]>(text, {
     header: false,
     skipEmptyLines: true,
@@ -1357,12 +1358,13 @@ export async function runPooledCombineCsv(params: {
   const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
     ? navigator.hardwareConcurrency
     : 4;
-  const maxWorkers = Math.min(Math.max(2, cores - 1), 8);
+  const maxWorkers = Math.min(Math.max(2, cores - 1), 12);
 
   let totalCsvBytes = 0;
   for (let i = 0; i < files.length; i++) {
     if (files[i].fileExt === 'csv') totalCsvBytes += files[i].file.size;
   }
+  const shouldSplitLargeCsv = files.length < maxWorkers * 2;
   const targetSliceBytes = Math.max(
     12 * 1024 * 1024,
     Math.min(40 * 1024 * 1024, Math.ceil(totalCsvBytes / Math.max(1, maxWorkers * 2)))
@@ -1390,6 +1392,7 @@ export async function runPooledCombineCsv(params: {
     const hasFileOv = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
 
     if (
+      shouldSplitLargeCsv &&
       item.fileExt === 'csv' &&
       !hasFileOv &&
       !sampleRowsHaveNewlines(cachedMeta?.sampleRows) &&
@@ -1442,7 +1445,7 @@ export async function runPooledCombineCsv(params: {
     });
   }
 
-  const poolSize = getConcurrencyLimit(tasks.length, 8);
+  const poolSize = getConcurrencyLimit(tasks.length, 12);
   workers = getWarmWorkers(poolSize);
 
   const totalBytes = Math.max(1, tasks.reduce((s, t) => s + t.rangeBytes, 0));
@@ -1469,6 +1472,13 @@ export async function runPooledCombineCsv(params: {
   let maxPct = 4;
   let lastEmit = 0;
   let writeChain = Promise.resolve();
+  let windowWaiters: (() => void)[] = [];
+  const wakeWindowWaiters = () => {
+    if (windowWaiters.length === 0) return;
+    const list = windowWaiters;
+    windowWaiters = [];
+    for (let i = 0; i < list.length; i++) list[i]();
+  };
 
   const emitProgress = (label: string, force = false) => {
     if (token !== activeRunToken) return;
@@ -1516,6 +1526,7 @@ export async function runPooledCombineCsv(params: {
           filesWrittenCount++;
         }
         nextToWrite++;
+        wakeWindowWaiters();
         emitProgress(
           `${writable ? 'Streaming' : 'Combining'} (${filesWrittenCount}/${files.length} files · ${poolSize} threads)…`,
           true
@@ -1552,6 +1563,7 @@ export async function runPooledCombineCsv(params: {
     worker.onerror = (err) => {
       if (token !== activeRunToken) return;
       onError(err.message || 'Worker error during CSV combine.');
+      wakeWindowWaiters();
     };
   }
 
@@ -1566,7 +1578,7 @@ export async function runPooledCombineCsv(params: {
         !firstError &&
         cursor - nextToWrite >= maxAheadWindow
       ) {
-        await new Promise((r) => setTimeout(r, 20));
+        await new Promise<void>((r) => windowWaiters.push(r));
       }
       if (token !== activeRunToken || firstError || cursor >= tasks.length) break;
 
@@ -1597,6 +1609,7 @@ export async function runPooledCombineCsv(params: {
       if (token !== activeRunToken) return;
       if (!res.ok) {
         firstError = res.error || `Failed formatting ${item.file.name}`;
+        wakeWindowWaiters();
         return;
       }
 
@@ -1772,6 +1785,13 @@ export async function runPooledSingleCsvExport(params: {
     let maxPct = 4;
     let lastEmit = 0;
     let writeChain = Promise.resolve();
+    let windowWaiters: (() => void)[] = [];
+    const wakeWindowWaiters = () => {
+      if (windowWaiters.length === 0) return;
+      const list = windowWaiters;
+      windowWaiters = [];
+      for (let i = 0; i < list.length; i++) list[i]();
+    };
 
     const emitProgress = (force = false) => {
       if (token !== activeRunToken) return;
@@ -1811,6 +1831,7 @@ export async function runPooledSingleCsvExport(params: {
           }
           totalRowsWritten += res.rowsCombined;
           nextToWrite++;
+          wakeWindowWaiters();
           emitProgress(true);
         }
       });
@@ -1841,6 +1862,7 @@ export async function runPooledSingleCsvExport(params: {
       worker.onerror = (err) => {
         if (token !== activeRunToken) return;
         onError(err.message || 'Worker error during CSV export.');
+        wakeWindowWaiters();
       };
     }
 
@@ -1856,7 +1878,7 @@ export async function runPooledSingleCsvExport(params: {
           !firstError &&
           cursor - nextToWrite >= maxAheadWindow
         ) {
-          await new Promise((r) => setTimeout(r, 20));
+          await new Promise<void>((r) => windowWaiters.push(r));
         }
         if (token !== activeRunToken || firstError || cursor >= ranges.length) break;
 
@@ -1885,6 +1907,7 @@ export async function runPooledSingleCsvExport(params: {
         if (token !== activeRunToken) return;
         if (!res.ok) {
           firstError = res.error || `Failed exporting ${file.name}`;
+          wakeWindowWaiters();
           return;
         }
 

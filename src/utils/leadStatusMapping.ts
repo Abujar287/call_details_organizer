@@ -25,7 +25,7 @@ export const LEAD_SOURCE_FILTER_OPTIONS = [
   { key: 'all', label: 'All' },
   { key: 'allCityCold', label: 'All City Cold (Lead_Source)' },
   { key: 'mainCohort', label: 'Main Cohort (Customer_Status_Details)' },
-  { key: 'notFound', label: 'Not Found Source' },
+  { key: 'notFound', label: 'Created=0' },
 ] as const;
 
 export type LeadSourceFilterKey = (typeof LEAD_SOURCE_FILTER_OPTIONS)[number]['key'];
@@ -194,6 +194,22 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   'external_aqn_lead': 'Acquisition',
   '45+ S AQN New Reg': 'Acquisition',
   'From Fahim Bhai2': 'Acquisition',
+  'AQN': 'Acquisition',
+  'DHK Daraz Lead (Ragib Bhai)': 'Acquisition',
+  'CTG Lead (Ragib Bhai)': 'Acquisition',
+  'CTG Lead (Ahad Bhai)': 'Acquisition',
+  'DHK Lead (Ahad Bhai)': 'Acquisition',
+  'DHK Pathao Lead (Ragib Bhai)': 'Acquisition',
+  'DHK H&C Lead (Micky Bhai)': 'Acquisition',
+  'DHK H&C Female Lead (Micky Bhai)': 'Acquisition',
+  'DHK GP Star Lead (Ragib Bhai)': 'Acquisition',
+  'DHK Hunting Phase 1 Lead (Micky Bhai)': 'Acquisition',
+  'DHK Lead (30k Order Amount From Fahim Bhai1)': 'Acquisition',
+  'CTG Lead (30k Order Amount From Fahim Bhai1)': 'Acquisition',
+  'DHK Lead (30k Order Amount From Fahim Bhai2)': 'Acquisition',
+  'CTG Lead (30k Order Amount From Fahim Bhai2)': 'Acquisition',
+  'DHK Lead (30k order amount fahim bha3)': 'Acquisition',
+  'CTG Lead (30k Order Amount From Fahim Bhai3)': 'Acquisition',
 
   // Old Customer
   '0 Served': 'Old Customer',
@@ -225,6 +241,39 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
 
 function normalizeLeadKey(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export const AQN_LEAD_SOURCES: readonly string[] = [
+  'DHK Daraz Lead (Ragib Bhai)',
+  'CTG Lead (Ragib Bhai)',
+  'CTG Lead (Ahad Bhai)',
+  'DHK Lead (Ahad Bhai)',
+  'DHK Pathao Lead (Ragib Bhai)',
+  'DHK H&C Lead (Micky Bhai)',
+  'DHK H&C Female Lead (Micky Bhai)',
+  'DHK GP Star Lead (Ragib Bhai)',
+  'DHK Hunting Phase 1 Lead (Micky Bhai)',
+  'DHK Lead (30k Order Amount From Fahim Bhai1)',
+  'CTG Lead (30k Order Amount From Fahim Bhai1)',
+  'DHK Lead (30k Order Amount From Fahim Bhai2)',
+  'CTG Lead (30k Order Amount From Fahim Bhai2)',
+  'DHK Lead (30k order amount fahim bha3)',
+  'CTG Lead (30k Order Amount From Fahim Bhai3)',
+];
+
+const AQN_NORMALIZED_SET = new Set<string>(AQN_LEAD_SOURCES.map(normalizeLeadKey));
+
+/**
+ * Maps any of the specified All City Cold Lead_Source labels to 'AQN'.
+ * Leaves all other values unchanged (trimmed).
+ */
+export function normalizeFinalLeadSource(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (AQN_NORMALIZED_SET.has(normalizeLeadKey(trimmed))) {
+    return 'AQN';
+  }
+  return trimmed;
 }
 
 const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();
@@ -405,9 +454,6 @@ export function classifyReferenceFileRole(fileName: string): ReferenceFileRole |
   }
   if (/(?:^|[^a-z0-9])main[\s_-]*cohort(?:$|[^a-z0-9])/i.test(fileName)) {
     return 'mainCohort';
-  }
-  if (/(?:^|[^a-z0-9])(ts[\s_-]*ordered|ordered[\s_-]*customer)(?:$|[^a-z0-9])/i.test(fileName)) {
-    return 'ordered';
   }
   return null;
 }

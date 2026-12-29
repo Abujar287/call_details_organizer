@@ -110,6 +110,9 @@ export interface InspectBatchProgressState {
 export interface CustomerMappingExportProgressState {
   phase: string;
   percent: number;
+  rowsDone?: number;
+  totalRows?: number;
+  startedAt?: number;
 }
 
 export type CustomerMappingSortField =
@@ -191,6 +194,12 @@ interface CombinerViewProps {
     fileName: string;
     includeBom: boolean;
     sheetIndex?: number;
+    search?: string;
+    sortBy?: CustomerMappingSortField;
+    sortDir?: 'asc' | 'desc';
+    categoryFilter?: string;
+    leadSourceFilter?: string;
+    expectedTotalRows?: number;
   }) => void;
   orderedCustomerRef?: OrderedCustomerRefMeta | null;
   isLoadingOrderedCustomer?: boolean;
@@ -744,11 +753,70 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
+  const cmHasFilter =
+    cmCategoryFilter !== 'all' ||
+    cmLeadSourceFilter !== 'all' ||
+    cmDebouncedSearch.trim() !== '';
+  const cmIsSliceActive = cmHasFilter || cmActiveSheet >= 1;
+  const cmEffectiveExportCount = cmIsSliceActive
+    ? customerMappingTotalFiltered
+    : cmTotalCustomers;
   const cmSheetCount = customerMappingStats
     ? Math.max(1, Math.ceil(cmTotalCustomers / CUSTOMER_MAPPING_SHEET_SIZE))
     : 0;
+  const cmExportSheetCount = Math.max(
+    1,
+    Math.ceil(cmEffectiveExportCount / CUSTOMER_MAPPING_SHEET_SIZE)
+  );
+  const cmFilterLabelParts = useMemo(() => {
+    const parts: string[] = [];
+    if (cmCategoryFilter !== 'all') {
+      const catOpt = CATEGORY_OPTIONS.find((o) => o.key === cmCategoryFilter);
+      parts.push(catOpt ? catOpt.label : cmCategoryFilter);
+    }
+    if (cmLeadSourceFilter !== 'all') {
+      const lsOpt = LEAD_SOURCE_FILTER_OPTIONS.find((o) => o.key === cmLeadSourceFilter);
+      parts.push(lsOpt ? lsOpt.label : cmLeadSourceFilter);
+    }
+    if (cmDebouncedSearch.trim()) {
+      parts.push(`"${cmDebouncedSearch.trim()}"`);
+    }
+    if (cmActiveSheet >= 1) {
+      parts.push(`Sheet${cmActiveSheet}`);
+    }
+    return parts;
+  }, [cmCategoryFilter, cmLeadSourceFilter, cmDebouncedSearch, cmActiveSheet]);
+  const cmFilterFileSuffix = useMemo(() => {
+    const slug = (s: string) =>
+      s
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32);
+    const parts: string[] = [];
+    if (cmCategoryFilter !== 'all') {
+      parts.push(cmCategoryFilter === '__empty__' ? 'Uncategorized' : slug(cmCategoryFilter));
+    }
+    if (cmLeadSourceFilter !== 'all') {
+      parts.push(
+        cmLeadSourceFilter === 'notFound'
+          ? 'Created0'
+          : cmLeadSourceFilter === 'allCityCold'
+            ? 'AllCityCold'
+            : cmLeadSourceFilter === 'mainCohort'
+              ? 'MainCohort'
+              : slug(cmLeadSourceFilter)
+      );
+    }
+    if (cmDebouncedSearch.trim()) {
+      parts.push(slug(cmDebouncedSearch.trim()));
+    }
+    if (cmActiveSheet >= 1) {
+      parts.push(`Sheet${cmActiveSheet}`);
+    }
+    return parts.filter(Boolean).join('_');
+  }, [cmCategoryFilter, cmLeadSourceFilter, cmDebouncedSearch, cmActiveSheet]);
   const willSplitXlsx = format === 'xlsx' && totalRows > 1_000_000;
-  const willSplitCmXlsx = cmFormat === 'xlsx' && cmTotalCustomers > CUSTOMER_MAPPING_SHEET_SIZE;
+  const willSplitCmXlsx = cmFormat === 'xlsx' && cmEffectiveExportCount > CUSTOMER_MAPPING_SHEET_SIZE;
   const totalPreviewPages = Math.max(1, Math.ceil(previewData.totalFiltered / previewPageSize));
   const totalCmPages = Math.max(1, Math.ceil(customerMappingTotalFiltered / cmPageSize));
 
@@ -1040,7 +1108,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       type="button"
                       disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
                       onClick={() => refFolderInputRef.current?.click()}
-                      title="Select folder (e.g. Telesales_Lead) to auto-pick Ordered Customer, Main Cohort.xlsx, and Extra_File\All City Cold.csv"
+                      title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
                       className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
                       <FolderOpen className="h-4 w-4 text-[#15803d]" />
@@ -1058,7 +1126,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   type="button"
                   disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
                   onClick={() => refFolderInputRef.current?.click()}
-                  title="Select folder (e.g. Telesales_Lead) to auto-pick Ordered Customer, Main Cohort.xlsx, and Extra_File\All City Cold.csv"
+                  title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
                   className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap disabled:opacity-50 shrink-0"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
@@ -1075,7 +1143,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
                 {(
                   [
-                    { role: 'ordered' as ReferenceFileRole, label: 'Ordered' },
                     { role: 'mainCohort' as ReferenceFileRole, label: 'Main Cohort' },
                     { role: 'allCityCold' as ReferenceFileRole, label: 'All City Cold' },
                   ] as const
@@ -1109,14 +1176,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </span>
                   );
                 })}
-                {!effectiveRefs.ordered &&
-                  !effectiveRefs.mainCohort &&
+                {!effectiveRefs.mainCohort &&
                   !effectiveRefs.allCityCold &&
-                  !effectiveRefLoading.ordered &&
                   !effectiveRefLoading.mainCohort &&
                   !effectiveRefLoading.allCityCold && (
                     <span className="text-[11px] text-[#475569]">
-                      Auto-selects Ordered Customer, Main Cohort.xlsx &amp; Extra_File\All City Cold.csv from the chosen folder
+                      Auto-selects Main Cohort.xlsx &amp; Extra_File\All City Cold.csv from the chosen folder
                     </span>
                   )}
               </div>
@@ -2056,13 +2121,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[#0f172a]">
                     <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
-                    Extra Files (3):
+                    Extra Files (2):
                   </span>
                   <button
                     type="button"
                     disabled={isExportingCustomerMapping}
                     onClick={() => refFolderInputRef.current?.click()}
-                    title="Select folder (e.g. Telesales_Lead) to auto-pick Ordered Customer, Main Cohort.xlsx, and Extra_File\All City Cold.csv"
+                    title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
                     className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -2105,21 +2170,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                 {(
                   [
                     {
-                      role: 'ordered' as ReferenceFileRole,
-                      label: 'Ordered Customer',
-                      hint: 'TS_Order (from ts_ordered_customer)',
-                      matched: customerMappingStats?.orderedMatchedCount,
-                      inputRef: orderedInputRef,
-                      isFixed: false,
-                    },
-                    {
                       role: 'mainCohort' as ReferenceFileRole,
                       label: 'Main Cohort.xlsx',
-                      hint: 'Lifetime_Placed → Order_Count, Status',
+                      hint: 'Lifetime_Placed → Order_Count, TS_Placed → TS_Order, Status',
                       matched: customerMappingStats?.mainCohortMatchedCount,
                       inputRef: mainCohortInputRef,
                       isFixed: false,
@@ -2127,7 +2184,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     {
                       role: 'allCityCold' as ReferenceFileRole,
                       label: 'All City Cold.csv',
-                      hint: 'Lead_Source (1st priority, Fixed)',
+                      hint: 'Lead_Source (1st priority, AQN mapped, Fixed)',
                       matched: customerMappingStats?.allCityColdMatchedCount,
                       inputRef: allCityColdInputRef,
                       isFixed: allCityColdFixed,
@@ -2368,6 +2425,42 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
+            {customerMappingStats && cmIsSliceActive && (
+              <div className="w-full flex flex-wrap items-center justify-between gap-2 px-6 py-1.5 border-b border-[#bbf7d0] bg-[#f0fdf4] text-[11px] shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 text-[#14532d]">
+                  <span className="font-semibold">Active preview:</span>
+                  {cmFilterLabelParts.map((label, i) => (
+                    <span
+                      key={i}
+                      className="rounded border border-[#86efac] bg-white px-2 py-0.5 font-semibold text-[#15803d]"
+                    >
+                      {label}
+                    </span>
+                  ))}
+                  <span className="font-mono tabular-nums font-bold text-[#0f172a] ml-1">
+                    {isLoadingCustomerMappingPage
+                      ? 'Filtering…'
+                      : `${customerMappingTotalFiltered.toLocaleString()} rows`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmCategoryFilter('all');
+                    setCmLeadSourceFilter('all');
+                    setCmSearch('');
+                    setCmDebouncedSearch('');
+                    setCmActiveSheet(0);
+                    setCmPage(1);
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] px-2 py-0.5 text-[11px] font-semibold text-[#334155] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                  Reset filters
+                </button>
+              </div>
+            )}
+
             {isBuildingCustomerMapping && customerMappingProgress && (
               <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
@@ -2406,7 +2499,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <div className="h-full flex flex-col items-center justify-center p-12 gap-3 text-center">
                   <Users className="h-8 w-8 text-[#15803d]" />
                   <p className="text-sm text-[#475569] max-w-md">
-                    Aggregate combined call records by MSISDN (Dialed, Ans, Talktime buckets, Time Period, DND Status, Ratios, and Ordered Customer join).
+                    Aggregate combined call records by MSISDN (Dialed, Ans, Talktime buckets, Time Period, Ratios, Category, DND, and Main Cohort / All City Cold mapping).
                   </p>
                   <button
                     type="button"
@@ -2630,10 +2723,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 ? 'Source: All City Cold (Lead_Source)'
                                 : row.finalLeadSourceOrigin === 'mainCohort'
                                   ? 'Source: Main Cohort (Customer_Status_Details)'
-                                  : 'Not matched in All City Cold or Main Cohort'
+                                  : 'Not matched in All City Cold or Main Cohort (Created=0)'
                             }
                           >
-                            {row.finalLeadMapping || 'Not Found Source'}
+                            {row.finalLeadMapping || 'Created=0'}
                           </td>
                         </tr>
                       );
@@ -2947,14 +3040,49 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             <div className="flex items-center gap-2 text-xs text-[#92400e]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#d97706]" />
               <span>
-                Excel (.xlsx) splits automatically every 900,000 rows into {cmSheetCount} tabs
+                Excel (.xlsx) splits automatically every 900,000 rows into {cmExportSheetCount} tabs
                 (Sheet1: 900,000, Sheet2:{' '}
                 {Math.min(
                   CUSTOMER_MAPPING_SHEET_SIZE,
-                  Math.max(0, cmTotalCustomers - CUSTOMER_MAPPING_SHEET_SIZE)
+                  Math.max(0, cmEffectiveExportCount - CUSTOMER_MAPPING_SHEET_SIZE)
                 ).toLocaleString()}
-                {cmSheetCount > 2 ? `, … Sheet${cmSheetCount}` : ''}).
+                {cmExportSheetCount > 2 ? `, … Sheet${cmExportSheetCount}` : ''}).
               </span>
+            </div>
+          )}
+
+          {isExportingCustomerMapping && customerMappingExportProgress && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3.5 py-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+                <div className="flex items-center gap-2 font-semibold text-[#0f172a] min-w-0">
+                  <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
+                  <span className="truncate">{customerMappingExportProgress.phase}</span>
+                </div>
+                <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                  {customerMappingExportProgress.totalRows !== undefined && (
+                    <span className="text-[#475569]">
+                      {(customerMappingExportProgress.rowsDone ?? 0).toLocaleString()} /{' '}
+                      {customerMappingExportProgress.totalRows.toLocaleString()} rows
+                    </span>
+                  )}
+                  <LiveElapsedTimer startedAt={customerMappingExportProgress.startedAt} />
+                  <span className="font-bold text-[#15803d] text-sm">
+                    {customerMappingExportProgress.percent}%
+                  </span>
+                </div>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                <div
+                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
+                  style={{
+                    width: `${Math.min(100, Math.max(3, customerMappingExportProgress.percent))}%`,
+                  }}
+                />
+              </div>
             </div>
           )}
 
@@ -3023,53 +3151,79 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {cmFormat === 'xlsx' && cmSheetCount > 1 && cmActiveSheet >= 1 && (
+              {cmIsSliceActive && (
                 <button
                   type="button"
                   disabled={
                     !customerMappingStats || isBuildingCustomerMapping || isExportingCustomerMapping
                   }
-                  onClick={() => {
-                    const base =
-                      cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'customer_mapping_data';
+                  onClick={() =>
                     onExportCustomerMapping({
-                      format: 'xlsx',
-                      fileName: `${base}_Sheet${cmActiveSheet}.xlsx`,
+                      format: cmFormat,
+                      fileName: cmFileName.trim() || `customer_mapping_data.${cmFormat}`,
                       includeBom: cmIncludeBom,
-                      sheetIndex: cmActiveSheet,
-                    });
-                  }}
+                      sortBy: cmSortBy,
+                      sortDir: cmSortDir,
+                      expectedTotalRows: cmTotalCustomers,
+                    })
+                  }
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-[#0f172a] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
                   <Download className="h-3.5 w-3.5 text-[#15803d]" />
-                  {`Download Sheet${cmActiveSheet} (${Math.min(
-                    CUSTOMER_MAPPING_SHEET_SIZE,
-                    Math.max(
-                      0,
-                      cmTotalCustomers - (cmActiveSheet - 1) * CUSTOMER_MAPPING_SHEET_SIZE
-                    )
-                  ).toLocaleString()})`}
+                  {`Download All (${cmTotalCustomers.toLocaleString()})`}
                 </button>
               )}
 
               <button
                 type="button"
                 disabled={
-                  !customerMappingStats || isBuildingCustomerMapping || isExportingCustomerMapping
+                  !customerMappingStats ||
+                  isBuildingCustomerMapping ||
+                  isExportingCustomerMapping ||
+                  isLoadingCustomerMappingPage ||
+                  (cmIsSliceActive && customerMappingTotalFiltered === 0)
                 }
-                onClick={() =>
+                onClick={() => {
+                  const base =
+                    cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'customer_mapping_data';
+                  const targetName =
+                    cmIsSliceActive && cmFilterFileSuffix
+                      ? `${base}_${cmFilterFileSuffix}.${cmFormat}`
+                      : `${base}.${cmFormat}`;
                   onExportCustomerMapping({
                     format: cmFormat,
-                    fileName: cmFileName.trim() || `customer_mapping_data.${cmFormat}`,
+                    fileName: targetName,
                     includeBom: cmIncludeBom,
-                  })
-                }
+                    sheetIndex: cmActiveSheet >= 1 ? cmActiveSheet : undefined,
+                    search: cmDebouncedSearch,
+                    sortBy: cmSortBy,
+                    sortDir: cmSortDir,
+                    categoryFilter: cmCategoryFilter,
+                    leadSourceFilter: cmLeadSourceFilter,
+                    expectedTotalRows: cmEffectiveExportCount,
+                  });
+                }}
                 className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
               >
-                <Download className="h-4 w-4" />
-                {cmFormat === 'xlsx' && cmSheetCount > 1
-                  ? `Download Customer Mapping (${cmTotalCustomers.toLocaleString()} · ${cmSheetCount} Sheets)`
-                  : `Download Customer Mapping (${cmTotalCustomers.toLocaleString()})`}
+                {isExportingCustomerMapping ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span className="font-mono tabular-nums">
+                      {`Downloading… ${customerMappingExportProgress?.percent ?? 0}%`}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" />
+                    {cmIsSliceActive
+                      ? cmFormat === 'xlsx' && cmExportSheetCount > 1
+                        ? `Download Preview (${cmEffectiveExportCount.toLocaleString()} · ${cmExportSheetCount} Sheets)`
+                        : `Download Preview (${cmEffectiveExportCount.toLocaleString()})`
+                      : cmFormat === 'xlsx' && cmSheetCount > 1
+                        ? `Download Customer Mapping (${cmTotalCustomers.toLocaleString()} · ${cmSheetCount} Sheets)`
+                        : `Download Customer Mapping (${cmTotalCustomers.toLocaleString()})`}
+                  </>
+                )}
               </button>
             </div>
           </div>
@@ -3092,6 +3246,41 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               <span>
                 Excel splits automatically every 1M rows. Use CSV for direct-to-disk streaming.
               </span>
+            </div>
+          )}
+
+          {isCombining && combineProgress && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3.5 py-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+                <div className="flex items-center gap-2 font-semibold text-[#0f172a] min-w-0">
+                  <Loader2 className="h-3.5 w-3.5 text-[#15803d] animate-spin shrink-0" />
+                  <span className="truncate">{combineProgress.phase}</span>
+                </div>
+                <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                  <span className="text-[#64748b]">
+                    Files: {combineProgress.fileIndex}/{combineProgress.totalFiles}
+                  </span>
+                  <span className="text-[#475569]">
+                    {combineProgress.rowsCombined.toLocaleString()} rows
+                  </span>
+                  <LiveElapsedTimer startedAt={combineProgress.startedAt} />
+                  <span className="font-bold text-[#15803d] text-sm">
+                    {combineProgress.percent}%
+                  </span>
+                </div>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                <div
+                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
+                  style={{
+                    width: `${Math.min(100, Math.max(3, combineProgress.percent))}%`,
+                  }}
+                />
+              </div>
             </div>
           )}
 
@@ -3183,8 +3372,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 }
                 className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
               >
-                <Download className="h-4 w-4" />
-                {`Download (${files.length})`}
+                {isCombining ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span className="font-mono tabular-nums">
+                      {`Downloading… ${combineProgress?.percent ?? 0}%`}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" />
+                    {`Download (${files.length})`}
+                  </>
+                )}
               </button>
             </div>
           </div>

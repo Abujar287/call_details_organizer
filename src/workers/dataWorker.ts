@@ -24,6 +24,7 @@ import {
 } from '../types/schema';
 import {
   computeCategory,
+  normalizeFinalLeadSource,
   resolveLeadStatusGroup,
   type LeadStatusMapping,
   type ReferenceFileRole,
@@ -2618,6 +2619,14 @@ async function combineMultipleFiles(
       });
       return;
     }
+    self.postMessage({
+      type: 'COMBINE_PROGRESS',
+      phase: 'Preparing CSV download…',
+      rowsCombined: totalCombinedRows,
+      fileIndex: files.length,
+      totalFiles: files.length,
+      percent: 99,
+    });
     const blob = new Blob(csvParts, { type: 'text/csv;charset=utf-8;' });
     self.postMessage({
       type: 'COMBINE_READY',
@@ -3741,7 +3750,7 @@ interface CustomerMappingStore {
   statusDetailsIdArr: Uint32Array; // index into joinedStrTable (0 = '')
   categoryCodeArr: Uint8Array; // 0='', 1=regular_poor, 2=cold_poor, 3=super, 4=avg
   leadOriginArr: Uint8Array; // 0=allCityCold, 1=mainCohort, 2=notFound
-  leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Not Found Source')
+  leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Created=0')
   dndIdArr: Uint32Array; // index into joinedStrTable
 }
 
@@ -3808,7 +3817,7 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   const ts = store.tsOrderArr[idx];
   const originCode = store.leadOriginArr[idx];
   const origin = ORIGIN_LABELS[originCode] ?? 'notFound';
-  const finalLeadMapping = store.joinedStrTable[store.leadMappingIdArr[idx]] ?? 'Not Found Source';
+  const finalLeadMapping = store.joinedStrTable[store.leadMappingIdArr[idx]] ?? 'Created=0';
   const leadStatusRaw = originCode === 2 ? '' : finalLeadMapping;
   const leadRes = leadStatusRaw ? resolveLeadStatusCached(leadStatusRaw) : { mapped: '', matched: true };
   return {
@@ -4069,23 +4078,15 @@ function resolveJoinedFieldsForRow(
       }
     }
 
-    // TS_Order: strictly from ts_ordered_customer (ordered) file when loaded
-    if (ordRef) {
-      if (ordRef.tsOrderNums.size > 0 || ordRef.tsOrderStrs.size > 0) {
-        const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+    // TS_Order: strictly from Main Cohort (TS_Placed) when Main Cohort is loaded
+    if (mcRef) {
+      if (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0) {
+        const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
         if (v !== undefined) tsOrderNum = v;
       }
-    } else {
-      const fallbackRefs = [mcRef, accRef];
-      for (let i = 0; i < fallbackRefs.length; i++) {
-        const ref = fallbackRefs[i];
-        if (!ref || (ref.tsOrderNums.size === 0 && ref.tsOrderStrs.size === 0)) continue;
-        const v = lookupNumFromRef(ref.tsOrderNums, ref.tsOrderStrs, keys);
-        if (v !== undefined) {
-          tsOrderNum = v;
-          break;
-        }
-      }
+    } else if (ordRef && (ordRef.tsOrderNums.size > 0 || ordRef.tsOrderStrs.size > 0)) {
+      const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+      if (v !== undefined) tsOrderNum = v;
     }
 
     // Main Cohort Customer_Status_Details
@@ -4138,8 +4139,8 @@ function resolveJoinedFieldsForRow(
   // Final_Lead_Mapping rule:
   // 1st check All City Cold -> Lead_Source
   // 2nd check Main Cohort -> Customer_Status_Details
-  // Otherwise -> 'Not Found Source'
-  let finalLeadMapping = 'Not Found Source';
+  // Otherwise -> 'Created=0'
+  let finalLeadMapping = 'Created=0';
   let finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' = 'notFound';
   if (coldLeadSource) {
     finalLeadMapping = coldLeadSource;
@@ -4258,10 +4259,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.dndIdArr = new Uint32Array(n);
   }
 
-  const joinedStrTable: string[] = ['', 'Not Found Source'];
+  const joinedStrTable: string[] = ['', 'Created=0'];
   const joinedStrToId = new Map<string, number>([
     ['', 0],
-    ['Not Found Source', 1],
+    ['Created=0', 1],
   ]);
   const internJoined = (s: string): number => {
     if (!s) return 0;
@@ -4283,6 +4284,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   const mcHasOrderCount = Boolean(mcRef && (mcRef.orderCountNums.size > 0 || mcRef.orderCountStrs.size > 0));
+  const mcHasTsOrder = Boolean(mcRef && (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0));
   const ordHasTsOrder = Boolean(ordRef && (ordRef.tsOrderNums.size > 0 || ordRef.tsOrderStrs.size > 0));
 
   for (let i = 0; i < n; i++) {
@@ -4318,23 +4320,15 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         }
       }
 
-      // TS_Order: strictly from ts_ordered_customer when loaded
-      if (ordRef) {
-        if (ordHasTsOrder) {
-          const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+      // TS_Order: strictly from Main Cohort (TS_Placed) when Main Cohort is loaded
+      if (mcRef) {
+        if (mcHasTsOrder) {
+          const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
           if (v !== undefined) tsOrderNum = v;
         }
-      } else {
-        const fallbackRefs = [mcRef, accRef];
-        for (let r = 0; r < 2; r++) {
-          const ref = fallbackRefs[r];
-          if (!ref || (ref.tsOrderNums.size === 0 && ref.tsOrderStrs.size === 0)) continue;
-          const v = lookupNumFromRef(ref.tsOrderNums, ref.tsOrderStrs, keys);
-          if (v !== undefined) {
-            tsOrderNum = v;
-            break;
-          }
-        }
+      } else if (ordRef && ordHasTsOrder) {
+        const v = lookupNumFromRef(ordRef.tsOrderNums, ordRef.tsOrderStrs, keys);
+        if (v !== undefined) tsOrderNum = v;
       }
 
       if (mcRef && mcRef.hasStatusDetailsCol) {
@@ -4396,7 +4390,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
     if (coldLeadSource) {
       origArr[i] = 0;
-      lmArr[i] = internJoined(coldLeadSource);
+      lmArr[i] = internJoined(normalizeFinalLeadSource(coldLeadSource));
       leadSourceCounts.allCityCold++;
     } else if (mcStatusDetails) {
       origArr[i] = 1;
@@ -4404,7 +4398,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       leadSourceCounts.mainCohort++;
     } else {
       origArr[i] = 2;
-      lmArr[i] = 1; // 'Not Found Source'
+      lmArr[i] = 1; // 'Created=0'
       leadSourceCounts.notFound++;
     }
   }
@@ -6039,7 +6033,7 @@ function finalizeCustomerStoreFromBuckets(
       dndCount,
     },
     joinedValid: false,
-    joinedStrTable: ['', 'Not Found Source'],
+    joinedStrTable: ['', 'Created=0'],
     orderCountArr: new Float64Array(0),
     tsOrderArr: new Float64Array(0),
     statusDetailsIdArr: new Uint32Array(0),
@@ -6134,6 +6128,73 @@ async function buildCustomerMapping(
   finalizeCustomerStoreFromBuckets(buckets);
 }
 
+interface CustomerMappingFilterSpec {
+  active: boolean;
+  lsFilterCode: number;
+  catFilterCode: number;
+  q: string;
+}
+
+function prepareCustomerMappingFilter(
+  categoryFilter?: string,
+  leadSourceFilter?: string,
+  search?: string
+): CustomerMappingFilterSpec {
+  const q = (search ?? '').trim().toLowerCase();
+  const catFilter = categoryFilter && categoryFilter !== 'all' ? categoryFilter : '';
+  const lsFilter = leadSourceFilter && leadSourceFilter !== 'all' ? leadSourceFilter : '';
+  const lsFilterCode =
+    lsFilter === 'allCityCold'
+      ? 0
+      : lsFilter === 'mainCohort'
+        ? 1
+        : lsFilter === 'notFound'
+          ? 2
+          : -1;
+  const catFilterCode =
+    catFilter === '__empty__'
+      ? 0
+      : catFilter
+        ? categoryLabelToCode(catFilter)
+        : -1;
+  return {
+    active: Boolean(q) || lsFilterCode !== -1 || catFilterCode !== -1,
+    lsFilterCode,
+    catFilterCode,
+    q,
+  };
+}
+
+function matchesCustomerMappingFilter(
+  store: CustomerMappingStore,
+  idx: number,
+  filter: CustomerMappingFilterSpec
+): boolean {
+  if (filter.lsFilterCode !== -1 && store.leadOriginArr[idx] !== filter.lsFilterCode) {
+    return false;
+  }
+  if (filter.catFilterCode !== -1 && store.categoryCodeArr[idx] !== filter.catFilterCode) {
+    return false;
+  }
+  if (filter.q) {
+    const q = filter.q;
+    const strTable = store.joinedStrTable;
+    const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
+    const tp = computeTimePeriodSummary(store, idx).toLowerCase();
+    const fcs = computeFinalCallStatus(store, idx).toLowerCase();
+    return (
+      msisdnLower.includes(q) ||
+      (strTable[store.dndIdArr[idx]] ?? '').toLowerCase().includes(q) ||
+      tp.includes(q) ||
+      fcs.includes(q) ||
+      CATEGORY_LABELS[store.categoryCodeArr[idx]].toLowerCase().includes(q) ||
+      (strTable[store.statusDetailsIdArr[idx]] ?? '').toLowerCase().includes(q) ||
+      (strTable[store.leadMappingIdArr[idx]] ?? '').toLowerCase().includes(q)
+    );
+  }
+  return true;
+}
+
 function getCustomerMappingPage(params: {
   requestId: number;
   start: number;
@@ -6180,12 +6241,10 @@ function getCustomerMappingPage(params: {
       ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
       : store.count;
 
-  const q = search.trim().toLowerCase();
-  const catFilter = categoryFilter && categoryFilter !== 'all' ? categoryFilter : '';
-  const lsFilter = leadSourceFilter && leadSourceFilter !== 'all' ? leadSourceFilter : '';
+  const filter = prepareCustomerMappingFilter(categoryFilter, leadSourceFilter, search);
   const rows: CustomerMappingRow[] = [];
 
-  if (!q && !catFilter && !lsFilter) {
+  if (!filter.active) {
     const totalInSlice = Math.max(0, rangeEnd - rangeStart);
     const absStart = Math.min(rangeEnd, rangeStart + Math.max(0, start));
     const absEnd = Math.min(rangeEnd, absStart + count);
@@ -6205,55 +6264,11 @@ function getCustomerMappingPage(params: {
     syncOrderedStatsOnStore(store);
   }
 
-  const lsFilterCode =
-    lsFilter === 'allCityCold'
-      ? 0
-      : lsFilter === 'mainCohort'
-        ? 1
-        : lsFilter === 'notFound'
-          ? 2
-          : -1;
-  const catFilterCode =
-    catFilter === '__empty__'
-      ? 0
-      : catFilter
-        ? categoryLabelToCode(catFilter)
-        : -1;
-
-  const origArr = store.leadOriginArr;
-  const catArr = store.categoryCodeArr;
-  const sdArr = store.statusDetailsIdArr;
-  const lmArr = store.leadMappingIdArr;
-  const dndArr = store.dndIdArr;
-  const strTable = store.joinedStrTable;
-
   let matched = 0;
   for (let pos = rangeStart; pos < rangeEnd; pos++) {
     if (requestId !== activeCustomerPageReqId) return;
     const idx = store.sortedIndices[pos];
-
-    if (lsFilterCode !== -1 && origArr[idx] !== lsFilterCode) {
-      continue;
-    }
-
-    if (catFilterCode !== -1 && catArr[idx] !== catFilterCode) {
-      continue;
-    }
-
-    if (q) {
-      const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
-      const tp = computeTimePeriodSummary(store, idx).toLowerCase();
-      const fcs = computeFinalCallStatus(store, idx).toLowerCase();
-      const hit =
-        msisdnLower.includes(q) ||
-        (strTable[dndArr[idx]] ?? '').toLowerCase().includes(q) ||
-        tp.includes(q) ||
-        fcs.includes(q) ||
-        CATEGORY_LABELS[catArr[idx]].toLowerCase().includes(q) ||
-        (strTable[sdArr[idx]] ?? '').toLowerCase().includes(q) ||
-        (strTable[lmArr[idx]] ?? '').toLowerCase().includes(q);
-      if (!hit) continue;
-    }
+    if (!matchesCustomerMappingFilter(store, idx, filter)) continue;
 
     if (matched >= start && rows.length < count) {
       rows.push(materializeCustomerRow(store, idx));
@@ -6357,7 +6372,18 @@ const ORDER_COUNT_ALIASES = new Set([
   'orderqty',
 ]);
 
+const TS_PLACED_ALIASES = new Set([
+  'tsplaced',
+  'tsplacedorder',
+  'tsplacedorders',
+  'telesalesplaced',
+  'telesalesplacedorder',
+  'telesalesplacedorders',
+  'tsplace',
+]);
+
 const TS_ORDER_ALIASES = new Set([
+  'tsplaced',
   'tsorder',
   'tsorders',
   'tsordercount',
@@ -6509,11 +6535,15 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (orderCountColIdx < 0) {
         orderCountColIdx = findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
       }
+      // TS_Order comes from Main Cohort's TS_Placed column
+      tsOrderColIdx = findColByAliases(headers, TS_PLACED_ALIASES, msisdnColIdx);
+      if (tsOrderColIdx < 0) {
+        tsOrderColIdx = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
+      }
     } else {
       orderCountColIdx = findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
+      tsOrderColIdx = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
     }
-
-    tsOrderColIdx = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
     statusDetailsColIdx = findColByAliases(headers, STATUS_DETAILS_ALIASES, msisdnColIdx);
     leadSourceColIdx = findColByAliases(headers, LEAD_SOURCE_ALIASES, msisdnColIdx);
     if (leadSourceColIdx < 0) {
@@ -6880,15 +6910,49 @@ async function exportCustomerMapping(
   fileName: string,
   includeBom: boolean,
   fileHandle?: FileSystemFileHandle,
-  sheetIndex?: number
+  sheetIndex?: number,
+  options?: {
+    search?: string;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    categoryFilter?: string;
+    leadSourceFilter?: string;
+    expectedTotalRows?: number;
+  }
 ) {
   if (!customerMappingCache) {
     throw new Error('Generate Customer Mapping Data first before exporting.');
   }
   const store = customerMappingCache;
+  if (!store.joinedValid) {
+    syncOrderedStatsOnStore(store);
+  }
+  if (options?.sortBy) {
+    sortCustomerStore(store, options.sortBy, options.sortDir ?? 'asc');
+  }
+
   const finalName = fileName.toLowerCase().endsWith(`.${format}`)
     ? fileName
     : `${fileName}.${format}`;
+
+  const exportStart =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, (sheetIndex - 1) * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : 0;
+  const exportEnd =
+    sheetIndex && sheetIndex >= 1
+      ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
+      : store.count;
+  const scanTotal = Math.max(0, exportEnd - exportStart);
+  const filter = prepareCustomerMappingFilter(
+    options?.categoryFilter,
+    options?.leadSourceFilter,
+    options?.search
+  );
+  const progressTotal =
+    filter.active && typeof options?.expectedTotalRows === 'number' && options.expectedTotalRows >= 0
+      ? options.expectedTotalRows
+      : scanTotal;
 
   const exportHeaders = [...CUSTOMER_MAPPING_HEADERS];
 
@@ -6910,9 +6974,12 @@ async function exportCustomerMapping(
     }
 
     let buf: string[] = [];
+    let exportedCount = 0;
     let lastEmit = performance.now();
-    for (let pos = 0; pos < store.count; pos++) {
+    for (let pos = exportStart; pos < exportEnd; pos++) {
       const idx = store.sortedIndices[pos];
+      if (filter.active && !matchesCustomerMappingFilter(store, idx, filter)) continue;
+
       const msisdn = getStoreMsisdnStr(store, idx);
       const dialed = store.dialed[idx];
       const ans = store.ans[idx];
@@ -6953,18 +7020,22 @@ async function exportCustomerMapping(
         escapeCsvCell(joined.finalLeadMapping);
 
       buf.push(line);
+      exportedCount++;
 
-      if (buf.length >= 50_000) {
+      if (buf.length >= 10_000) {
         const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
         if (writable) await writable.write(chunk);
         else parts.push(chunk);
         buf = [];
         const now = performance.now();
-        if (now - lastEmit > 150) {
+        if (now - lastEmit > 100) {
+          const scanned = pos - exportStart + 1;
           self.postMessage({
             type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-            phase: 'Exporting Customer Mapping CSV…',
-            percent: Math.round(((pos + 1) / Math.max(1, store.count)) * 96),
+            phase: filter.active ? 'Exporting filtered CSV…' : 'Exporting Customer Mapping CSV…',
+            percent: Math.min(97, Math.round((scanned / Math.max(1, scanTotal)) * 97)),
+            rowsDone: exportedCount,
+            totalRows: progressTotal,
           });
           lastEmit = now;
         }
@@ -6983,34 +7054,32 @@ async function exportCustomerMapping(
         type: 'CUSTOMER_MAPPING_EXPORT_READY',
         streamedToDisk: true,
         fileName: finalName,
-        totalRows: store.count,
+        totalRows: exportedCount,
         splitSheets: 1,
       });
       return;
     }
+
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+      phase: 'Preparing CSV download…',
+      percent: 99,
+      rowsDone: exportedCount,
+      totalRows: exportedCount,
+    });
 
     const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
     self.postMessage({
       type: 'CUSTOMER_MAPPING_EXPORT_READY',
       blob,
       fileName: finalName,
-      totalRows: store.count,
+      totalRows: exportedCount,
       splitSheets: 1,
     });
     return;
   }
 
   // Fast streaming Excel (.xlsx) export with auto-split every 900,000 rows (Sheet1, Sheet2, ...)
-  const exportStart =
-    sheetIndex && sheetIndex >= 1
-      ? Math.min(store.count, (sheetIndex - 1) * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
-      : 0;
-  const exportEnd =
-    sheetIndex && sheetIndex >= 1
-      ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
-      : store.count;
-  const exportTotal = Math.max(0, exportEnd - exportStart);
-
   const writer = new FastXlsxWriter();
   const textStyle = writer.registerStyle('@');
   const intStyle = writer.registerStyle('0');
@@ -7030,9 +7099,12 @@ async function exportCustomerMapping(
     return FastXlsxWriter.cellString(colIdx, rowNum, val, textStyle);
   };
 
+  let exportedCount = 0;
   let lastXlsxEmit = performance.now();
   for (let pos = exportStart; pos < exportEnd; pos++) {
     const idx = store.sortedIndices[pos];
+    if (filter.active && !matchesCustomerMappingFilter(store, idx, filter)) continue;
+
     const msisdnNum = store.msisdnNums[idx];
     const msisdnStr = getStoreMsisdnStr(store, idx);
     const isShortIntMsisdn =
@@ -7086,6 +7158,7 @@ async function exportCustomerMapping(
         : '');
 
     writer.appendRawRow(rowXml);
+    exportedCount++;
 
     if (writer.getActiveRowCount() >= CUSTOMER_MAPPING_EXCEL_MAX_ROWS) {
       void writer.finishSheet();
@@ -7093,14 +7166,16 @@ async function exportCustomerMapping(
       writer.beginSheet(`Sheet${sheetIdx}`, exportHeaders, colWidths);
     }
 
-    const doneCount = pos - exportStart + 1;
-    if ((doneCount & 4095) === 0) {
+    if ((exportedCount & 4095) === 0) {
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
+        const scanned = pos - exportStart + 1;
         self.postMessage({
           type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-          phase: `Building Excel (${doneCount.toLocaleString()} / ${exportTotal.toLocaleString()})…`,
-          percent: Math.min(95, Math.round((doneCount / Math.max(1, exportTotal)) * 95)),
+          phase: `Building Excel (${exportedCount.toLocaleString()} / ${progressTotal.toLocaleString()})…`,
+          percent: Math.min(95, Math.round((scanned / Math.max(1, scanTotal)) * 95)),
+          rowsDone: exportedCount,
+          totalRows: progressTotal,
         });
         lastXlsxEmit = now;
       }
@@ -7111,6 +7186,8 @@ async function exportCustomerMapping(
     type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
     phase: 'Finalizing Excel workbook…',
     percent: 96,
+    rowsDone: exportedCount,
+    totalRows: exportedCount,
   });
 
   const blob = await writer.buildBlob();
@@ -7123,7 +7200,7 @@ async function exportCustomerMapping(
       type: 'CUSTOMER_MAPPING_EXPORT_READY',
       streamedToDisk: true,
       fileName: finalName,
-      totalRows: exportTotal,
+      totalRows: exportedCount,
       splitSheets: sheetIdx,
     });
     return;
@@ -7133,7 +7210,7 @@ async function exportCustomerMapping(
     type: 'CUSTOMER_MAPPING_EXPORT_READY',
     blob,
     fileName: finalName,
-    totalRows: exportTotal,
+    totalRows: exportedCount,
     splitSheets: sheetIdx,
   });
 }
@@ -8298,7 +8375,15 @@ self.onmessage = async (e: MessageEvent) => {
           msg.fileName,
           Boolean(msg.includeBom),
           msg.fileHandle,
-          msg.sheetIndex
+          msg.sheetIndex,
+          {
+            search: msg.search,
+            sortBy: msg.sortBy,
+            sortDir: msg.sortDir,
+            categoryFilter: msg.categoryFilter,
+            leadSourceFilter: msg.leadSourceFilter,
+            expectedTotalRows: msg.expectedTotalRows,
+          }
         );
         break;
       }
