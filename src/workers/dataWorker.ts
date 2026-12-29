@@ -27,8 +27,10 @@ import {
   type WrapupMapping,
 } from '../types/schema';
 import {
+  computeBaseAnswerRatioTier,
   computeCategory,
   computeCustomerLevel,
+  isZeroServeColdCohort,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
   type LeadStatusMapping,
@@ -5745,6 +5747,10 @@ interface CustomerMappingStore {
   neverCallAgain: Uint32Array<ArrayBuffer>;
   outOfArea: Uint32Array<ArrayBuffer>;
   notTargetedCustomer: Uint32Array<ArrayBuffer>;
+  lastDialDateArr: (string | undefined)[];
+  lastTalkingDateArr: (string | undefined)[];
+  foundMonthCountArr: Uint32Array;
+  neverAnswerThreshold: number;
   sortedIndices: Int32Array;
   sortBy: string;
   sortDir: 'asc' | 'desc';
@@ -5755,10 +5761,12 @@ interface CustomerMappingStore {
   joinedStrTable: string[];
   orderCountArr: Float64Array; // NaN = missing/null
   tsOrderArr: Float64Array; // NaN = missing/null
+  lifetimeServedArr: Float64Array; // NaN = missing/null
   statusDetailsIdArr: Uint32Array; // index into joinedStrTable (0 = '')
   categoryCodeArr: Uint8Array; // 0='', 1=regular_poor, 2=cold_poor, 3=super, 4=avg
   leadOriginArr: Uint8Array; // 0=allCityCold, 1=mainCohort, 2=notFound
   leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Created=0')
+  customerLevelIdArr: Uint32Array; // index into joinedStrTable
   dndIdArr: Uint32Array; // index into joinedStrTable
 }
 
@@ -5810,10 +5818,12 @@ function buildStringRankById(table: string[]): Uint32Array {
 function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   orderCount: string;
   tsOrder: string;
+  lifetimeServed: number | null;
   customerStatusDetails: string;
   category: string;
   finalDndStatus: string;
   finalLeadMapping: string;
+  customerLevel: string;
   finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound';
   leadStatusRaw: string;
   leadStatusMatched: boolean;
@@ -5823,6 +5833,7 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   }
   const oc = store.orderCountArr[idx];
   const ts = store.tsOrderArr[idx];
+  const ls = store.lifetimeServedArr[idx];
   const originCode = store.leadOriginArr[idx];
   const origin = ORIGIN_LABELS[originCode] ?? 'notFound';
   const finalLeadMapping = store.joinedStrTable[store.leadMappingIdArr[idx]] ?? 'Created=0';
@@ -5831,10 +5842,12 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
   return {
     orderCount: Number.isNaN(oc) ? '' : String(oc),
     tsOrder: Number.isNaN(ts) ? '' : String(ts),
+    lifetimeServed: Number.isNaN(ls) ? null : ls,
     customerStatusDetails: store.joinedStrTable[store.statusDetailsIdArr[idx]] ?? '',
     category: CATEGORY_LABELS[store.categoryCodeArr[idx]] ?? '',
     finalDndStatus: store.joinedStrTable[store.dndIdArr[idx]] ?? 'Non DND',
     finalLeadMapping,
+    customerLevel: store.joinedStrTable[store.customerLevelIdArr[idx]] ?? 'No Answer',
     finalLeadSourceOrigin: origin,
     leadStatusRaw,
     leadStatusMatched: leadStatusRaw ? leadRes.matched : true,
@@ -5863,6 +5876,9 @@ interface ReferenceFileLookup {
   hasTsOrderCol: boolean;
   tsOrderNums: Map<number, number>;
   tsOrderStrs: Map<string, number>;
+  hasLifetimeServedCol: boolean;
+  lifetimeServedNums: Map<number, number>;
+  lifetimeServedStrs: Map<string, number>;
   hasStatusDetailsCol: boolean;
   statusDetailsNums: Map<number, number>;
   statusDetailsStrs: Map<string, number>;
@@ -5878,6 +5894,7 @@ interface ReferenceFileLookup {
   leadStatusCounts: Map<string, number>;
   orderCountHeader?: string;
   tsOrderHeader?: string;
+  lifetimeServedHeader?: string;
   statusDetailsHeader?: string;
   leadSourceHeader?: string;
   orderCountNonNullCount: number;
@@ -6067,8 +6084,9 @@ function resolveJoinedFieldsForRow(
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   let orderCountNum: number | null = null;
   let tsOrderNum: number | null = null;
-  let customerStatusDetails = '';
+  let customerStatusDetails = 'Created=0';
   let mcStatusDetails = '';
+  let mcLeadSource = '';
   let coldLeadSource = '';
   let refDndStatus = '';
 
@@ -6105,30 +6123,41 @@ function resolveJoinedFieldsForRow(
       if (v !== undefined) tsOrderNum = v;
     }
 
-    // Main Cohort Customer_Status_Details
-    if (mcRef && mcRef.hasStatusDetailsCol) {
-      mcStatusDetails = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
-    }
-
-    // Customer_Status_Details column: prefer Main Cohort -> Ordered -> All City Cold
-    const statusPriority = [mcRef, ordRef, accRef];
-    for (let i = 0; i < statusPriority.length; i++) {
-      const ref = statusPriority[i];
-      if (!ref || !ref.hasStatusDetailsCol) continue;
-      const s = lookupRefString(ref, ref.statusDetailsNums, ref.statusDetailsStrs, keys);
-      if (s) {
-        customerStatusDetails = s;
-        break;
+    // Main Cohort Customer_Status_Details & Lead_Source
+    if (mcRef) {
+      if (mcRef.hasStatusDetailsCol) {
+        mcStatusDetails = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
+      }
+      if (mcRef.hasLeadSourceCol) {
+        mcLeadSource = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
+      } else if (mcRef.hasLeadStatusCol) {
+        mcLeadSource = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
       }
     }
 
-    // All City Cold Lead_Source (1st priority for Final_Lead_Mapping)
+    // All City Cold Lead_Source (or Lead_Status / Status_Details)
     if (accRef) {
       if (accRef.hasLeadSourceCol) {
         coldLeadSource = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
       } else if (accRef.hasLeadStatusCol) {
         coldLeadSource = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
+      } else if (accRef.hasStatusDetailsCol) {
+        coldLeadSource = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
       }
+    }
+
+    // Customer_Status_Details column: 1st check Main Cohort, 2nd All City Cold Lead Source, otherwise 'Created=0'
+    if (mcStatusDetails) {
+      customerStatusDetails = mcStatusDetails;
+    } else if (mcLeadSource) {
+      customerStatusDetails = mcLeadSource;
+    } else if (coldLeadSource) {
+      customerStatusDetails = coldLeadSource;
+    } else if (ordRef && ordRef.hasStatusDetailsCol) {
+      const s = lookupRefString(ordRef, ordRef.statusDetailsNums, ordRef.statusDetailsStrs, keys);
+      customerStatusDetails = s || 'Created=0';
+    } else {
+      customerStatusDetails = 'Created=0';
     }
 
     // DND fallback from reference files
@@ -6268,10 +6297,12 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   if (store.orderCountArr.length !== n) {
     store.orderCountArr = new Float64Array(n);
     store.tsOrderArr = new Float64Array(n);
+    store.lifetimeServedArr = new Float64Array(n);
     store.statusDetailsIdArr = new Uint32Array(n);
     store.categoryCodeArr = new Uint8Array(n);
     store.leadOriginArr = new Uint8Array(n);
     store.leadMappingIdArr = new Uint32Array(n);
+    store.customerLevelIdArr = new Uint32Array(n);
     store.dndIdArr = new Uint32Array(n);
   }
 
@@ -6292,22 +6323,29 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
   const ocArr = store.orderCountArr;
   const tsArr = store.tsOrderArr;
+  const lservArr = store.lifetimeServedArr;
   const sdArr = store.statusDetailsIdArr;
   const catArr = store.categoryCodeArr;
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
+  const clArr = store.customerLevelIdArr;
   const dndArr = store.dndIdArr;
 
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   const mcHasOrderCount = Boolean(mcRef && (mcRef.orderCountNums.size > 0 || mcRef.orderCountStrs.size > 0));
   const mcHasTsOrder = Boolean(mcRef && (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0));
+  const mcHasLifetimeServed = Boolean(
+    mcRef && (mcRef.lifetimeServedNums.size > 0 || mcRef.lifetimeServedStrs.size > 0)
+  );
   const ordHasTsOrder = Boolean(ordRef && (ordRef.tsOrderNums.size > 0 || ordRef.tsOrderStrs.size > 0));
 
   for (let i = 0; i < n; i++) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
-    let customerStatusDetails = '';
+    let lifetimeServedNum: number | null = null;
+    let customerStatusDetails = 'Created=0';
     let mcStatusDetails = '';
+    let mcLeadSource = '';
     let coldLeadSource = '';
     let refDndStatus = '';
 
@@ -6347,16 +6385,20 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         if (v !== undefined) tsOrderNum = v;
       }
 
+      // Lifetime Served: from Main Cohort (Lifetime_Served)
+      if (mcRef && mcHasLifetimeServed) {
+        const v = lookupNumFromRef(mcRef.lifetimeServedNums, mcRef.lifetimeServedStrs, keys);
+        if (v !== undefined) lifetimeServedNum = v;
+      }
+
       if (mcRef && mcRef.hasStatusDetailsCol) {
         mcStatusDetails = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
-        if (mcStatusDetails) customerStatusDetails = mcStatusDetails;
       }
-      if (!customerStatusDetails) {
-        if (ordRef && ordRef.hasStatusDetailsCol) {
-          customerStatusDetails = lookupRefString(ordRef, ordRef.statusDetailsNums, ordRef.statusDetailsStrs, keys);
-        }
-        if (!customerStatusDetails && accRef && accRef.hasStatusDetailsCol) {
-          customerStatusDetails = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
+      if (mcRef) {
+        if (mcRef.hasLeadSourceCol) {
+          mcLeadSource = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
+        } else if (mcRef.hasLeadStatusCol) {
+          mcLeadSource = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
         }
       }
 
@@ -6365,7 +6407,26 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
           coldLeadSource = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
         } else if (accRef.hasLeadStatusCol) {
           coldLeadSource = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
+        } else if (accRef.hasStatusDetailsCol) {
+          coldLeadSource = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
         }
+      }
+
+      // Customer Status Details:
+      // 1st check Main Cohort (Status Details or Lead Source)
+      // 2nd check All City Cold Lead Source
+      // Otherwise Created=0
+      if (mcStatusDetails) {
+        customerStatusDetails = mcStatusDetails;
+      } else if (mcLeadSource) {
+        customerStatusDetails = mcLeadSource;
+      } else if (coldLeadSource) {
+        customerStatusDetails = coldLeadSource;
+      } else if (ordRef && ordRef.hasStatusDetailsCol) {
+        const s = lookupRefString(ordRef, ordRef.statusDetailsNums, ordRef.statusDetailsStrs, keys);
+        customerStatusDetails = s || 'Created=0';
+      } else {
+        customerStatusDetails = 'Created=0';
       }
 
       if (mcRef && mcRef.hasDndStatusCol) {
@@ -6388,6 +6449,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
     ocArr[i] = orderCountNum === null ? NaN : orderCountNum;
     tsArr[i] = tsOrderNum === null ? NaN : tsOrderNum;
+    lservArr[i] = lifetimeServedNum === null ? NaN : lifetimeServedNum;
     sdArr[i] = internJoined(customerStatusDetails);
 
     const catCode = categoryLabelToCode(
@@ -6417,6 +6479,30 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       lmArr[i] = 1; // 'Created=0'
       leadSourceCounts.notFound++;
     }
+
+    // Dynamic Customer Level:
+    // Regular if Lifetime Served > 0 OR "Zero Serve Cold" cohort (or positive served status when Lifetime Served col absent).
+    // Otherwise append specific preserved lead source / cohort label (e.g. "CTG Lead Ahad Bhai") right after base tier.
+    const isZeroServeCold =
+      isZeroServeColdCohort(mcStatusDetails) ||
+      isZeroServeColdCohort(mcLeadSource) ||
+      isZeroServeColdCohort(coldLeadSource) ||
+      (!mcHasLifetimeServed &&
+        Boolean(
+          mcStatusDetails &&
+            /^(?:[1-9]\d*|20\+|\d+\s*-\s*\d+)\s*served$/i.test(mcStatusDetails.trim())
+        ));
+    const rawLeadSourceLabel =
+      coldLeadSource ||
+      mcLeadSource ||
+      (mcStatusDetails && !isZeroServeCold ? mcStatusDetails : '') ||
+      (customerStatusDetails && customerStatusDetails !== 'Created=0' && !isZeroServeCold ? customerStatusDetails : '');
+    const customerLevel = computeCustomerLevel(dialed, ans, {
+      lifetimeServed: lifetimeServedNum,
+      isZeroServeCold,
+      leadSourceLabel: rawLeadSourceLabel,
+    });
+    clArr[i] = internJoined(customerLevel);
   }
 
   store.joinedStrTable = joinedStrTable;
@@ -6440,6 +6526,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.sortBy === 'orderCount' ||
     store.sortBy === 'tsOrder' ||
     store.sortBy === 'category' ||
+    store.sortBy === 'customerLevel' ||
     store.sortBy === 'finalLeadMapping' ||
     store.sortBy === 'finalDndStatus'
   ) {
@@ -6491,7 +6578,7 @@ function computeDndStatus(store: CustomerMappingStore, idx: number): string {
   if (a + b > 0) {
     return a >= b ? 'Never_Call_Again' : 'Out_Of_Area';
   }
-  if (store.ans[idx] === 0 && store.dialed[idx] > 15) {
+  if (store.ans[idx] === 0 && store.dialed[idx] >= store.neverAnswerThreshold) {
     return 'Never_Answer';
   }
   return 'Non DND';
@@ -6511,7 +6598,7 @@ function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): str
   const ans = store.ans[idx];
   const dialed = store.dialed[idx];
   if (ans === 0) {
-    return dialed > 15 ? 'Never_Answer' : `${dialed}_times_dialed_but_not_answered`;
+    return dialed >= store.neverAnswerThreshold ? 'Never_Answer' : `${dialed}_times_dialed_but_not_answered`;
   }
   let bestIdx = 0;
   let bestVal = store.midnight[idx];
@@ -6526,7 +6613,7 @@ function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): str
   const v5 = store.evening[idx];
   if (v5 > bestVal) { bestVal = v5; bestIdx = 5; }
   const v6 = store.night[idx];
-  if (v6 > bestVal) { bestIdx = 6; }
+  if (v6 > bestVal) { bestVal = v6; bestIdx = 6; }
   return TIME_PERIOD_SUMMARY_LABELS[bestIdx];
 }
 
@@ -6554,17 +6641,17 @@ function computeLeadConversionRatio(ans: number, orderCountVal: number, tsOrderV
 }
 
 function customerLevelRank(dialed: number, ans: number): number {
-  const level = computeCustomerLevel(dialed, ans);
-  switch (level) {
+  const tier = computeBaseAnswerRatioTier(dialed, ans);
+  switch (tier) {
     case 'Ultra Active':
       return 5;
-    case 'High Connect':
+    case 'High Connected':
       return 4;
-    case 'Steady Connect':
+    case 'Steady Connected':
       return 3;
-    case 'Low Connect':
+    case 'Low Connected':
       return 2;
-    case 'Dormant / Cold':
+    case 'Poor Connected':
       return 1;
     case 'No Answer':
     default:
@@ -6606,7 +6693,11 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
     night: store.night[idx],
     timePeriod: computeTimePeriodSummary(store, idx),
     ansRatio,
-    customerLevel: computeCustomerLevel(dialed, ans),
+    lastDialDate: store.lastDialDateArr[idx] ?? '—',
+    lastTalkingDate: store.lastTalkingDateArr[idx] ?? '—',
+    foundMonthCount: store.foundMonthCountArr[idx],
+    customerLevel: joined.customerLevel,
+    lifetimeServed: joined.lifetimeServed,
     finalCallStatus: computeFinalCallStatus(store, idx),
     orderCount: joined.orderCount,
     tsOrder: joined.tsOrder,
@@ -6632,7 +6723,10 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
   }
   const dir = sortDir === 'asc' ? 1 : -1;
   const rankById =
-    sortBy === 'finalLeadMapping' || sortBy === 'dndStatus' || sortBy === 'finalDndStatus'
+    sortBy === 'finalLeadMapping' ||
+    sortBy === 'dndStatus' ||
+    sortBy === 'finalDndStatus' ||
+    sortBy === 'customerLevel'
       ? buildStringRankById(store.joinedStrTable)
       : null;
 
@@ -6643,6 +6737,7 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
   const catArr = store.categoryCodeArr;
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
+  const clArr = store.customerLevelIdArr;
   const dndArr = store.dndIdArr;
 
   store.sortedIndices.sort((a, b) => {
@@ -6660,15 +6755,34 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         cmp = ra - rb;
         break;
       }
+      case 'lastDialDate': {
+        const da = store.lastDialDateArr[a] ?? '';
+        const db = store.lastDialDateArr[b] ?? '';
+        cmp = da < db ? -1 : da > db ? 1 : 0;
+        break;
+      }
+      case 'lastTalkingDate': {
+        const da = store.lastTalkingDateArr[a] ?? '';
+        const db = store.lastTalkingDateArr[b] ?? '';
+        cmp = da < db ? -1 : da > db ? 1 : 0;
+        break;
+      }
+      case 'foundMonthCount': {
+        cmp = store.foundMonthCountArr[a] - store.foundMonthCountArr[b];
+        break;
+      }
       case 'customerLevel': {
         const la = customerLevelRank(dialedArr[a], ansArr[a]);
         const lb = customerLevelRank(dialedArr[b], ansArr[b]);
         if (la !== lb) {
           cmp = la - lb;
         } else {
-          const ra = dialedArr[a] > 0 ? ansArr[a] / dialedArr[a] : -1;
-          const rb = dialedArr[b] > 0 ? ansArr[b] / dialedArr[b] : -1;
-          cmp = ra - rb;
+          cmp = rankById![clArr[a]] - rankById![clArr[b]];
+          if (cmp === 0) {
+            const ra = dialedArr[a] > 0 ? ansArr[a] / dialedArr[a] : -1;
+            const rb = dialedArr[b] > 0 ? ansArr[b] / dialedArr[b] : -1;
+            cmp = ra - rb;
+          }
         }
         break;
       }
@@ -6820,6 +6934,9 @@ interface MutableCustomerBuckets {
   neverCallAgain: Uint32Array<ArrayBuffer>;
   outOfArea: Uint32Array<ArrayBuffer>;
   notTargetedCustomer: Uint32Array<ArrayBuffer>;
+  maxDialDateMs: Float64Array<ArrayBuffer>; // -Infinity or latest dial timestamp ms
+  maxTalkingDateMs: Float64Array<ArrayBuffer>; // -Infinity or latest talking timestamp ms
+  fileSets: (Set<number> | undefined)[]; // distinct fileIndices where this customer appeared
 }
 
 function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBuckets {
@@ -6848,6 +6965,9 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     neverCallAgain: new Uint32Array(initialCap),
     outOfArea: new Uint32Array(initialCap),
     notTargetedCustomer: new Uint32Array(initialCap),
+    maxDialDateMs: new Float64Array(initialCap).fill(-Infinity),
+    maxTalkingDateMs: new Float64Array(initialCap).fill(-Infinity),
+    fileSets: [],
   };
 }
 
@@ -6873,6 +6993,12 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   b.neverCallAgain = growUint32(b.neverCallAgain, nextCap);
   b.outOfArea = growUint32(b.outOfArea, nextCap);
   b.notTargetedCustomer = growUint32(b.notTargetedCustomer, nextCap);
+  const nextDial = new Float64Array(nextCap).fill(-Infinity);
+  nextDial.set(b.maxDialDateMs);
+  b.maxDialDateMs = nextDial;
+  const nextTalk = new Float64Array(nextCap).fill(-Infinity);
+  nextTalk.set(b.maxTalkingDateMs);
+  b.maxTalkingDateMs = nextTalk;
 }
 
 function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
@@ -7306,6 +7432,7 @@ function incrementWrapupAction(buckets: MutableCustomerBuckets, slot: number, ac
 
 async function accumulateCustomerMappingSingleFile(params: {
   fileId: string;
+  fileIndex?: number;
   file: File;
   cachedMeta?: CachedCombinerFileIndex;
   unifiedHeaders: string[];
@@ -7321,6 +7448,7 @@ async function accumulateCustomerMappingSingleFile(params: {
 }): Promise<number> {
   const {
     fileId,
+    fileIndex,
     file,
     cachedMeta,
     unifiedHeaders,
@@ -7481,10 +7609,22 @@ async function accumulateCustomerMappingSingleFile(params: {
 
     const slot = ensureStringBucketSlot(buckets, msisdnKey);
 
+    if (fileIndex !== undefined && fileIndex >= 0) {
+      if (!buckets.fileSets[slot]) buckets.fileSets[slot] = new Set<number>();
+      buckets.fileSets[slot]!.add(fileIndex);
+    }
+
     // Dialed = count of non-empty Universal_Date_time
     const rawDt = idxInfo.dtCol >= 0 ? (rawRow[idxInfo.dtCol] ?? '') : '';
+    let parsedDtMs: number | null = null;
     if (rawDt && hasNonWhitespaceAscii(rawDt)) {
       buckets.dialed[slot]++;
+      parsedDtMs = parseDateTimeTimestampMs(rawDt, idxInfo.dtHint, idxInfo.expMonthKey);
+      if (parsedDtMs !== null && Number.isFinite(parsedDtMs)) {
+        if (parsedDtMs > buckets.maxDialDateMs[slot]) {
+          buckets.maxDialDateMs[slot] = parsedDtMs;
+        }
+      }
     }
 
     // Talktime_In_Sec (needed only for applyRules checks)
@@ -7506,12 +7646,23 @@ async function accumulateCustomerMappingSingleFile(params: {
     }
 
     // Status
+    let isAns = false;
     if (idxInfo.statusCol >= 0) {
       const rawStatus = rawRow[idxInfo.statusCol] ?? '';
       if (applyRules) {
-        if (isStatusAnsweredFast(rawStatus)) buckets.ans[slot]++;
-      } else if (rawStatus.trim() === 'Answered') {
+        if (isStatusAnsweredFast(rawStatus)) {
+          buckets.ans[slot]++;
+          isAns = true;
+        }
+      } else if (rawStatus.trim().toLowerCase() === 'answered') {
         buckets.ans[slot]++;
+        isAns = true;
+      }
+    }
+
+    if (isAns && parsedDtMs !== null && Number.isFinite(parsedDtMs)) {
+      if (parsedDtMs > buckets.maxTalkingDateMs[slot]) {
+        buckets.maxTalkingDateMs[slot] = parsedDtMs;
       }
     }
 
@@ -7675,15 +7826,27 @@ async function accumulateCustomerMappingSingleFile(params: {
           slot = ensureStringBucketSlot(buckets, key);
         }
 
+        if (fileIndex !== undefined && fileIndex >= 0) {
+          if (!buckets.fileSets[slot]) buckets.fileSets[slot] = new Set<number>();
+          buckets.fileSets[slot]!.add(fileIndex);
+        }
+
         // Dialed
         let dtS = 0;
         let dtE = 0;
         let hasDt = false;
+        let rowTsMs: number | null = null;
         if (dtC >= 0) {
           dtS = colStarts[dtC];
           dtE = colEnds[dtC];
           hasDt = hasNonWhitespaceBytes(bytes, dtS, dtE);
-          if (hasDt) buckets.dialed[slot]++;
+          if (hasDt) {
+            buckets.dialed[slot]++;
+            rowTsMs = extractTimestampMsFromBytes(utf8Decoder, bytes, dtS, dtE, dtHint, expMonthKey);
+            if (rowTsMs !== null && Number.isFinite(rowTsMs) && rowTsMs > buckets.maxDialDateMs[slot]) {
+              buckets.maxDialDateMs[slot] = rowTsMs;
+            }
+          }
         }
 
         // Talktime_In_Sec
@@ -7702,9 +7865,17 @@ async function accumulateCustomerMappingSingleFile(params: {
         }
 
         // Status
+        let isAns = false;
         if (statusC >= 0) {
           if (isStatusAnsweredBytes(bytes, colStarts[statusC], colEnds[statusC], applyRules)) {
             buckets.ans[slot]++;
+            isAns = true;
+          }
+        }
+
+        if (isAns && rowTsMs !== null && Number.isFinite(rowTsMs)) {
+          if (rowTsMs > buckets.maxTalkingDateMs[slot]) {
+            buckets.maxTalkingDateMs[slot] = rowTsMs;
           }
         }
 
@@ -8033,6 +8204,16 @@ async function accumulateCustomerMappingSingleFile(params: {
   return fileRowsProcessed;
 }
 
+function countSetBits(n: number): number {
+  let count = 0;
+  let v = n >>> 0;
+  while (v > 0) {
+    count += v & 1;
+    v >>>= 1;
+  }
+  return count;
+}
+
 function finalizeCustomerStoreFromBuckets(
   buckets: {
     count: number;
@@ -8056,20 +8237,70 @@ function finalizeCustomerStoreFromBuckets(
     neverCallAgain: Uint32Array<ArrayBuffer>;
     outOfArea: Uint32Array<ArrayBuffer>;
     notTargetedCustomer: Uint32Array<ArrayBuffer>;
+    maxDialDateMs?: Float64Array<ArrayBuffer>;
+    maxTalkingDateMs?: Float64Array<ArrayBuffer>;
+    maxDateMs?: Float64Array<ArrayBuffer>;
+    fileSets?: (Set<number> | undefined)[];
+    monthBitmask?: Uint32Array<ArrayBuffer>;
   }
 ) {
   const count = buckets.count;
   let totalDialed = 0;
   let totalAnswered = 0;
   let dndCount = 0;
+
+  const maxDialArr = buckets.maxDialDateMs ?? buckets.maxDateMs ?? new Float64Array(count);
+  const maxTalkArr = buckets.maxTalkingDateMs ?? new Float64Array(count);
+
+  let globalMinTs = Infinity;
+  let globalMaxTs = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const t = maxDialArr[i];
+    if (Number.isFinite(t) && t > 0) {
+      if (t < globalMinTs) globalMinTs = t;
+      if (t > globalMaxTs) globalMaxTs = t;
+    }
+  }
+  let totalDays = 0;
+  if (Number.isFinite(globalMinTs) && Number.isFinite(globalMaxTs) && globalMaxTs >= globalMinTs) {
+    totalDays = Math.floor((globalMaxTs - globalMinTs) / 86_400_000) + 1;
+  } else {
+    totalDays = 105;
+  }
+  const neverAnswerThreshold = Math.max(1, Math.floor(totalDays / 7));
+
   const sortedIndices = new Int32Array(count);
+  const lastDialDateArr = new Array<string | undefined>(count);
+  const lastTalkingDateArr = new Array<string | undefined>(count);
+  const foundMonthCountArr = new Uint32Array(count);
+
   for (let i = 0; i < count; i++) {
     sortedIndices[i] = i;
     totalDialed += buckets.dialed[i];
     totalAnswered += buckets.ans[i];
+
+    const dialMs = maxDialArr[i];
+    lastDialDateArr[i] = Number.isFinite(dialMs) && dialMs > 0 ? formatTimestampUtc(dialMs).slice(0, 10) : '—';
+
+    const talkMs = maxTalkArr[i];
+    lastTalkingDateArr[i] =
+      buckets.ans[i] > 0 && Number.isFinite(talkMs) && talkMs > 0
+        ? formatTimestampUtc(talkMs).slice(0, 10)
+        : '—';
+
+    if (buckets.fileSets && buckets.fileSets[i]) {
+      foundMonthCountArr[i] = buckets.fileSets[i]!.size;
+    } else if (buckets.monthBitmask) {
+      const bitmask = buckets.monthBitmask[i];
+      const bits = countSetBits(bitmask);
+      foundMonthCountArr[i] = bits > 0 ? bits : (buckets.dialed[i] > 0 ? 1 : 0);
+    } else {
+      foundMonthCountArr[i] = buckets.dialed[i] > 0 ? 1 : 0;
+    }
+
     if (
       buckets.neverCallAgain[i] + buckets.outOfArea[i] > 0 ||
-      (buckets.ans[i] === 0 && buckets.dialed[i] > 15)
+      (buckets.ans[i] === 0 && buckets.dialed[i] >= neverAnswerThreshold)
     ) {
       dndCount++;
     }
@@ -8097,6 +8328,10 @@ function finalizeCustomerStoreFromBuckets(
     neverCallAgain: buckets.neverCallAgain.subarray(0, count),
     outOfArea: buckets.outOfArea.subarray(0, count),
     notTargetedCustomer: buckets.notTargetedCustomer.subarray(0, count),
+    lastDialDateArr,
+    lastTalkingDateArr,
+    foundMonthCountArr,
+    neverAnswerThreshold,
     sortedIndices,
     sortBy: '__unsorted__',
     sortDir: 'asc',
@@ -8110,10 +8345,12 @@ function finalizeCustomerStoreFromBuckets(
     joinedStrTable: ['', 'Created=0'],
     orderCountArr: new Float64Array(0),
     tsOrderArr: new Float64Array(0),
+    lifetimeServedArr: new Float64Array(0),
     statusDetailsIdArr: new Uint32Array(0),
     categoryCodeArr: new Uint8Array(0),
     leadOriginArr: new Uint8Array(0),
     leadMappingIdArr: new Uint32Array(0),
+    customerLevelIdArr: new Uint32Array(0),
     dndIdArr: new Uint32Array(0),
   };
 
@@ -8164,6 +8401,7 @@ async function buildCustomerMapping(
     const { id: fileId, file } = files[f];
     const fileRows = await accumulateCustomerMappingSingleFile({
       fileId,
+      fileIndex: f,
       file,
       unifiedHeaders,
       unifiedKeyMap,
@@ -8256,7 +8494,7 @@ function matchesCustomerMappingFilter(
     const msisdnLower = getStoreMsisdnStr(store, idx).toLowerCase();
     const tp = computeTimePeriodSummary(store, idx).toLowerCase();
     const fcs = computeFinalCallStatus(store, idx).toLowerCase();
-    const custLevel = computeCustomerLevel(store.dialed[idx], store.ans[idx]).toLowerCase();
+    const custLevel = (strTable[store.customerLevelIdArr[idx]] ?? '').toLowerCase();
     return (
       msisdnLower.includes(q) ||
       (strTable[store.dndIdArr[idx]] ?? '').toLowerCase().includes(q) ||
@@ -8543,6 +8781,32 @@ function resolveMainCohortOrderCol(headers: string[], msisdnColIdx: number): num
   return findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
 }
 
+const LIFETIME_SERVED_ALIASES = new Set([
+  'lifetimeserved',
+  'lifetimeserve',
+  'lifetimeservedcount',
+  'lifetimeservedorder',
+  'lifetimeservedorders',
+  'totallifetimeserved',
+  'servedlifetime',
+]);
+
+function resolveMainCohortLifetimeServedCol(
+  headers: string[],
+  msisdnColIdx: number,
+  excludeCols: Set<number>
+): number {
+  let idx = findColByAliases(headers, LIFETIME_SERVED_ALIASES, msisdnColIdx);
+  if (idx >= 0 && !excludeCols.has(idx)) return idx;
+  idx = findColByFuzzyPredicate(
+    headers,
+    (_raw, norm) => norm.includes('lifetime') && norm.includes('serv'),
+    msisdnColIdx,
+    excludeCols
+  );
+  return idx;
+}
+
 function resolveMainCohortTsCol(
   headers: string[],
   msisdnColIdx: number,
@@ -8638,6 +8902,7 @@ function broadcastReferenceReady(role: ReferenceFileRole, ref: ReferenceFileLook
     uniqueLeadStatuses: ref.leadStatusCounts.size,
     orderCountHeader: ref.orderCountHeader,
     tsOrderHeader: ref.tsOrderHeader,
+    lifetimeServedHeader: ref.lifetimeServedHeader,
     statusDetailsHeader: ref.statusDetailsHeader,
     leadSourceHeader: ref.leadSourceHeader,
     orderCountNonNullCount: ref.orderCountNonNullCount,
@@ -8672,6 +8937,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
   let msisdnColIdx = -1;
   let orderCountColIdx = -1;
   let tsOrderColIdx = -1;
+  let lifetimeServedColIdx = -1;
   let statusDetailsColIdx = -1;
   let leadStatusColIdx = -1;
   let leadSourceColIdx = -1;
@@ -8697,6 +8963,8 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
   const orderCountStrs = new Map<string, number>();
   const tsOrderNums = new Map<number, number>();
   const tsOrderStrs = new Map<string, number>();
+  const lifetimeServedNums = new Map<number, number>();
+  const lifetimeServedStrs = new Map<string, number>();
   const statusDetailsNums = new Map<number, number>();
   const statusDetailsStrs = new Map<string, number>();
   const leadStatusNums = new Map<number, number>();
@@ -8714,6 +8982,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
 
   let orderCountHeader: string | undefined;
   let tsOrderHeader: string | undefined;
+  let lifetimeServedHeader: string | undefined;
   let statusDetailsHeader: string | undefined;
   let leadSourceHeader: string | undefined;
 
@@ -8724,6 +8993,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     const mIdx = findOrderedMsisdnColumn(cleanHeaders);
     let ocIdx = -1;
     let tsIdx = -1;
+    let lservIdx = -1;
     let sdIdx = -1;
     let lsrcIdx = -1;
     let lstatIdx = -1;
@@ -8732,14 +9002,23 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       if (role === 'mainCohort') {
         ocIdx = resolveMainCohortOrderCol(cleanHeaders, mIdx);
         tsIdx = resolveMainCohortTsCol(cleanHeaders, mIdx, ocIdx);
+        const excludeCols = new Set<number>();
+        if (ocIdx >= 0) excludeCols.add(ocIdx);
+        if (tsIdx >= 0) excludeCols.add(tsIdx);
+        lservIdx = resolveMainCohortLifetimeServedCol(cleanHeaders, mIdx, excludeCols);
       } else {
         ocIdx = findColByAliases(cleanHeaders, ORDER_COUNT_ALIASES, mIdx);
         tsIdx = findColByAliases(cleanHeaders, TS_ORDER_ALIASES, mIdx);
+        lservIdx = findColByAliases(cleanHeaders, LIFETIME_SERVED_ALIASES, mIdx);
       }
       sdIdx = findColByAliases(cleanHeaders, STATUS_DETAILS_ALIASES, mIdx);
       lsrcIdx = findColByAliases(cleanHeaders, LEAD_SOURCE_ALIASES, mIdx);
       if (lsrcIdx < 0) {
-        lsrcIdx = findColByAliases(cleanHeaders, new Set(['source']), mIdx);
+        lsrcIdx = findColByAliases(
+          cleanHeaders,
+          new Set(['source', 'cohort', 'cohortname', 'leadcohort']),
+          mIdx
+        );
       }
       lstatIdx = findColByAliases(cleanHeaders, LEAD_STATUS_ALIASES, mIdx);
       if (lstatIdx === sdIdx && sdIdx >= 0) {
@@ -8752,6 +9031,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       msisdnColIdx: mIdx,
       orderCountColIdx: ocIdx,
       tsOrderColIdx: tsIdx,
+      lifetimeServedColIdx: lservIdx,
       statusDetailsColIdx: sdIdx,
       leadSourceColIdx: lsrcIdx,
       leadStatusColIdx: lstatIdx,
@@ -8770,6 +9050,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     msisdnColIdx = s.msisdnColIdx;
     orderCountColIdx = s.orderCountColIdx;
     tsOrderColIdx = s.tsOrderColIdx;
+    lifetimeServedColIdx = s.lifetimeServedColIdx;
     statusDetailsColIdx = s.statusDetailsColIdx;
     leadSourceColIdx = s.leadSourceColIdx;
     leadStatusColIdx = s.leadStatusColIdx;
@@ -8777,12 +9058,14 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
 
     orderCountHeader = orderCountColIdx >= 0 && role !== 'ordered' ? headers[orderCountColIdx] : undefined;
     tsOrderHeader = tsOrderColIdx >= 0 ? headers[tsOrderColIdx] : undefined;
+    lifetimeServedHeader = lifetimeServedColIdx >= 0 ? headers[lifetimeServedColIdx] : undefined;
     statusDetailsHeader = statusDetailsColIdx >= 0 ? headers[statusDetailsColIdx] : undefined;
     leadSourceHeader = leadSourceColIdx >= 0 ? headers[leadSourceColIdx] : undefined;
 
     detectedColumns.length = 0;
     if (orderCountColIdx >= 0 && role !== 'ordered') detectedColumns.push(headers[orderCountColIdx]);
     if (tsOrderColIdx >= 0) detectedColumns.push(headers[tsOrderColIdx]);
+    if (lifetimeServedColIdx >= 0) detectedColumns.push(headers[lifetimeServedColIdx]);
     if (statusDetailsColIdx >= 0) detectedColumns.push(headers[statusDetailsColIdx]);
     if (leadSourceColIdx >= 0) detectedColumns.push(headers[leadSourceColIdx]);
     if (leadStatusColIdx >= 0 && leadStatusColIdx !== leadSourceColIdx) {
@@ -8857,6 +9140,30 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       tsOrderNonNullCount++;
       if (numKey !== null) tsOrderNums.set(numKey, (tsOrderNums.get(numKey) ?? 0) + 1);
       else if (strKey !== null) tsOrderStrs.set(strKey, (tsOrderStrs.get(strKey) ?? 0) + 1);
+    }
+
+    if (lifetimeServedColIdx >= 0) {
+      const n = getNumCell
+        ? getNumCell(lifetimeServedColIdx)
+        : parseNullableNumber(getCell(lifetimeServedColIdx));
+      if (n !== null) {
+        if (numKey !== null) {
+          lifetimeServedNums.set(numKey, (lifetimeServedNums.get(numKey) ?? 0) + n);
+        } else if (strKey !== null) {
+          lifetimeServedStrs.set(strKey, (lifetimeServedStrs.get(strKey) ?? 0) + n);
+          if (tail10NumKey !== null && !lifetimeServedNums.has(tail10NumKey)) {
+            lifetimeServedNums.set(tail10NumKey, n);
+          }
+        }
+        if (
+          numKey !== null &&
+          tail10NumKey !== null &&
+          tail10NumKey !== numKey &&
+          !lifetimeServedNums.has(tail10NumKey)
+        ) {
+          lifetimeServedNums.set(tail10NumKey, n);
+        }
+      }
     }
 
     if (statusDetailsColIdx >= 0) {
@@ -9109,6 +9416,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
         if (role === 'mainCohort') {
           if (schema.orderCountColIdx >= 0) score += 10;
           if (schema.tsOrderColIdx >= 0) score += 10;
+          if (schema.lifetimeServedColIdx >= 0) score += 8;
           if (schema.statusDetailsColIdx >= 0) score += 5;
         } else if (role === 'allCityCold') {
           if (schema.leadSourceColIdx >= 0) score += 10;
@@ -9178,6 +9486,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       msisdnColIdx = sSchema.msisdnColIdx;
       orderCountColIdx = sSchema.orderCountColIdx;
       tsOrderColIdx = sSchema.tsOrderColIdx;
+      lifetimeServedColIdx = sSchema.lifetimeServedColIdx;
       statusDetailsColIdx = sSchema.statusDetailsColIdx;
       leadSourceColIdx = sSchema.leadSourceColIdx;
       leadStatusColIdx = sSchema.leadStatusColIdx;
@@ -9189,6 +9498,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
         }
         if (!tsOrderHeader && tsOrderColIdx >= 0) {
           tsOrderHeader = sSchema.headers[tsOrderColIdx];
+        }
+        if (!lifetimeServedHeader && lifetimeServedColIdx >= 0) {
+          lifetimeServedHeader = sSchema.headers[lifetimeServedColIdx];
         }
         if (!statusDetailsHeader && statusDetailsColIdx >= 0) {
           statusDetailsHeader = sSchema.headers[statusDetailsColIdx];
@@ -9253,6 +9565,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     msisdnColIdx = primary.schema.msisdnColIdx;
     orderCountColIdx = orderCountHeader ? primary.schema.orderCountColIdx >= 0 ? primary.schema.orderCountColIdx : 0 : -1;
     tsOrderColIdx = tsOrderHeader ? primary.schema.tsOrderColIdx >= 0 ? primary.schema.tsOrderColIdx : 0 : -1;
+    lifetimeServedColIdx = lifetimeServedHeader ? primary.schema.lifetimeServedColIdx >= 0 ? primary.schema.lifetimeServedColIdx : 0 : -1;
     statusDetailsColIdx = statusDetailsHeader ? primary.schema.statusDetailsColIdx >= 0 ? primary.schema.statusDetailsColIdx : 0 : -1;
     leadSourceColIdx = leadSourceHeader ? primary.schema.leadSourceColIdx >= 0 ? primary.schema.leadSourceColIdx : 0 : -1;
   }
@@ -9275,6 +9588,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     hasTsOrderCol: tsOrderColIdx >= 0 || tsOrderNums.size > 0 || tsOrderStrs.size > 0 || role === 'ordered',
     tsOrderNums,
     tsOrderStrs,
+    hasLifetimeServedCol: lifetimeServedColIdx >= 0 || lifetimeServedNums.size > 0 || lifetimeServedStrs.size > 0,
+    lifetimeServedNums,
+    lifetimeServedStrs,
     hasStatusDetailsCol: statusDetailsColIdx >= 0 || statusDetailsNums.size > 0 || statusDetailsStrs.size > 0,
     statusDetailsNums,
     statusDetailsStrs,
@@ -9290,6 +9606,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     leadStatusCounts,
     orderCountHeader,
     tsOrderHeader,
+    lifetimeServedHeader,
     statusDetailsHeader,
     leadSourceHeader,
     orderCountNonNullCount,
@@ -9423,7 +9740,6 @@ async function exportCustomerMapping(
       const notRequiredNow = store.notRequiredNow[idx];
       const disconnectedCall = store.disconnectedCall[idx];
       const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
-      const customerLevel = computeCustomerLevel(dialed, ans);
       const notReqRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
       const discRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
       const leadConvRatio = computeLeadConversionRatio(
@@ -9450,7 +9766,10 @@ async function exportCustomerMapping(
         store.night[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
         ansRatio + ',' +
-        escapeCsvCell(customerLevel) + ',' +
+        escapeCsvCell(store.lastDialDateArr[idx] ?? '—') + ',' +
+        escapeCsvCell(store.lastTalkingDateArr[idx] ?? '—') + ',' +
+        store.foundMonthCountArr[idx] + ',' +
+        escapeCsvCell(joined.customerLevel) + ',' +
         escapeCsvCell(computeFinalCallStatus(store, idx)) + ',' +
         escapeCsvCell(joined.orderCount) + ',' +
         escapeCsvCell(joined.tsOrder) + ',' +
@@ -9562,7 +9881,6 @@ async function exportCustomerMapping(
     const notRequiredNow = store.notRequiredNow[idx];
     const disconnectedCall = store.disconnectedCall[idx];
     const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
-    const customerLevel = computeCustomerLevel(dialed, ans);
     const notRequiredNowRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
     const disconnectedCallRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
     const leadConversionRatio = computeLeadConversionRatio(
@@ -9592,22 +9910,25 @@ async function exportCustomerMapping(
       FastXlsxWriter.cellNumber(13, r, store.night[idx], intStyle) +
       FastXlsxWriter.cellString(14, r, computeTimePeriodSummary(store, idx), textStyle) +
       FastXlsxWriter.cellNumber(15, r, ansRatio, ratioStyle) +
-      FastXlsxWriter.cellString(16, r, customerLevel, textStyle) +
-      FastXlsxWriter.cellString(17, r, computeFinalCallStatus(store, idx), textStyle) +
-      writeNullableNumOrEmpty(18, r, joined.orderCount) +
-      writeNullableNumOrEmpty(19, r, joined.tsOrder) +
-      FastXlsxWriter.cellNumber(20, r, leadConversionRatio, ratioStyle) +
+      FastXlsxWriter.cellString(16, r, store.lastDialDateArr[idx] ?? '—', textStyle) +
+      FastXlsxWriter.cellString(17, r, store.lastTalkingDateArr[idx] ?? '—', textStyle) +
+      FastXlsxWriter.cellNumber(18, r, store.foundMonthCountArr[idx], intStyle) +
+      FastXlsxWriter.cellString(19, r, joined.customerLevel, textStyle) +
+      FastXlsxWriter.cellString(20, r, computeFinalCallStatus(store, idx), textStyle) +
+      writeNullableNumOrEmpty(21, r, joined.orderCount) +
+      writeNullableNumOrEmpty(22, r, joined.tsOrder) +
+      FastXlsxWriter.cellNumber(23, r, leadConversionRatio, ratioStyle) +
       (joined.customerStatusDetails
-        ? FastXlsxWriter.cellString(21, r, joined.customerStatusDetails, textStyle)
+        ? FastXlsxWriter.cellString(24, r, joined.customerStatusDetails, textStyle)
         : '') +
-      (joined.category ? FastXlsxWriter.cellString(22, r, joined.category, textStyle) : '') +
-      FastXlsxWriter.cellNumber(23, r, notRequiredNow, intStyle) +
-      FastXlsxWriter.cellNumber(24, r, disconnectedCall, intStyle) +
-      FastXlsxWriter.cellNumber(25, r, notRequiredNowRatio, ratioStyle) +
-      FastXlsxWriter.cellNumber(26, r, disconnectedCallRatio, ratioStyle) +
-      FastXlsxWriter.cellString(27, r, joined.finalDndStatus, textStyle) +
+      (joined.category ? FastXlsxWriter.cellString(25, r, joined.category, textStyle) : '') +
+      FastXlsxWriter.cellNumber(26, r, notRequiredNow, intStyle) +
+      FastXlsxWriter.cellNumber(27, r, disconnectedCall, intStyle) +
+      FastXlsxWriter.cellNumber(28, r, notRequiredNowRatio, ratioStyle) +
+      FastXlsxWriter.cellNumber(29, r, disconnectedCallRatio, ratioStyle) +
+      FastXlsxWriter.cellString(30, r, joined.finalDndStatus, textStyle) +
       (joined.finalLeadMapping
-        ? FastXlsxWriter.cellString(28, r, joined.finalLeadMapping, textStyle)
+        ? FastXlsxWriter.cellString(31, r, joined.finalLeadMapping, textStyle)
         : '');
 
     writer.appendRawRow(rowXml);
@@ -10036,10 +10357,13 @@ self.onmessage = async (e: MessageEvent) => {
         if (!b) break;
         const chunkCount = msg.count as number;
         if (chunkCount <= 0) break;
+        const fileIdx = typeof msg.fileIndex === 'number' ? msg.fileIndex : -1;
         const mNums = new Float64Array(msg.msisdnNumsBuf as ArrayBuffer);
         const packed = new Uint32Array(msg.packedBuf as ArrayBuffer);
         const overflowIndices = (msg.overflowIndices as number[]) ?? [];
         const overflowStrs = (msg.overflowStrs as string[]) ?? [];
+        const dialDates = msg.dialDatesBuf ? new Float64Array(msg.dialDatesBuf as ArrayBuffer) : null;
+        const talkingDates = msg.talkingDatesBuf ? new Float64Array(msg.talkingDatesBuf as ArrayBuffer) : null;
         let ovPtr = 0;
 
         for (let i = 0; i < chunkCount; i++) {
@@ -10053,6 +10377,22 @@ self.onmessage = async (e: MessageEvent) => {
               key = overflowStrs[ovPtr++];
             }
             slot = ensureStringBucketSlot(b, key);
+          }
+          if (fileIdx >= 0) {
+            if (!b.fileSets[slot]) b.fileSets[slot] = new Set<number>();
+            b.fileSets[slot]!.add(fileIdx);
+          }
+          if (dialDates) {
+            const dMs = dialDates[i];
+            if (Number.isFinite(dMs) && dMs > b.maxDialDateMs[slot]) {
+              b.maxDialDateMs[slot] = dMs;
+            }
+          }
+          if (talkingDates) {
+            const tMs = talkingDates[i];
+            if (Number.isFinite(tMs) && tMs > b.maxTalkingDateMs[slot]) {
+              b.maxTalkingDateMs[slot] = tMs;
+            }
           }
           const off = i * 18;
           b.dialed[slot] += packed[off];
@@ -10107,6 +10447,8 @@ self.onmessage = async (e: MessageEvent) => {
           neverCallAgain: new Uint32Array(msg.neverCallAgainBuf),
           outOfArea: new Uint32Array(msg.outOfAreaBuf),
           notTargetedCustomer: new Uint32Array(msg.notTargetedCustomerBuf),
+          maxDateMs: msg.maxDateMsBuf ? new Float64Array(msg.maxDateMsBuf) : new Float64Array(msg.count),
+          monthBitmask: msg.monthBitmaskBuf ? new Uint32Array(msg.monthBitmaskBuf) : new Uint32Array(msg.count),
         });
         break;
       }
@@ -10142,6 +10484,7 @@ self.onmessage = async (e: MessageEvent) => {
         const {
           taskId,
           fileId,
+          fileIndex,
           file,
           cachedMeta,
           unifiedHeaders,
@@ -10154,6 +10497,7 @@ self.onmessage = async (e: MessageEvent) => {
         } = msg as {
           taskId: number;
           fileId: string;
+          fileIndex?: number;
           file: File;
           cachedMeta?: CachedCombinerFileIndex;
           unifiedHeaders: string[];
@@ -10175,6 +10519,7 @@ self.onmessage = async (e: MessageEvent) => {
           const buckets = createMutableCustomerBuckets(32_768);
           const rowsProcessed = await accumulateCustomerMappingSingleFile({
             fileId,
+            fileIndex,
             file,
             cachedMeta,
             unifiedHeaders,
@@ -10201,6 +10546,8 @@ self.onmessage = async (e: MessageEvent) => {
 
           const c = buckets.count;
           const trimmedMsisdnNums = buckets.msisdnNums.slice(0, c);
+          const trimmedDialDates = buckets.maxDialDateMs.slice(0, c);
+          const trimmedTalkingDates = buckets.maxTalkingDateMs.slice(0, c);
           const overflowIndices: number[] = [];
           const overflowStrs: string[] = [];
           for (let i = 0; i < c; i++) {
@@ -10244,8 +10591,10 @@ self.onmessage = async (e: MessageEvent) => {
               overflowIndices,
               overflowStrs,
               packedBuf: packed.buffer,
+              dialDatesBuf: trimmedDialDates.buffer,
+              talkingDatesBuf: trimmedTalkingDates.buffer,
             },
-            [trimmedMsisdnNums.buffer, packed.buffer]
+            [trimmedMsisdnNums.buffer, packed.buffer, trimmedDialDates.buffer, trimmedTalkingDates.buffer]
           );
         } catch (err) {
           lastExcelCombinerCache = null;

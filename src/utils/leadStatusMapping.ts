@@ -75,18 +75,31 @@ export function computeCategory(
   return '';
 }
 
-export type CustomerLevelLabel =
+export type BaseAnswerRatioTier =
   | 'Ultra Active'
-  | 'High Connect'
-  | 'Steady Connect'
-  | 'Low Connect'
-  | 'Dormant / Cold'
+  | 'High Connected'
+  | 'Steady Connected'
+  | 'Low Connected'
+  | 'Poor Connected'
   | 'No Answer';
 
-export function computeCustomerLevel(
+export function isZeroServeColdCohort(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const norm = raw.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  return (
+    norm === 'zero serve cold' ||
+    norm === 'zero served cold' ||
+    norm === '0 serve cold' ||
+    norm === '0 served cold' ||
+    norm === '0 serve' ||
+    norm === 'zero serve'
+  );
+}
+
+export function computeBaseAnswerRatioTier(
   dialed: number | null | undefined,
   ans: number | null | undefined
-): CustomerLevelLabel {
+): BaseAnswerRatioTier {
   if (
     dialed === null ||
     dialed === undefined ||
@@ -101,10 +114,41 @@ export function computeCustomerLevel(
   const safeAns = Math.max(0, ans);
   const scaled = safeAns * 100;
   if (scaled >= 80 * dialed) return 'Ultra Active';
-  if (scaled >= 60 * dialed) return 'High Connect';
-  if (scaled >= 40 * dialed) return 'Steady Connect';
-  if (scaled >= 20 * dialed) return 'Low Connect';
-  return 'Dormant / Cold';
+  if (scaled >= 60 * dialed) return 'High Connected';
+  if (scaled >= 40 * dialed) return 'Steady Connected';
+  if (scaled >= 20 * dialed) return 'Low Connected';
+  return 'Poor Connected';
+}
+
+export function computeCustomerLevel(
+  dialed: number | null | undefined,
+  ans: number | null | undefined,
+  opts?: {
+    lifetimeServed?: number | null;
+    isZeroServeCold?: boolean;
+    leadSourceLabel?: string | null;
+  }
+): string {
+  const baseTier = computeBaseAnswerRatioTier(dialed, ans);
+  if (baseTier === 'No Answer') return 'No Answer';
+
+  const lifetimeServed = opts?.lifetimeServed;
+  const hasPositiveServed =
+    lifetimeServed !== null &&
+    lifetimeServed !== undefined &&
+    Number.isFinite(lifetimeServed) &&
+    lifetimeServed > 0;
+
+  if (hasPositiveServed || opts?.isZeroServeCold) {
+    return `${baseTier} Regular`;
+  }
+
+  const leadLabel = (opts?.leadSourceLabel ?? '').trim();
+  if (leadLabel) {
+    return `${baseTier} ${leadLabel}`;
+  }
+
+  return baseTier;
 }
 
 export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {

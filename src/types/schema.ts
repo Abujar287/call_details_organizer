@@ -187,6 +187,9 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Night (9PM-11PM)',
   'Time_Period',
   'Ans_Ratio',
+  'Last Dial Date',
+  'Last Talking Date',
+  'Found Month Count',
   'Customer Level',
   'Final Call Status',
   'Order_Count',
@@ -219,7 +222,11 @@ export interface CustomerMappingRow {
   night: number;
   timePeriod: string;
   ansRatio: number;
+  lastDialDate: string;
+  lastTalkingDate: string;
+  foundMonthCount: number;
   customerLevel: string;
+  lifetimeServed?: number | null;
   finalCallStatus: string;
   orderCount: string;
   tsOrder: string;
@@ -249,6 +256,7 @@ export interface OrderedCustomerRefMeta {
   uniqueLeadStatuses?: number;
   orderCountHeader?: string;
   tsOrderHeader?: string;
+  lifetimeServedHeader?: string;
   statusDetailsHeader?: string;
   leadSourceHeader?: string;
   orderCountNonNullCount?: number;

@@ -137,6 +137,9 @@ export type CustomerMappingSortField =
   | 'dialed'
   | 'ans'
   | 'ansRatio'
+  | 'lastDialDate'
+  | 'lastTalkingDate'
+  | 'foundMonthCount'
   | 'customerLevel'
   | 'finalCallStatus'
   | 'orderCount'
@@ -2715,6 +2718,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           Dialed: 'dialed',
                           Ans: 'ans',
                           Ans_Ratio: 'ansRatio',
+                          'Last Dial Date': 'lastDialDate',
+                          'Last Talking Date': 'lastTalkingDate',
+                          'Found Month Count': 'foundMonthCount',
                           'Customer Level': 'customerLevel',
                           'Final Call Status': 'finalCallStatus',
                           Order_Count: 'orderCount',
@@ -2729,6 +2735,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         const isNumeric =
                           header !== 'MSISDN' &&
                           header !== 'Time_Period' &&
+                          header !== 'Last Dial Date' &&
+                          header !== 'Last Talking Date' &&
                           header !== 'Customer Level' &&
                           header !== 'Final Call Status' &&
                           header !== 'Customer_Status_Details' &&
@@ -2836,23 +2844,36 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           >
                             {row.ansRatio.toFixed(4)}
                           </td>
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
+                            {row.lastDialDate}
+                          </td>
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
+                            {row.lastTalkingDate}
+                          </td>
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono tabular-nums text-right text-[#334155]">
+                            {row.foundMonthCount.toLocaleString()}
+                          </td>
                           <td
                             title={
                               row.dialed > 0
-                                ? `Answer Ratio: ${(row.ansRatio * 100).toFixed(2)}% (${row.ans}/${row.dialed})${row.dialed < 5 ? ' · Low sample' : ''}`
+                                ? `Answer Ratio: ${(row.ansRatio * 100).toFixed(2)}% (${row.ans}/${row.dialed})${
+                                    row.lifetimeServed !== null && row.lifetimeServed !== undefined
+                                      ? ` · Lifetime Served: ${row.lifetimeServed.toLocaleString()}`
+                                      : ''
+                                  }${row.dialed < 5 ? ' · Low sample' : ''}`
                                 : 'No calls dialed (denominator 0)'
                             }
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap ${
-                              row.customerLevel === 'Ultra Active'
+                              row.customerLevel.startsWith('Ultra Active')
                                 ? 'bg-[#f0fdf4] text-[#15803d]'
-                                : row.customerLevel === 'High Connect'
+                                : row.customerLevel.startsWith('High Connected')
                                   ? 'bg-[#ecfdf5] text-[#047857]'
-                                  : row.customerLevel === 'Steady Connect'
+                                  : row.customerLevel.startsWith('Steady Connected')
                                     ? 'bg-[#f0f9ff] text-[#0369a1]'
-                                    : row.customerLevel === 'Low Connect'
+                                    : row.customerLevel.startsWith('Low Connected')
                                       ? 'bg-[#fffbeb] text-[#b45309]'
-                                      : row.customerLevel === 'Dormant / Cold'
-                                        ? 'bg-[#f8fafc] text-[#475569]'
+                                      : row.customerLevel.startsWith('Poor Connected')
+                                        ? 'bg-[#fef2f2] text-[#b91c1c]'
                                         : 'text-[#94a3b8]'
                             }`}
                           >

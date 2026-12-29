@@ -652,10 +652,13 @@ export async function runPooledCustomerMapping(params: {
       error?: string;
       rowsProcessed?: number;
       count?: number;
+      fileIndex?: number;
       msisdnNumsBuf?: ArrayBuffer;
       overflowIndices?: number[];
       overflowStrs?: string[];
       packedBuf?: ArrayBuffer;
+      dialDatesBuf?: ArrayBuffer;
+      talkingDatesBuf?: ArrayBuffer;
     }
 
     const pending = new Map<
@@ -746,6 +749,7 @@ export async function runPooledCustomerMapping(params: {
             type: 'POOL_CUSTOMER_MAP_FILE',
             taskId,
             fileId: task.item.id,
+            fileIndex: task.fileIdx,
             file: task.item.file,
             cachedMeta: task.cachedMeta,
             unifiedHeaders,
@@ -773,16 +777,22 @@ export async function runPooledCustomerMapping(params: {
 
         // Immediately forward zero-copy Float64 + Uint32 buffers to primaryWorker background reducer
         if (localCount > 0 && res.msisdnNumsBuf && res.packedBuf) {
+          const transferList: Transferable[] = [res.msisdnNumsBuf, res.packedBuf];
+          if (res.dialDatesBuf) transferList.push(res.dialDatesBuf);
+          if (res.talkingDatesBuf) transferList.push(res.talkingDatesBuf);
           primaryWorker.postMessage(
             {
               type: 'MERGE_CUSTOMER_MAP_CHUNK',
               count: localCount,
+              fileIndex: task.fileIdx,
               msisdnNumsBuf: res.msisdnNumsBuf,
               overflowIndices: res.overflowIndices ?? [],
               overflowStrs: res.overflowStrs ?? [],
               packedBuf: res.packedBuf,
+              dialDatesBuf: res.dialDatesBuf,
+              talkingDatesBuf: res.talkingDatesBuf,
             },
-            [res.msisdnNumsBuf, res.packedBuf]
+            transferList
           );
         }
 
