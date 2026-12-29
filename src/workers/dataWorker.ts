@@ -6153,9 +6153,6 @@ function resolveJoinedFieldsForRow(
       customerStatusDetails = mcLeadSource;
     } else if (coldLeadSource) {
       customerStatusDetails = coldLeadSource;
-    } else if (ordRef && ordRef.hasStatusDetailsCol) {
-      const s = lookupRefString(ordRef, ordRef.statusDetailsNums, ordRef.statusDetailsStrs, keys);
-      customerStatusDetails = s || 'Created=0';
     } else {
       customerStatusDetails = 'Created=0';
     }
@@ -6189,6 +6186,9 @@ function resolveJoinedFieldsForRow(
   let finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' = 'notFound';
   if (mcStatusDetails) {
     finalLeadMapping = mcStatusDetails;
+    finalLeadSourceOrigin = 'mainCohort';
+  } else if (mcLeadSource) {
+    finalLeadMapping = mcLeadSource;
     finalLeadSourceOrigin = 'mainCohort';
   } else if (coldLeadSource) {
     finalLeadMapping = normalizeFinalLeadSource(coldLeadSource);
@@ -6422,9 +6422,6 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         customerStatusDetails = mcLeadSource;
       } else if (coldLeadSource) {
         customerStatusDetails = coldLeadSource;
-      } else if (ordRef && ordRef.hasStatusDetailsCol) {
-        const s = lookupRefString(ordRef, ordRef.statusDetailsNums, ordRef.statusDetailsStrs, keys);
-        customerStatusDetails = s || 'Created=0';
       } else {
         customerStatusDetails = 'Created=0';
       }
@@ -6469,6 +6466,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     if (mcStatusDetails) {
       origArr[i] = 1;
       lmArr[i] = internJoined(mcStatusDetails);
+      leadSourceCounts.mainCohort++;
+    } else if (mcLeadSource) {
+      origArr[i] = 1;
+      lmArr[i] = internJoined(mcLeadSource);
       leadSourceCounts.mainCohort++;
     } else if (coldLeadSource) {
       origArr[i] = 0;
@@ -7842,7 +7843,7 @@ async function accumulateCustomerMappingSingleFile(params: {
           hasDt = hasNonWhitespaceBytes(bytes, dtS, dtE);
           if (hasDt) {
             buckets.dialed[slot]++;
-            rowTsMs = extractTimestampMsFromBytes(utf8Decoder, bytes, dtS, dtE, dtHint, expMonthKey);
+            rowTsMs = extractTimestampMsFromBytes(bytes, dtS, dtE, dtHint, expMonthKey);
             if (rowTsMs !== null && Number.isFinite(rowTsMs) && rowTsMs > buckets.maxDialDateMs[slot]) {
               buckets.maxDialDateMs[slot] = rowTsMs;
             }
