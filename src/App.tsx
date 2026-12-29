@@ -29,10 +29,21 @@ import {
   ExportFormat,
   OrderedCustomerRefMeta,
   ParseProgress,
+  ReferenceFilesMetaMap,
   RowOverrideMap,
+  UniqueLeadStatusItem,
   UniqueWrapupItem,
   WrapupMapping,
 } from './types/schema';
+import {
+  type ExtraFolderPathsMap,
+  type LeadStatusMapping,
+  type ReferenceFileRole,
+  classifyReferenceFileRole,
+  pickThreeReferenceFilesFromList,
+  resolveLeadStatusGroup,
+} from './utils/leadStatusMapping';
+import { purgeLegacyStoredData } from './utils/orderedCustomerStorage';
 import type { SingleErrorPreviewRow } from './components/ErrorRowsPreviewModal';
 import {
   formatBytes,
@@ -63,6 +74,11 @@ const UploadCompleteModal = lazy(() =>
 const WrapupMappingModal = lazy(() =>
   import('./components/WrapupMappingModal').then((m) => ({ default: m.WrapupMappingModal }))
 );
+const LeadStatusMappingModal = lazy(() =>
+  import('./components/LeadStatusMappingModal').then((m) => ({
+    default: m.LeadStatusMappingModal,
+  }))
+);
 const ErrorRowsPreviewModal = lazy(() =>
   import('./components/ErrorRowsPreviewModal').then((m) => ({ default: m.ErrorRowsPreviewModal }))
 );
@@ -75,13 +91,7 @@ function triggerDownloadLazy(blob: Blob, fileName: string) {
   void saveFileModulePromise.then((m) => m.triggerBlobDownload(blob, fileName));
 }
 
-let orderedStoragePromise: Promise<typeof import('./utils/orderedCustomerStorage')> | null = null;
-function loadOrderedStorage() {
-  if (!orderedStoragePromise) {
-    orderedStoragePromise = import('./utils/orderedCustomerStorage');
-  }
-  return orderedStoragePromise;
-}
+// Lazy-loaded combiner pool (loaded on demand when user interacts with files)
 
 let combinerPoolModulePromise: Promise<typeof import('./utils/combinerPool')> | null = null;
 function loadCombinerPool() {
@@ -228,12 +238,16 @@ export default function App() {
     sortBy: CustomerMappingSortField;
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
+    categoryFilter?: string;
+    leadSourceFilter?: string;
   }>({
     count: 50,
     search: '',
-    sortBy: 'msisdn',
+    sortBy: 'finalLeadMapping',
     sortDir: 'asc',
     sheetIndex: 0,
+    categoryFilter: 'all',
+    leadSourceFilter: 'all',
   });
   const [customerMappingStats, setCustomerMappingStats] =
     useState<CustomerMappingSummaryStats | null>(null);
@@ -253,6 +267,53 @@ export default function App() {
     useState<OrderedCustomerRefMeta | null>(null);
   const [isLoadingOrderedCustomer, setIsLoadingOrderedCustomer] = useState(false);
   const [orderedCustomerError, setOrderedCustomerError] = useState<string | null>(null);
+
+  // 3-File Reference Pipeline + Lead_Status Mapping
+  const [referenceFiles, setReferenceFiles] = useState<ReferenceFilesMetaMap>({
+    ordered: null,
+    mainCohort: null,
+    allCityCold: null,
+  });
+  const [referenceLoading, setReferenceLoading] = useState<Record<ReferenceFileRole, boolean>>({
+    ordered: false,
+    mainCohort: false,
+    allCityCold: false,
+  });
+  const [referenceProgress, setReferenceProgress] = useState<
+    Record<ReferenceFileRole, { percent: number; rowsLoaded: number } | null>
+  >({
+    ordered: null,
+    mainCohort: null,
+    allCityCold: null,
+  });
+  const [referenceErrors, setReferenceErrors] = useState<Record<ReferenceFileRole, string | null>>({
+    ordered: null,
+    mainCohort: null,
+    allCityCold: null,
+  });
+  const [allCityColdFixed, setAllCityColdFixed] = useState<boolean>(true);
+  const [extraFolderName, setExtraFolderName] = useState<string | null>(null);
+  const [extraFolderPaths, setExtraFolderPaths] = useState<ExtraFolderPathsMap>({});
+  const allCityColdFixedRef = useRef(allCityColdFixed);
+  allCityColdFixedRef.current = allCityColdFixed;
+  const referenceFilesRef = useRef(referenceFiles);
+  referenceFilesRef.current = referenceFiles;
+
+  const [uniqueLeadStatuses, setUniqueLeadStatuses] = useState<UniqueLeadStatusItem[]>([]);
+  const [customLeadStatusMap, setCustomLeadStatusMap] = useState<LeadStatusMapping>({});
+  const customLeadStatusMapRef = useRef(customLeadStatusMap);
+  customLeadStatusMapRef.current = customLeadStatusMap;
+  const [showLeadStatusModal, setShowLeadStatusModal] = useState(false);
+
+  const unmatchedLeadStatusCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < uniqueLeadStatuses.length; i++) {
+      if (resolveLeadStatusGroup(uniqueLeadStatuses[i].value, customLeadStatusMap).group === null) {
+        count++;
+      }
+    }
+    return count;
+  }, [uniqueLeadStatuses, customLeadStatusMap]);
 
   // Wrap-up Description unique values & mapping state
   const [singleWrapupMap, setSingleWrapupMap] = useState<WrapupMapping>({});
@@ -647,6 +708,8 @@ export default function App() {
             sortBy: qState.sortBy,
             sortDir: qState.sortDir,
             sheetIndex: qState.sheetIndex ?? 0,
+            categoryFilter: qState.categoryFilter ?? 'all',
+            leadSourceFilter: qState.leadSourceFilter ?? 'all',
           });
           break;
         }
@@ -680,10 +743,28 @@ export default function App() {
           );
           break;
         }
-        case 'ORDERED_CUSTOMER_READY': {
-          setOrderedCustomerRef(msg.refMeta ?? null);
-          setIsLoadingOrderedCustomer(false);
-          setOrderedCustomerError(null);
+        case 'REFERENCE_FILE_PROGRESS': {
+          const role = msg.role as ReferenceFileRole;
+          setReferenceProgress((prev) => ({
+            ...prev,
+            [role]: { percent: msg.percent ?? 0, rowsLoaded: msg.rowsLoaded ?? 0 },
+          }));
+          break;
+        }
+        case 'REFERENCE_FILE_READY': {
+          const role = msg.role as ReferenceFileRole;
+          setReferenceFiles((prev) => ({ ...prev, [role]: msg.refMeta ?? null }));
+          setReferenceLoading((prev) => ({ ...prev, [role]: false }));
+          setReferenceProgress((prev) => ({ ...prev, [role]: null }));
+          setReferenceErrors((prev) => ({ ...prev, [role]: null }));
+          if (role === 'ordered') {
+            setOrderedCustomerRef(msg.refMeta ?? null);
+            setIsLoadingOrderedCustomer(false);
+            setOrderedCustomerError(null);
+          }
+          if (Array.isArray(msg.uniqueLeadStatuses)) {
+            setUniqueLeadStatuses(msg.uniqueLeadStatuses);
+          }
           if (msg.stats) {
             setCustomerMappingStats(msg.stats);
             const qState = customerMappingQueryRef.current;
@@ -698,35 +779,104 @@ export default function App() {
               sortBy: qState.sortBy,
               sortDir: qState.sortDir,
               sheetIndex: qState.sheetIndex ?? 0,
+              categoryFilter: qState.categoryFilter ?? 'all',
+              leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
           }
           if (msg.refMeta) {
+            const label =
+              role === 'allCityCold'
+                ? 'All City Cold'
+                : role === 'mainCohort'
+                  ? 'Main Cohort'
+                  : 'Ordered Customer';
             showToast(
-              `Loaded ${msg.refMeta.fileName} (${msg.refMeta.uniqueMsisdns.toLocaleString()} MSISDNs for Left Join)`
+              `Loaded ${label}: ${msg.refMeta.fileName} (${msg.refMeta.uniqueMsisdns.toLocaleString()} MSISDNs)`
             );
           }
+          break;
+        }
+        case 'REFERENCE_FILE_CLEARED': {
+          const role = msg.role as ReferenceFileRole;
+          setReferenceFiles((prev) => ({ ...prev, [role]: null }));
+          setReferenceLoading((prev) => ({ ...prev, [role]: false }));
+          setReferenceProgress((prev) => ({ ...prev, [role]: null }));
+          setReferenceErrors((prev) => ({ ...prev, [role]: null }));
+          if (role === 'ordered') {
+            setOrderedCustomerRef(null);
+            setIsLoadingOrderedCustomer(false);
+            setOrderedCustomerError(null);
+          }
+          if (Array.isArray(msg.uniqueLeadStatuses)) {
+            setUniqueLeadStatuses(msg.uniqueLeadStatuses);
+          }
+          if (msg.stats) {
+            setCustomerMappingStats(msg.stats);
+            const qState = customerMappingQueryRef.current;
+            const reqId = ++customerMappingPageReqIdRef.current;
+            setIsLoadingCustomerMappingPage(true);
+            worker.postMessage({
+              type: 'GET_CUSTOMER_MAPPING_PAGE',
+              requestId: reqId,
+              start: 0,
+              count: qState.count,
+              search: qState.search,
+              sortBy: qState.sortBy,
+              sortDir: qState.sortDir,
+              sheetIndex: qState.sheetIndex ?? 0,
+              categoryFilter: qState.categoryFilter ?? 'all',
+              leadSourceFilter: qState.leadSourceFilter ?? 'all',
+            });
+          }
+          break;
+        }
+        case 'LEAD_STATUS_MAPPING_UPDATED': {
+          if (Array.isArray(msg.uniqueLeadStatuses)) {
+            setUniqueLeadStatuses(msg.uniqueLeadStatuses);
+          }
+          if (msg.stats) {
+            setCustomerMappingStats(msg.stats);
+            const qState = customerMappingQueryRef.current;
+            const reqId = ++customerMappingPageReqIdRef.current;
+            setIsLoadingCustomerMappingPage(true);
+            worker.postMessage({
+              type: 'GET_CUSTOMER_MAPPING_PAGE',
+              requestId: reqId,
+              start: 0,
+              count: qState.count,
+              search: qState.search,
+              sortBy: qState.sortBy,
+              sortDir: qState.sortDir,
+              sheetIndex: qState.sheetIndex ?? 0,
+              categoryFilter: qState.categoryFilter ?? 'all',
+              leadSourceFilter: qState.leadSourceFilter ?? 'all',
+            });
+          }
+          break;
+        }
+        case 'REFERENCE_FILE_ERROR': {
+          const role = msg.role as ReferenceFileRole;
+          const message = msg.message || 'Could not read reference file.';
+          setReferenceLoading((prev) => ({ ...prev, [role]: false }));
+          setReferenceProgress((prev) => ({ ...prev, [role]: null }));
+          setReferenceErrors((prev) => ({ ...prev, [role]: message }));
+          if (role === 'ordered') {
+            setIsLoadingOrderedCustomer(false);
+            setOrderedCustomerError(message);
+          }
+          showToast(message);
+          break;
+        }
+        case 'ORDERED_CUSTOMER_READY': {
+          setOrderedCustomerRef(msg.refMeta ?? null);
+          setIsLoadingOrderedCustomer(false);
+          setOrderedCustomerError(null);
           break;
         }
         case 'ORDERED_CUSTOMER_CLEARED': {
           setOrderedCustomerRef(null);
           setIsLoadingOrderedCustomer(false);
           setOrderedCustomerError(null);
-          if (msg.stats) {
-            setCustomerMappingStats(msg.stats);
-            const qState = customerMappingQueryRef.current;
-            const reqId = ++customerMappingPageReqIdRef.current;
-            setIsLoadingCustomerMappingPage(true);
-            worker.postMessage({
-              type: 'GET_CUSTOMER_MAPPING_PAGE',
-              requestId: reqId,
-              start: 0,
-              count: qState.count,
-              search: qState.search,
-              sortBy: qState.sortBy,
-              sortDir: qState.sortDir,
-              sheetIndex: qState.sheetIndex ?? 0,
-            });
-          }
           break;
         }
         case 'ERROR': {
@@ -747,6 +897,8 @@ export default function App() {
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
           setIsLoadingOrderedCustomer(false);
+          setReferenceLoading({ ordered: false, mainCohort: false, allCityCold: false });
+          setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
           setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
           if (activeTabRef.current === 'combiner') {
             setCombineError(message);
@@ -798,35 +950,10 @@ export default function App() {
     return worker;
   }, [showToast]);
 
-  // Restore saved Ordered Customer reference file when idle; only boot the worker if one exists
+  // Purge any legacy persisted data on startup; never auto-load or persist files
   useEffect(() => {
-    let cancelled = false;
-    const w = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    const restore = () => {
-      if (cancelled) return;
-      void loadOrderedStorage()
-        .then((s) => s.loadSavedOrderedCustomerFile())
-        .then((savedFile) => {
-          if (cancelled || !savedFile) return;
-          const worker = ensureWorker();
-          setIsLoadingOrderedCustomer(true);
-          worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file: savedFile });
-        });
-    };
-
-    const idleId =
-      typeof w.requestIdleCallback === 'function'
-        ? w.requestIdleCallback(restore, { timeout: 1000 })
-        : null;
-    const timerId = idleId === null ? window.setTimeout(restore, 0) : null;
-
+    purgeLegacyStoredData();
     return () => {
-      cancelled = true;
-      if (idleId !== null) w.cancelIdleCallback?.(idleId);
-      if (timerId !== null) window.clearTimeout(timerId);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
@@ -836,7 +963,7 @@ export default function App() {
         workerRef.current = null;
       }
     };
-  }, [ensureWorker]);
+  }, []);
 
   // Store latest columns/strategy/overrides so pagination requests stay fresh
   const columnsRef = useRef(columns);
@@ -1182,47 +1309,160 @@ export default function App() {
     setShowExportModal(true);
   }, []);
 
-  const handleLoadOrderedCustomerFile = useCallback(
-    (file: File) => {
+  const handleLoadReferenceFile = useCallback(
+    (role: ReferenceFileRole, file: File) => {
       const worker = ensureWorker();
-      setIsLoadingOrderedCustomer(true);
-      setOrderedCustomerError(null);
-      void loadOrderedStorage().then((s) => s.saveOrderedCustomerFile(file));
-      worker.postMessage({ type: 'LOAD_ORDERED_CUSTOMER_FILE', file });
+      setReferenceLoading((prev) => ({ ...prev, [role]: true }));
+      setReferenceProgress((prev) => ({ ...prev, [role]: { percent: 1, rowsLoaded: 0 } }));
+      setReferenceErrors((prev) => ({ ...prev, [role]: null }));
+      if (role === 'ordered') {
+        setIsLoadingOrderedCustomer(true);
+        setOrderedCustomerError(null);
+      }
+      if (Object.keys(customLeadStatusMapRef.current).length > 0) {
+        worker.postMessage({
+          type: 'SET_LEAD_STATUS_MAPPING',
+          mapping: customLeadStatusMapRef.current,
+        });
+      }
+      worker.postMessage({ type: 'LOAD_REFERENCE_FILE', role, file });
     },
     [ensureWorker]
   );
 
-  const handleClearOrderedCustomerFile = useCallback(() => {
-    void loadOrderedStorage().then((s) => s.clearSavedOrderedCustomerFile());
-    setOrderedCustomerError(null);
+  const handleClearReferenceFile = useCallback((role: ReferenceFileRole) => {
+    setReferenceErrors((prev) => ({ ...prev, [role]: null }));
+    setExtraFolderPaths((prev) => {
+      if (!(role in prev)) return prev;
+      const next = { ...prev };
+      delete next[role];
+      return next;
+    });
+    if (role === 'ordered') setOrderedCustomerError(null);
     if (!workerRef.current) {
-      setOrderedCustomerRef(null);
+      setReferenceFiles((prev) => ({ ...prev, [role]: null }));
+      if (role === 'ordered') setOrderedCustomerRef(null);
       return;
     }
-    workerRef.current.postMessage({ type: 'CLEAR_ORDERED_CUSTOMER_FILE' });
+    workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role });
   }, []);
+
+  const handleToggleAllCityColdFixed = useCallback(() => {
+    setAllCityColdFixed((prev) => {
+      const next = !prev;
+      showToast(
+        next
+          ? 'All City Cold.csv is now Fixed (kept across folder re-selections)'
+          : 'All City Cold.csv unlocked (folder selection can update it)'
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  const handleSelectReferenceFolder = useCallback(
+    (fileList: FileList | File[]) => {
+      const keepFixed =
+        allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
+      const picked = pickThreeReferenceFilesFromList(fileList, {
+        keepFixedAllCityCold: keepFixed,
+      });
+
+      if (picked.folderName) {
+        setExtraFolderName(picked.folderName);
+      }
+
+      const loadedNames: string[] = [];
+      const updatedPaths: ExtraFolderPathsMap = {};
+      if (picked.ordered) {
+        handleLoadReferenceFile('ordered', picked.ordered);
+        loadedNames.push(`Ordered: ${picked.ordered.name}`);
+        if (picked.matchedPaths.ordered) updatedPaths.ordered = picked.matchedPaths.ordered;
+      }
+      if (picked.mainCohort) {
+        handleLoadReferenceFile('mainCohort', picked.mainCohort);
+        loadedNames.push(`Main Cohort: ${picked.mainCohort.name}`);
+        if (picked.matchedPaths.mainCohort) updatedPaths.mainCohort = picked.matchedPaths.mainCohort;
+      }
+      if (picked.allCityCold) {
+        handleLoadReferenceFile('allCityCold', picked.allCityCold);
+        loadedNames.push(`All City Cold: ${picked.allCityCold.name}`);
+        if (picked.matchedPaths.allCityCold) {
+          updatedPaths.allCityCold = picked.matchedPaths.allCityCold;
+        }
+      }
+
+      if (Object.keys(updatedPaths).length > 0) {
+        setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
+      }
+
+      if (loadedNames.length > 0) {
+        const folderPrefix = picked.folderName ? `[${picked.folderName}] ` : '';
+        showToast(
+          `${folderPrefix}Auto-selected ${loadedNames.length} file(s): ${loadedNames.join(' · ')}`
+        );
+      } else if (keepFixed) {
+        showToast(
+          'No new Ordered Customer or Main Cohort file found (kept fixed All City Cold.csv).'
+        );
+      } else {
+        showToast(
+          'Could not find Ordered Customer, Main Cohort.xlsx, or All City Cold.csv in that folder.'
+        );
+      }
+    },
+    [handleLoadReferenceFile, showToast]
+  );
+
+  const handleApplyLeadStatusMapping = useCallback(
+    (nextCustomMap: LeadStatusMapping) => {
+      setCustomLeadStatusMap(nextCustomMap);
+      if (workerRef.current) {
+        workerRef.current.postMessage({
+          type: 'SET_LEAD_STATUS_MAPPING',
+          mapping: nextCustomMap,
+        });
+      }
+      showToast('Lead_Status mapping applied for this session');
+    },
+    [showToast]
+  );
+
+  const handleLoadOrderedCustomerFile = useCallback(
+    (file: File) => handleLoadReferenceFile('ordered', file),
+    [handleLoadReferenceFile]
+  );
+
+  const handleClearOrderedCustomerFile = useCallback(
+    () => handleClearReferenceFile('ordered'),
+    [handleClearReferenceFile]
+  );
 
   // Combined Organized File handlers
   const handleAddCombinerFiles = useCallback(
     (fileList: FileList | File[]) => {
-      const incoming = Array.from(fileList).filter((file) =>
-        /\.(xlsx|xls|csv)$/i.test(file.name)
+      const incoming = Array.from(fileList).filter(
+        (file) => !file.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(file.name)
       );
       if (incoming.length === 0) {
         setCombineError('Please select .xlsx, .xls, or .csv files.');
         return;
       }
 
-      const isOrderedRefFile = (name: string) =>
-        /(?:^|[^a-z0-9])(ts[_\s-]*ordered|ordered[_\s-]*customer)/i.test(name);
-
-      const orderedCandidates = incoming.filter((f) => isOrderedRefFile(f.name));
-      const regularFiles = incoming.filter((f) => !isOrderedRefFile(f.name));
-
-      if (orderedCandidates.length > 0) {
-        const latestOrderedFile = orderedCandidates[orderedCandidates.length - 1];
-        handleLoadOrderedCustomerFile(latestOrderedFile);
+      const regularFiles: File[] = [];
+      for (const f of incoming) {
+        const refRole = classifyReferenceFileRole(f.name);
+        if (refRole) {
+          if (
+            refRole === 'allCityCold' &&
+            allCityColdFixedRef.current &&
+            referenceFilesRef.current.allCityCold !== null
+          ) {
+            continue;
+          }
+          handleLoadReferenceFile(refRole, f);
+        } else {
+          regularFiles.push(f);
+        }
       }
 
       if (regularFiles.length === 0) {
@@ -1249,7 +1489,7 @@ export default function App() {
         };
       });
       setCombinerFiles((prev) => [
-        ...prev.filter((it) => !isOrderedRefFile(it.file.name)),
+        ...prev.filter((it) => !classifyReferenceFileRole(it.file.name)),
         ...newItems,
       ]);
 
@@ -1769,6 +2009,8 @@ export default function App() {
       sortBy: CustomerMappingSortField;
       sortDir: 'asc' | 'desc';
       sheetIndex?: number;
+      categoryFilter?: string;
+      leadSourceFilter?: string;
     }) => {
       customerMappingQueryRef.current = {
         count: opts.count,
@@ -1776,6 +2018,8 @@ export default function App() {
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
         sheetIndex: opts.sheetIndex ?? 0,
+        categoryFilter: opts.categoryFilter ?? 'all',
+        leadSourceFilter: opts.leadSourceFilter ?? 'all',
       };
       if (!workerRef.current || !customerMappingStats) return;
       const reqId = ++customerMappingPageReqIdRef.current;
@@ -1789,6 +2033,8 @@ export default function App() {
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
         sheetIndex: opts.sheetIndex ?? 0,
+        categoryFilter: opts.categoryFilter ?? 'all',
+        leadSourceFilter: opts.leadSourceFilter ?? 'all',
       });
     },
     [customerMappingStats]
@@ -1988,6 +2234,20 @@ export default function App() {
             orderedCustomerError={orderedCustomerError}
             onUploadOrderedCustomer={handleLoadOrderedCustomerFile}
             onClearOrderedCustomer={handleClearOrderedCustomerFile}
+            referenceFiles={referenceFiles}
+            referenceLoading={referenceLoading}
+            referenceProgress={referenceProgress}
+            referenceErrors={referenceErrors}
+            allCityColdFixed={allCityColdFixed}
+            extraFolderName={extraFolderName}
+            extraFolderPaths={extraFolderPaths}
+            onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
+            onUploadReferenceFile={handleLoadReferenceFile}
+            onClearReferenceFile={handleClearReferenceFile}
+            onSelectReferenceFolder={handleSelectReferenceFolder}
+            uniqueLeadStatusCount={uniqueLeadStatuses.length}
+            unmatchedLeadStatusCount={unmatchedLeadStatusCount}
+            onOpenLeadStatusMapping={() => setShowLeadStatusModal(true)}
             onCombine={handleCombineFiles}
             isCombining={isCombining}
             combineProgress={combineProgress}
@@ -2265,6 +2525,18 @@ export default function App() {
               );
             }}
             onClose={() => setWrapupModal((prev) => ({ ...prev, isOpen: false }))}
+          />
+        </Suspense>
+      )}
+
+      {showLeadStatusModal && (
+        <Suspense fallback={null}>
+          <LeadStatusMappingModal
+            isOpen={showLeadStatusModal}
+            items={uniqueLeadStatuses}
+            customMapping={customLeadStatusMap}
+            onApply={handleApplyLeadStatusMapping}
+            onClose={() => setShowLeadStatusModal(false)}
           />
         </Suspense>
       )}

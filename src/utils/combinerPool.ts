@@ -54,7 +54,7 @@ let activeRunToken = 0;
 let isPoolBusy = false;
 let warmWorkers: Worker[] = [];
 
-function getConcurrencyLimit(taskCount: number, maxCap = 10): number {
+function getConcurrencyLimit(taskCount: number, maxCap = 12): number {
   const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
     ? navigator.hardwareConcurrency
     : 4;
@@ -536,14 +536,16 @@ export async function runPooledCustomerMapping(params: {
     const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? navigator.hardwareConcurrency
       : 4;
-    const maxWorkers = Math.min(Math.max(2, cores - 1), 10);
+    const maxWorkers = Math.min(Math.max(2, cores - 1), 12);
 
     let totalCsvBytes = 0;
     for (let i = 0; i < files.length; i++) {
       if (files[i].fileExt === 'csv') totalCsvBytes += files[i].file.size;
     }
 
-    // Balance slice granularity: split large single/multi CSVs across 2x-3x workers for zero straggler tail
+    // With many files (e.g. 60 files × 800k+ rows), assign 1 whole file per worker task to avoid
+    // doubling merge chunks & IPC overhead. Only byte-slice when there are fewer files than 2× threads.
+    const shouldSplitLargeCsv = files.length < maxWorkers * 2;
     const MIN_SPLIT_SIZE = 12 * 1024 * 1024; // 12 MB
     const MAX_SLICE_BYTES = 48 * 1024 * 1024; // 48 MB
     const targetSliceBytes = Math.max(
@@ -572,7 +574,7 @@ export async function runPooledCustomerMapping(params: {
       const fileOverrides = extractFileOverrides(overrides, item.id);
       const hasFileOv = Boolean(fileOverrides && Object.keys(fileOverrides).length > 0);
 
-      if (item.fileExt === 'csv' && !hasFileOv && item.file.size > targetSliceBytes * 1.15) {
+      if (shouldSplitLargeCsv && item.fileExt === 'csv' && !hasFileOv && item.file.size > targetSliceBytes * 1.15) {
         const headerEnd =
           cachedMeta && cachedMeta.fileSize === item.file.size && cachedMeta.fileName === item.file.name
             ? cachedMeta.headerEndByte
@@ -616,7 +618,7 @@ export async function runPooledCustomerMapping(params: {
       });
     }
 
-    const poolSize = getConcurrencyLimit(tasks.length, 10);
+    const poolSize = getConcurrencyLimit(tasks.length, 12);
     workers = getWarmWorkers(poolSize);
 
     // Initialize off-main-thread streaming accumulator on primaryWorker

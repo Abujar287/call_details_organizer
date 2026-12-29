@@ -1,0 +1,580 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Tag,
+  X,
+} from 'lucide-react';
+import type { UniqueLeadStatusItem } from '../types/schema';
+import {
+  DEFAULT_LEAD_STATUS_MAP,
+  type LeadStatusGroup,
+  type LeadStatusMapping,
+  getDefaultLeadStatusMatch,
+  resolveLeadStatusGroup,
+} from '../utils/leadStatusMapping';
+
+interface LeadStatusMappingModalProps {
+  isOpen: boolean;
+  items: UniqueLeadStatusItem[];
+  customMapping: LeadStatusMapping;
+  onApply: (nextCustomMapping: LeadStatusMapping) => void;
+  onClose: () => void;
+}
+
+const SOURCE_LABELS: Record<'ordered' | 'mainCohort' | 'allCityCold', string> = {
+  ordered: 'Ordered',
+  mainCohort: 'Main Cohort',
+  allCityCold: 'All City Cold',
+};
+
+export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
+  isOpen,
+  items,
+  customMapping,
+  onApply,
+  onClose,
+}) => {
+  const [draft, setDraft] = useState<LeadStatusMapping>({});
+  const [search, setSearch] = useState('');
+  const [filterMode, setFilterMode] = useState<'all' | 'unmatched' | 'Acquisition' | 'Old Customer'>('all');
+  const [selectedValues, setSelectedValues] = useState<Set<string>>(new Set());
+  const [newStatusName, setNewStatusName] = useState('');
+  const [newStatusGroup, setNewStatusGroup] = useState<LeadStatusGroup>('Acquisition');
+
+  useEffect(() => {
+    if (isOpen) {
+      setDraft({ ...customMapping });
+      setSearch('');
+      setSelectedValues(new Set());
+      setNewStatusName('');
+      // Default to Unmatched tab if there are any unmatched items, otherwise All
+      const hasUnmatched = items.some(
+        (it) => resolveLeadStatusGroup(it.value, customMapping).group === null
+      );
+      setFilterMode(hasUnmatched ? 'unmatched' : 'all');
+    }
+  }, [isOpen, customMapping, items]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
+  const combinedItems = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        value: string;
+        count: number;
+        sources: ('ordered' | 'mainCohort' | 'allCityCold')[];
+        isFromFile: boolean;
+      }
+    >();
+
+    for (const it of items) {
+      const val = it.value.trim();
+      if (!val) continue;
+      map.set(val, {
+        value: val,
+        count: it.count,
+        sources: it.sources,
+        isFromFile: true,
+      });
+    }
+
+    // Include custom entries added manually
+    for (const k of Object.keys(draft)) {
+      const val = k.trim();
+      if (!val || map.has(val)) continue;
+      map.set(val, { value: val, count: 0, sources: [], isFromFile: false });
+    }
+
+    // Include defaults when searching or when no files loaded yet
+    if (items.length === 0 || search.trim().length > 0) {
+      for (const k of Object.keys(DEFAULT_LEAD_STATUS_MAP)) {
+        if (!map.has(k)) {
+          map.set(k, { value: k, count: 0, sources: [], isFromFile: false });
+        }
+      }
+    }
+
+    const list = Array.from(map.values());
+    list.sort((a, b) => {
+      const ra = resolveLeadStatusGroup(a.value, draft).group === null ? 0 : 1;
+      const rb = resolveLeadStatusGroup(b.value, draft).group === null ? 0 : 1;
+      if (ra !== rb) return ra - rb; // Unmatched always first
+      if (b.count !== a.count) return b.count - a.count;
+      return a.value.localeCompare(b.value);
+    });
+    return list;
+  }, [items, draft, search]);
+
+  const counts = useMemo(() => {
+    let unmatched = 0;
+    let acq = 0;
+    let old = 0;
+    for (const it of combinedItems) {
+      const { group } = resolveLeadStatusGroup(it.value, draft);
+      if (group === 'Acquisition') acq++;
+      else if (group === 'Old Customer') old++;
+      else unmatched++;
+    }
+    return { total: combinedItems.length, unmatched, acq, old };
+  }, [combinedItems, draft]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return combinedItems.filter((it) => {
+      const { group } = resolveLeadStatusGroup(it.value, draft);
+      if (filterMode === 'unmatched' && group !== null) return false;
+      if (filterMode === 'Acquisition' && group !== 'Acquisition') return false;
+      if (filterMode === 'Old Customer' && group !== 'Old Customer') return false;
+      if (q) {
+        const hitVal = it.value.toLowerCase().includes(q);
+        const hitGrp = group ? group.toLowerCase().includes(q) : false;
+        if (!hitVal && !hitGrp) return false;
+      }
+      return true;
+    });
+  }, [combinedItems, draft, filterMode, search]);
+
+  if (!isOpen) return null;
+
+  const setMappingForValue = (val: string, group: LeadStatusGroup) => {
+    setDraft((prev) => {
+      const next = { ...prev };
+      const defaultMatch = getDefaultLeadStatusMatch(val);
+      if (defaultMatch === group) {
+        delete next[val];
+      } else {
+        next[val] = group;
+      }
+      return next;
+    });
+  };
+
+  const handleBulkAssign = (group: LeadStatusGroup) => {
+    if (selectedValues.size === 0) return;
+    setDraft((prev) => {
+      const next = { ...prev };
+      selectedValues.forEach((val) => {
+        const defaultMatch = getDefaultLeadStatusMatch(val);
+        if (defaultMatch === group) {
+          delete next[val];
+        } else {
+          next[val] = group;
+        }
+      });
+      return next;
+    });
+    setSelectedValues(new Set());
+  };
+
+  const handleAddManualRule = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newStatusName.trim();
+    if (!cleaned) return;
+    setMappingForValue(cleaned, newStatusGroup);
+    setNewStatusName('');
+  };
+
+  const allVisibleSelected =
+    filteredItems.length > 0 && filteredItems.every((it) => selectedValues.has(it.value));
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0f172a]/45 p-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="lead-status-modal-title"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-4 shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+              <Tag className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 id="lead-status-modal-title" className="text-base font-semibold text-[#0f172a]">
+                Lead_Status Mapping (Acquisition / Old Customer)
+              </h2>
+              <p className="text-xs font-mono tabular-nums text-[#64748b]">
+                {items.length > 0
+                  ? `${items.length.toLocaleString()} unique in loaded files · ${counts.acq} Acquisition · ${counts.old} Old Customer`
+                  : `${Object.keys(DEFAULT_LEAD_STATUS_MAP).length} default auto-match rules active`}
+                {counts.unmatched > 0 && (
+                  <span className="ml-2 font-semibold text-[#b45309]">
+                    · {counts.unmatched} unmatched
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Unmatched Warning Strip */}
+        {counts.unmatched > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fde68a] bg-[#fffbeb] px-5 py-2 text-xs text-[#92400e] shrink-0">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 text-[#d97706] shrink-0" />
+              <span>
+                {counts.unmatched} unique Lead_Status value{counts.unmatched === 1 ? '' : 's'} did not auto-match. Highlighted rows need manual selection.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFilterMode('unmatched')}
+              className="rounded-md bg-[#d97706] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#b45309] cursor-pointer whitespace-nowrap"
+            >
+              Show Unmatched ({counts.unmatched})
+            </button>
+          </div>
+        )}
+
+        {/* Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] px-5 py-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none h-3.5 w-3.5 text-[#64748b] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search Lead_Status…"
+                className="w-48 sm:w-56 rounded-md border border-[#cbd5e1] bg-white pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center rounded-md border border-[#cbd5e1] bg-white p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  filterMode === 'all'
+                    ? 'bg-[#0f172a] text-white'
+                    : 'text-[#64748b] hover:text-[#0f172a]'
+                }`}
+              >
+                All ({counts.total})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('unmatched')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  filterMode === 'unmatched'
+                    ? 'bg-[#d97706] text-white'
+                    : counts.unmatched > 0
+                      ? 'text-[#b45309] hover:bg-[#fffbeb]'
+                      : 'text-[#64748b] hover:text-[#0f172a]'
+                }`}
+              >
+                Unmatched ({counts.unmatched})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('Acquisition')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  filterMode === 'Acquisition'
+                    ? 'bg-[#0369a1] text-white'
+                    : 'text-[#64748b] hover:text-[#0f172a]'
+                }`}
+              >
+                Acquisition ({counts.acq})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('Old Customer')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  filterMode === 'Old Customer'
+                    ? 'bg-[#15803d] text-white'
+                    : 'text-[#64748b] hover:text-[#0f172a]'
+                }`}
+              >
+                Old Customer ({counts.old})
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDraft({})}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-[#64748b]" />
+              Reset to Defaults
+            </button>
+          </div>
+        </div>
+
+        {/* Add Custom Rule */}
+        <form
+          onSubmit={handleAddManualRule}
+          className="flex flex-wrap items-center gap-2 border-b border-[#e2e8f0] bg-white px-5 py-2 text-xs shrink-0"
+        >
+          <span className="font-medium text-[#475569]">Add rule:</span>
+          <input
+            type="text"
+            value={newStatusName}
+            onChange={(e) => setNewStatusName(e.target.value)}
+            placeholder="Exact Lead_Status value…"
+            className="w-56 rounded-md border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-2.5 py-1 text-xs text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+          />
+          <select
+            value={newStatusGroup}
+            onChange={(e) => setNewStatusGroup(e.target.value as LeadStatusGroup)}
+            className="rounded-md border border-[#cbd5e1] bg-white px-2.5 py-1 text-xs text-[#0f172a] cursor-pointer"
+          >
+            <option value="Acquisition">Acquisition</option>
+            <option value="Old Customer">Old Customer</option>
+          </select>
+          <button
+            type="submit"
+            disabled={!newStatusName.trim()}
+            className="inline-flex items-center gap-1 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
+          >
+            <Plus className="h-3 w-3" />
+            Add
+          </button>
+        </form>
+
+        {/* Bulk bar */}
+        {selectedValues.size > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#bbf7d0] bg-[#ecfdf5] px-5 py-2 text-xs shrink-0">
+            <span className="font-mono font-semibold text-[#15803d]">
+              {selectedValues.size} selected
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleBulkAssign('Acquisition')}
+                className="px-3 py-1 text-xs font-semibold rounded-md bg-[#0369a1] hover:bg-[#075985] text-white cursor-pointer"
+              >
+                Set Acquisition
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBulkAssign('Old Customer')}
+                className="px-3 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
+              >
+                Set Old Customer
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedValues(new Set())}
+                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white text-[#475569] cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Table */}
+        <div className="flex-1 overflow-y-auto min-h-0 bg-white">
+          {filteredItems.length === 0 ? (
+            <div className="py-12 text-center text-xs text-[#64748b]">
+              {filterMode === 'unmatched'
+                ? 'All Lead_Status values are matched!'
+                : 'No Lead_Status values match your filter.'}
+            </div>
+          ) : (
+            <table className="w-full border-collapse text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
+                <tr>
+                  <th className="w-10 px-4 py-2 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={() =>
+                        setSelectedValues(
+                          allVisibleSelected
+                            ? new Set()
+                            : new Set(filteredItems.map((it) => it.value))
+                        )
+                      }
+                      aria-label="Select all visible Lead_Status values"
+                      className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer"
+                    />
+                  </th>
+                  <th className="px-3 py-2 font-semibold">Unique Lead_Status</th>
+                  <th className="w-28 px-3 py-2 font-semibold">Match</th>
+                  <th className="w-24 px-3 py-2 font-semibold text-right">Rows</th>
+                  <th className="w-60 px-4 py-2 font-semibold text-right">Final_Lead_Mapping</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#f1f5f9]">
+                {filteredItems.map((item) => {
+                  const { group, source } = resolveLeadStatusGroup(item.value, draft);
+                  const isUnmatched = group === null;
+                  const isChecked = selectedValues.has(item.value);
+
+                  return (
+                    <tr
+                      key={item.value}
+                      className={
+                        isUnmatched
+                          ? 'bg-[#fffbeb] border-l-4 border-l-[#d97706]'
+                          : isChecked
+                            ? 'bg-[#f8fafc]'
+                            : 'hover:bg-[#f8fafc]'
+                      }
+                    >
+                      <td className="px-4 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() =>
+                            setSelectedValues((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.value)) next.delete(item.value);
+                              else next.add(item.value);
+                              return next;
+                            })
+                          }
+                          aria-label={`Select ${item.value}`}
+                          className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`font-medium break-words ${
+                              isUnmatched ? 'text-[#92400e] font-semibold' : 'text-[#0f172a]'
+                            }`}
+                          >
+                            {item.value}
+                          </span>
+                          {item.sources.map((src) => (
+                            <span
+                              key={src}
+                              className="rounded bg-[#f1f5f9] border border-[#e2e8f0] px-1.5 py-0.5 text-[10px] font-mono text-[#475569]"
+                            >
+                              {SOURCE_LABELS[src]}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {isUnmatched ? (
+                          <span className="inline-flex items-center gap-1 rounded bg-[#fef3c7] border border-[#fcd34d] px-1.5 py-0.5 text-[10px] font-semibold text-[#92400e]">
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            Unmatched
+                          </span>
+                        ) : source === 'manual' ? (
+                          <span className="inline-flex items-center gap-1 rounded bg-[#e0f2fe] border border-[#7dd3fc] px-1.5 py-0.5 text-[10px] font-semibold text-[#0369a1]">
+                            Manual
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded bg-[#ecfdf5] border border-[#bbf7d0] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d]">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            Auto
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-[#64748b]">
+                        {item.count > 0 ? item.count.toLocaleString() : '—'}
+                      </td>
+                      <td className="px-4 py-1.5 text-right">
+                        <div className="inline-flex items-center rounded-md border border-[#cbd5e1] bg-white p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setMappingForValue(item.value, 'Acquisition')}
+                            className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                              group === 'Acquisition'
+                                ? 'bg-[#0369a1] text-white'
+                                : 'text-[#475569] hover:text-[#0369a1] hover:bg-[#f0f9ff]'
+                            }`}
+                          >
+                            {group === 'Acquisition' && <Check className="h-3 w-3" />}
+                            Acquisition
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMappingForValue(item.value, 'Old Customer')}
+                            className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                              group === 'Old Customer'
+                                ? 'bg-[#15803d] text-white'
+                                : 'text-[#475569] hover:text-[#15803d] hover:bg-[#f0fdf4]'
+                            }`}
+                          >
+                            {group === 'Old Customer' && <Check className="h-3 w-3" />}
+                            Old Customer
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3 shrink-0">
+          <span className="text-xs font-mono text-[#475569]">
+            {counts.unmatched > 0
+              ? `${counts.unmatched} unmatched value${counts.unmatched === 1 ? '' : 's'} highlighted`
+              : 'All values matched · Saved automatically'}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onApply(draft);
+                onClose();
+              }}
+              className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
+            >
+              Apply Mapping
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

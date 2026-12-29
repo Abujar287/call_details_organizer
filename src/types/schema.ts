@@ -173,15 +173,19 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Afternoon (3PM-5PM)',
   'Evening (6PM-8PM)',
   'Night (9PM-11PM)',
-  'not_required_now',
-  'Disconnected_Call',
-  'DND_Status',
   'Time_Period',
   'Ans_Ratio',
+  'Final Call Status',
+  'Order_Count',
+  'TS_Order',
+  'Customer_Status_Details',
+  'Category',
+  'not_required_now',
+  'Disconnected_Call',
   'not_required_now_ratio',
   'Disconnected_Call_ratio',
-  'Conversion_Ratio',
-  'Final Call Status',
+  'Final_DND_Status',
+  'Final_Lead_Mapping',
 ] as const;
 
 export interface CustomerMappingRow {
@@ -199,16 +203,22 @@ export interface CustomerMappingRow {
   afternoon: number;
   evening: number;
   night: number;
-  notRequiredNow: number;
-  disconnectedCall: number;
-  dndStatus: string;
   timePeriod: string;
   ansRatio: number;
+  finalCallStatus: string;
+  orderCount: string;
+  tsOrder: string;
+  customerStatusDetails: string;
+  category: string;
+  notRequiredNow: number;
+  disconnectedCall: number;
   notRequiredNowRatio: number;
   disconnectedCallRatio: number;
-  conversionRatio: number;
-  finalCallStatus: string;
-  extraValues?: string[];
+  finalDndStatus: string;
+  finalLeadMapping: string;
+  finalLeadSourceOrigin?: 'allCityCold' | 'mainCohort' | 'notFound';
+  leadStatusRaw?: string;
+  leadStatusMatched?: boolean;
 }
 
 export interface OrderedCustomerRefMeta {
@@ -218,6 +228,37 @@ export interface OrderedCustomerRefMeta {
   extraHeaders: string[];
   totalRows: number;
   uniqueMsisdns: number;
+  role?: 'ordered' | 'mainCohort' | 'allCityCold';
+  detectedColumns?: string[];
+  uniqueLeadStatuses?: number;
+}
+
+export interface ReferenceFilesMetaMap {
+  ordered: OrderedCustomerRefMeta | null;
+  mainCohort: OrderedCustomerRefMeta | null;
+  allCityCold: OrderedCustomerRefMeta | null;
+}
+
+export interface UniqueLeadStatusItem {
+  value: string;
+  count: number;
+  sources: ('ordered' | 'mainCohort' | 'allCityCold')[];
+}
+
+export interface CustomerMappingCategoryCounts {
+  all: number;
+  regular_lead_but_too_much_poor_connected: number;
+  cold_lead_but_too_much_poor_connected: number;
+  super_connected_customer: number;
+  avg_connected_customer: number;
+  __empty__: number;
+}
+
+export interface CustomerMappingLeadSourceCounts {
+  all: number;
+  allCityCold: number;
+  mainCohort: number;
+  notFound: number;
 }
 
 export interface CustomerMappingSummaryStats {
@@ -229,6 +270,11 @@ export interface CustomerMappingSummaryStats {
   orderedJoinHeaders?: string[];
   orderedMatchedCount?: number;
   orderedTotalRows?: number;
+  mainCohortMatchedCount?: number;
+  allCityColdMatchedCount?: number;
+  categoryCounts?: CustomerMappingCategoryCounts;
+  leadSourceCounts?: CustomerMappingLeadSourceCounts;
+  unmatchedLeadStatusCount?: number;
 }
 
 export interface CombinedErrorRow {

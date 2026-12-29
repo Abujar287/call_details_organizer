@@ -1,0 +1,491 @@
+export type LeadStatusGroup = 'Acquisition' | 'Old Customer';
+
+export type LeadStatusMapping = Record<string, LeadStatusGroup>;
+
+export type ReferenceFileRole = 'ordered' | 'mainCohort' | 'allCityCold';
+
+export const CATEGORY_OPTIONS = [
+  { key: 'all', label: 'All' },
+  {
+    key: 'regular_lead_but_too_much_poor_connected',
+    label: 'regular_lead_but_too_much_poor_connected',
+  },
+  {
+    key: 'cold_lead_but_too_much_poor_connected',
+    label: 'cold_lead_but_too_much_poor_connected',
+  },
+  { key: 'super_connected_customer', label: 'super_connected_customer' },
+  { key: 'avg_connected_customer', label: 'avg_connected_customer' },
+  { key: '__empty__', label: 'Uncategorized' },
+] as const;
+
+export type CategoryFilterKey = (typeof CATEGORY_OPTIONS)[number]['key'];
+
+export const LEAD_SOURCE_FILTER_OPTIONS = [
+  { key: 'all', label: 'All' },
+  { key: 'allCityCold', label: 'All City Cold (Lead_Source)' },
+  { key: 'mainCohort', label: 'Main Cohort (Customer_Status_Details)' },
+  { key: 'notFound', label: 'Not Found Source' },
+] as const;
+
+export type LeadSourceFilterKey = (typeof LEAD_SOURCE_FILTER_OPTIONS)[number]['key'];
+
+export const REGULAR_POOR_CONNECTED_STATUSES = new Set<string>([
+  '0 Served',
+  '1 Served',
+  '2-5 Served',
+  '6-10 Served',
+  '11-20 Served',
+  '20+ Served',
+]);
+
+export function isNullLikeValue(raw: string | number | null | undefined): boolean {
+  if (raw === null || raw === undefined) return true;
+  if (typeof raw === 'number') return !Number.isFinite(raw);
+  const s = raw.trim().toLowerCase();
+  return (
+    s === '' ||
+    s === 'null' ||
+    s === 'nan' ||
+    s === 'none' ||
+    s === 'n/a' ||
+    s === 'na' ||
+    s === 'nat' ||
+    s === 'undefined' ||
+    s === '-' ||
+    s === '--'
+  );
+}
+
+/**
+ * Exact Category rule:
+ * 1. if Dialed > 29 and Ans_Ratio < 0.16:
+ *      if Customer_Status_Details in ['0 Served','1 Served','2-5 Served','6-10 Served','11-20 Served','20+ Served']
+ *        -> 'regular_lead_but_too_much_poor_connected'
+ *      elif pd.isnull(Order_Count)
+ *        -> 'cold_lead_but_too_much_poor_connected'
+ *      else -> ''
+ * 2. elif Dialed > 30 and Ans_Ratio > 0.40 -> 'super_connected_customer'
+ * 3. elif Dialed < 15 and Ans_Ratio < 0.31 -> 'avg_connected_customer'
+ * 4. else -> ''
+ */
+export function computeCategory(
+  dialed: number,
+  ansRatio: number,
+  customerStatusDetails: string,
+  orderCountRaw: string | number | null | undefined
+): string {
+  const status = (customerStatusDetails ?? '').trim();
+
+  if (dialed > 29 && ansRatio < 0.16) {
+    if (REGULAR_POOR_CONNECTED_STATUSES.has(status)) {
+      return 'regular_lead_but_too_much_poor_connected';
+    }
+    if (isNullLikeValue(orderCountRaw)) {
+      return 'cold_lead_but_too_much_poor_connected';
+    }
+    return '';
+  } else if (dialed > 30 && ansRatio > 0.4) {
+    return 'super_connected_customer';
+  } else if (dialed < 15 && ansRatio < 0.31) {
+    return 'avg_connected_customer';
+  }
+  return '';
+}
+
+export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
+  // Acquisition
+  '30+ S AQN Number': 'Acquisition',
+  '45+ AQN CTG': 'Acquisition',
+  '45+ AQN DHK': 'Acquisition',
+  '45+ AQN DHK gp star': 'Acquisition',
+  '45+ AQN DHK H&C': 'Acquisition',
+  '45+ AQN DHK H&C Female': 'Acquisition',
+  '45+ AQN DHK Pathao': 'Acquisition',
+  '45+ S AQN Created=0': 'Acquisition',
+  '45+ S AQN CTG': 'Acquisition',
+  '45+ S AQN DHK': 'Acquisition',
+  '45+ S AQN DHK Daraz': 'Acquisition',
+  '45+ S AQN DHK gp star': 'Acquisition',
+  '45+ S AQN DHK H&C': 'Acquisition',
+  '45+ S AQN DHK H&C Female': 'Acquisition',
+  '45+ S AQN DHK Pathao': 'Acquisition',
+  '45+ S AQN New Reg Apr25': 'Acquisition',
+  '45+ S AQN New Reg Aug25': 'Acquisition',
+  '45+ S AQN New Reg Dec25': 'Acquisition',
+  '45+ S AQN New Reg Feb25': 'Acquisition',
+  '45+ S AQN New Reg Jan25': 'Acquisition',
+  '45+ S AQN New Reg Jul25': 'Acquisition',
+  '45+ S AQN New Reg Jun25': 'Acquisition',
+  '45+ S AQN New Reg Mar25': 'Acquisition',
+  '45+ S AQN New Reg May25': 'Acquisition',
+  '45+ S AQN New Reg Nov25': 'Acquisition',
+  '45+ S AQN New Reg Oct25': 'Acquisition',
+  '45+ S AQN New Reg Sep25': 'Acquisition',
+  '45+AQN DHK': 'Acquisition',
+  '45+AQN DHK gp star': 'Acquisition',
+  '45+AQN DHK H&C': 'Acquisition',
+  '45+AQN DHK H&C Female': 'Acquisition',
+  '45+AQN DHK Pathao': 'Acquisition',
+  '45+S AQN DHK H&C': 'Acquisition',
+  '45+S AQN DHK Pathao': 'Acquisition',
+  'BAR': 'Acquisition',
+  'created=0': 'Acquisition',
+  'CTG': 'Acquisition',
+  'CTG Pathao': 'Acquisition',
+  'DHK': 'Acquisition',
+  'DHK Daraz': 'Acquisition',
+  'DHK gp star': 'Acquisition',
+  'DHK H & Care Female': 'Acquisition',
+  'DHK H&C': 'Acquisition',
+  'DHK H&C Female': 'Acquisition',
+  'DHK Pathao': 'Acquisition',
+  'extra_dnd_list_lead': 'Acquisition',
+  'IB called customer but non ordered': 'Acquisition',
+  'ib_call_lead': 'Acquisition',
+  'IB_called_customer_but_non_ordered': 'Acquisition',
+  'Info call lead but non ordred': 'Acquisition',
+  'Info_call_lead_but_non_ordred': 'Acquisition',
+  'internal_cold': 'Acquisition',
+  'JSR': 'Acquisition',
+  'out_of_area': 'Acquisition',
+  'reg this month': 'Acquisition',
+  'reg_this_month': 'Acquisition',
+  'Info_call_lead_but_non_ordered': 'Acquisition',
+  '80+ S AQN DHK H&C Female': 'Acquisition',
+  '80+ S AQN DHK gp star': 'Acquisition',
+  '80+ S AQN DHK': 'Acquisition',
+  '80+ S AQN DHK H&C': 'Acquisition',
+  '80+ S AQN DHK Pathao': 'Acquisition',
+  '80+ S AQN Created=0': 'Acquisition',
+  '80+ S AQN DHK Daraz': 'Acquisition',
+  'external_cold_lead': 'Acquisition',
+  'info_call_lead': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg': 'Acquisition',
+  '80+ S AQN CTG': 'Acquisition',
+  '>30k order amount fahim bhai': 'Acquisition',
+  'plus_80_sec_lead': 'Acquisition',
+  'reg this month sheba credit': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jan24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg May25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Aug25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Dec25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg May24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jun25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Dec24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jun24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Feb24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Mar24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jan25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Mar25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Oct24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Oct25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Sep24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Sep25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jul25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Nov25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Apr24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Aug24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Feb25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Apr25': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Jul24': 'Acquisition',
+  '80+ S AQN 45+ S AQN New Reg Nov24': 'Acquisition',
+  '80+ S AQN New Reg': 'Acquisition',
+  'external_aqn_lead': 'Acquisition',
+  '45+ S AQN New Reg': 'Acquisition',
+  'From Fahim Bhai2': 'Acquisition',
+
+  // Old Customer
+  '0 Served': 'Old Customer',
+  '0 Served cold': 'Old Customer',
+  '1 Served': 'Old Customer',
+  '11-20 Served': 'Old Customer',
+  '2-5 Served': 'Old Customer',
+  '20+ Served': 'Old Customer',
+  '6-10 Served': 'Old Customer',
+  'acquisition_add_to_cart': 'Old Customer',
+  'avg_order_gap_days_mapping (0-120 days)': 'Old Customer',
+  'avg_order_gap_days_mapping (0-120 days) - beauty': 'Old Customer',
+  'avg_order_gap_days_mapping (0-120 days) - clea...': 'Old Customer',
+  'BAR existing': 'Old Customer',
+  'Bucket Size >5000': 'Old Customer',
+  'Car rental services lead': 'Old Customer',
+  'CTG existing': 'Old Customer',
+  'DHK existing': 'Old Customer',
+  'existing_add_to_cart': 'Old Customer',
+  'extra_regular_lead': 'Old Customer',
+  'JSR existing': 'Old Customer',
+  'Never_Ans': 'Old Customer',
+  'never_ans_lead': 'Old Customer',
+  'not_required_now': 'Old Customer',
+  'not_required_now_lead': 'Old Customer',
+  'regular_lead_but_too_much_poor_connected': 'Old Customer',
+  'TS add to cart': 'Old Customer',
+};
+
+function normalizeLeadKey(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();
+for (const [k, v] of Object.entries(DEFAULT_LEAD_STATUS_MAP)) {
+  DEFAULT_NORMALIZED_MAP.set(normalizeLeadKey(k), v);
+}
+
+export function getDefaultLeadStatusMatch(raw: string): LeadStatusGroup | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (Object.prototype.hasOwnProperty.call(DEFAULT_LEAD_STATUS_MAP, trimmed)) {
+    return DEFAULT_LEAD_STATUS_MAP[trimmed];
+  }
+  const norm = normalizeLeadKey(trimmed);
+  const direct = DEFAULT_NORMALIZED_MAP.get(norm);
+  if (direct) return direct;
+  // Support truncated Excel/display variant like "avg_order_gap_days_mapping (0-120 days) - clea..."
+  if (norm.startsWith('avg_order_gap_days_mapping (0-120 days) - clea')) {
+    return 'Old Customer';
+  }
+  return null;
+}
+
+export function resolveLeadStatusGroup(
+  raw: string,
+  customMap?: LeadStatusMapping
+): { group: LeadStatusGroup | null; source: 'manual' | 'auto' | 'unmatched' } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { group: null, source: 'unmatched' };
+
+  if (customMap) {
+    if (Object.prototype.hasOwnProperty.call(customMap, trimmed)) {
+      return { group: customMap[trimmed], source: 'manual' };
+    }
+    const norm = normalizeLeadKey(trimmed);
+    for (const [k, v] of Object.entries(customMap)) {
+      if (normalizeLeadKey(k) === norm) {
+        return { group: v, source: 'manual' };
+      }
+    }
+  }
+
+  const auto = getDefaultLeadStatusMatch(trimmed);
+  if (auto) return { group: auto, source: 'auto' };
+  return { group: null, source: 'unmatched' };
+}
+
+export function buildEffectiveLeadStatusMap(customMap?: LeadStatusMapping): LeadStatusMapping {
+  return {
+    ...DEFAULT_LEAD_STATUS_MAP,
+    ...(customMap ?? {}),
+  };
+}
+
+const LEAD_MAP_STORAGE_KEY = 'telesales_lead_status_custom_map_v1';
+const ALL_CITY_COLD_FIXED_KEY = 'telesales_all_city_cold_fixed_v1';
+const EXTRA_FOLDER_NAME_KEY = 'telesales_extra_folder_name_v1';
+const EXTRA_FOLDER_PATHS_KEY = 'telesales_extra_folder_paths_v1';
+
+export type ExtraFolderPathsMap = Partial<Record<ReferenceFileRole, string>>;
+
+export function loadSavedCustomLeadStatusMap(): LeadStatusMapping {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(LEAD_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: LeadStatusMapping = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === 'Acquisition' || v === 'Old Customer') {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCustomLeadStatusMap(map: LeadStatusMapping): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LEAD_MAP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadAllCityColdFixedFlag(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(ALL_CITY_COLD_FIXED_KEY);
+    if (raw === null) return true; // Fixed by default as requested
+    return raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
+export function saveAllCityColdFixedFlag(fixed: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(ALL_CITY_COLD_FIXED_KEY, fixed ? 'true' : 'false');
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadSavedExtraFolderName(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(EXTRA_FOLDER_NAME_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveExtraFolderName(name: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (!name || !name.trim()) {
+      localStorage.removeItem(EXTRA_FOLDER_NAME_KEY);
+    } else {
+      localStorage.setItem(EXTRA_FOLDER_NAME_KEY, name.trim());
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadSavedExtraFolderPaths(): ExtraFolderPathsMap {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(EXTRA_FOLDER_PATHS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: ExtraFolderPathsMap = {};
+    if (typeof parsed.ordered === 'string') out.ordered = parsed.ordered;
+    if (typeof parsed.mainCohort === 'string') out.mainCohort = parsed.mainCohort;
+    if (typeof parsed.allCityCold === 'string') out.allCityCold = parsed.allCityCold;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveExtraFolderPaths(paths: ExtraFolderPathsMap): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(EXTRA_FOLDER_PATHS_KEY, JSON.stringify(paths));
+  } catch {
+    // Ignore
+  }
+}
+
+export function extractRootFolderName(fileList: FileList | File[]): string | null {
+  const files = Array.from(fileList);
+  for (const file of files) {
+    const rel = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || '')
+      .replace(/\\/g, '/')
+      .trim();
+    if (rel && rel.includes('/')) {
+      const root = rel.split('/')[0]?.trim();
+      if (root) return root;
+    }
+  }
+  return null;
+}
+
+export function classifyReferenceFileRole(fileName: string): ReferenceFileRole | null {
+  const lower = fileName.toLowerCase();
+  if (lower.startsWith('~$')) return null;
+  if (!/\.(xlsx|xls|csv)$/i.test(lower)) return null;
+
+  if (/(?:^|[^a-z0-9])all[\s_-]*city[\s_-]*cold(?:$|[^a-z0-9])/i.test(fileName)) {
+    return 'allCityCold';
+  }
+  if (/(?:^|[^a-z0-9])main[\s_-]*cohort(?:$|[^a-z0-9])/i.test(fileName)) {
+    return 'mainCohort';
+  }
+  if (/(?:^|[^a-z0-9])(ts[\s_-]*ordered|ordered[\s_-]*customer)(?:$|[^a-z0-9])/i.test(fileName)) {
+    return 'ordered';
+  }
+  return null;
+}
+
+export function pickThreeReferenceFilesFromList(
+  fileList: FileList | File[],
+  options?: { keepFixedAllCityCold?: boolean }
+): {
+  folderName: string | null;
+  ordered: File | null;
+  mainCohort: File | null;
+  allCityCold: File | null;
+  matchedPaths: ExtraFolderPathsMap;
+  otherFiles: File[];
+} {
+  const files = Array.from(fileList);
+  const folderName = extractRootFolderName(files);
+  let ordered: File | null = null;
+  let mainCohort: File | null = null;
+  let allCityCold: File | null = null;
+  const matchedPaths: ExtraFolderPathsMap = {};
+  const otherFiles: File[] = [];
+
+  const scorePath = (role: ReferenceFileRole, file: File): number => {
+    const rel = ((file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name)
+      .toLowerCase()
+      .replace(/\\/g, '/');
+    let score = 0;
+    if (role === 'allCityCold') {
+      if (rel.endsWith('/extra_file/all city cold.csv') || rel === 'all city cold.csv') score += 100;
+      if (rel.includes('extra_file')) score += 40;
+      if (file.name.toLowerCase() === 'all city cold.csv') score += 50;
+    } else if (role === 'mainCohort') {
+      if (rel.endsWith('/main cohort.xlsx') || rel === 'main cohort.xlsx') score += 100;
+      if (file.name.toLowerCase() === 'main cohort.xlsx') score += 50;
+      if (rel.split('/').length <= 2) score += 20;
+    } else if (role === 'ordered') {
+      if (/ts[\s_-]*ordered[\s_-]*customer/.test(file.name.toLowerCase())) score += 80;
+      if (/ordered[\s_-]*customer/.test(file.name.toLowerCase())) score += 40;
+      if (rel.split('/').length <= 2) score += 20;
+    }
+    return score;
+  };
+
+  for (const file of files) {
+    const lower = file.name.toLowerCase();
+    if (lower.startsWith('~$')) continue;
+    if (!/\.(xlsx|xls|csv)$/i.test(lower)) continue;
+
+    const role = classifyReferenceFileRole(file.name);
+    if (!role) {
+      otherFiles.push(file);
+      continue;
+    }
+    const relPath = (
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+    ).replace(/\\/g, '/');
+
+    if (role === 'ordered') {
+      if (!ordered || scorePath('ordered', file) >= scorePath('ordered', ordered)) {
+        ordered = file;
+        matchedPaths.ordered = relPath;
+      }
+    } else if (role === 'mainCohort') {
+      if (!mainCohort || scorePath('mainCohort', file) >= scorePath('mainCohort', mainCohort)) {
+        mainCohort = file;
+        matchedPaths.mainCohort = relPath;
+      }
+    } else if (role === 'allCityCold') {
+      if (options?.keepFixedAllCityCold) {
+        continue;
+      }
+      if (!allCityCold || scorePath('allCityCold', file) >= scorePath('allCityCold', allCityCold)) {
+        allCityCold = file;
+        matchedPaths.allCityCold = relPath;
+      }
+    }
+  }
+
+  return { folderName, ordered, mainCohort, allCityCold, matchedPaths, otherFiles };
+}

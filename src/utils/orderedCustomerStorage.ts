@@ -1,66 +1,28 @@
-const DB_NAME = 'sheettype_ordered_ref_db';
-const STORE_NAME = 'files';
-const RECORD_KEY = 'ordered_customer_file';
+// No uploaded file data is persisted in IndexedDB or localStorage.
+// Everything runs purely in memory after the user selects a folder or files.
 
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB unavailable'));
-      return;
+const LEGACY_DB_NAME = 'sheettype_ordered_ref_db';
+const LEGACY_LOCAL_KEYS = [
+  'telesales_lead_status_custom_map_v1',
+  'telesales_all_city_cold_fixed_v1',
+  'telesales_extra_folder_name_v1',
+  'telesales_extra_folder_paths_v1',
+] as const;
+
+export function purgeLegacyStoredData(): void {
+  try {
+    if (typeof indexedDB !== 'undefined') {
+      indexedDB.deleteDatabase(LEGACY_DB_NAME);
     }
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (const key of LEGACY_LOCAL_KEYS) {
+        localStorage.removeItem(key);
       }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
-  });
-}
-
-export async function saveOrderedCustomerFile(file: File): Promise<void> {
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(file, RECORD_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save file'));
-    });
-    db.close();
-  } catch {
-    // Ignore storage quota or private-mode IndexedDB errors
-  }
-}
-
-export async function loadSavedOrderedCustomerFile(): Promise<File | null> {
-  try {
-    const db = await openDb();
-    const file = await new Promise<File | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(RECORD_KEY);
-      req.onsuccess = () => resolve((req.result as File | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('Failed to read file'));
-    });
-    db.close();
-    return file instanceof File ? file : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function clearSavedOrderedCustomerFile(): Promise<void> {
-  try {
-    const db = await openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(RECORD_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear file'));
-    });
-    db.close();
+    }
   } catch {
     // Ignore
   }
