@@ -25,6 +25,7 @@ import {
   CustomerMappingRow,
   CustomerMappingSummaryStats,
   DatasetMeta,
+  ErrorFileSummary,
   ErrorHandlingStrategy,
   ExportFormat,
   OrderedCustomerRefMeta,
@@ -214,6 +215,7 @@ export default function App() {
     useState<ErrorScanProgressState | null>(null);
   const errorScanStartRef = useRef<number>(0);
   const [errorScanDurationMs, setErrorScanDurationMs] = useState<number | null>(null);
+  const [errorFileSummaries, setErrorFileSummaries] = useState<ErrorFileSummary[]>([]);
   const [combinerOverrides, setCombinerOverrides] = useState<RowOverrideMap>({});
 
   const [isCombining, setIsCombining] = useState(false);
@@ -223,23 +225,34 @@ export default function App() {
   const [combineError, setCombineError] = useState<string | null>(null);
   const combinerIdCounterRef = useRef(0);
 
-  // Streaming Combiner Preview state (individual file OR combined organized dataset)
+  // Streaming Combiner Preview state (individual file, reference file, OR combined organized dataset)
   const combinerPreviewReqIdRef = useRef(0);
   const [combinerPreviewData, setCombinerPreviewData] = useState<{
-    mode: 'file' | 'combined';
+    mode: 'file' | 'combined' | 'reference';
     fileId?: string;
+    role?: ReferenceFileRole;
     headers: string[];
     rows: CombinerPreviewRow[];
     totalRows: number;
     totalFiltered: number;
+    duplicatesRemoved?: number;
+    minDate?: string | null;
+    maxDate?: string | null;
   }>({
     mode: 'combined',
     headers: [],
     rows: [],
     totalRows: 0,
     totalFiltered: 0,
+    duplicatesRemoved: 0,
+    minDate: null,
+    maxDate: null,
   });
   const [isLoadingCombinerPreview, setIsLoadingCombinerPreview] = useState(false);
+  const [combinePreviewProgress, setCombinePreviewProgress] = useState<{
+    phase: string;
+    percent: number;
+  } | null>(null);
 
   // Customer Mapping Data summary state (MSISDN grouped analytics)
   const customerMappingPageReqIdRef = useRef(0);
@@ -291,7 +304,17 @@ export default function App() {
     allCityCold: false,
   });
   const [referenceProgress, setReferenceProgress] = useState<
-    Record<ReferenceFileRole, { percent: number; rowsLoaded: number } | null>
+    Record<
+      ReferenceFileRole,
+      {
+        percent: number;
+        rowsLoaded: number;
+        bytesRead?: number;
+        totalBytes?: number;
+        totalRows?: number;
+        fileName?: string;
+      } | null
+    >
   >({
     ordered: null,
     mainCohort: null,
@@ -567,6 +590,12 @@ export default function App() {
                     headers: msg.headers !== undefined ? msg.headers : item.headers,
                     formatReport:
                       msg.formatReport !== undefined ? msg.formatReport : item.formatReport,
+                    minDate: msg.minDate !== undefined ? msg.minDate : item.minDate,
+                    maxDate: msg.maxDate !== undefined ? msg.maxDate : item.maxDate,
+                    minTimestamp:
+                      msg.minTimestamp !== undefined ? msg.minTimestamp : item.minTimestamp,
+                    maxTimestamp:
+                      msg.maxTimestamp !== undefined ? msg.maxTimestamp : item.maxTimestamp,
                     error: msg.error,
                   }
                 : item
@@ -586,17 +615,29 @@ export default function App() {
           }
           break;
         }
+        case 'COMBINER_PREVIEW_PROGRESS': {
+          setCombinePreviewProgress({
+            phase: msg.phase || 'Preparing combined preview…',
+            percent: msg.percent ?? 0,
+          });
+          break;
+        }
         case 'COMBINER_PREVIEW_DATA': {
           if (msg.requestId === combinerPreviewReqIdRef.current) {
             setCombinerPreviewData({
               mode: msg.mode,
               fileId: msg.fileId,
+              role: msg.role,
               headers: msg.headers ?? [],
               rows: msg.rows ?? [],
               totalRows: msg.totalRows ?? 0,
               totalFiltered: msg.totalFiltered ?? 0,
+              duplicatesRemoved: msg.duplicatesRemoved ?? 0,
+              minDate: msg.minDate ?? null,
+              maxDate: msg.maxDate ?? null,
             });
             setIsLoadingCombinerPreview(false);
+            setCombinePreviewProgress(null);
           }
           break;
         }
@@ -620,12 +661,19 @@ export default function App() {
               }
             }
           }
+          const failedFiles = allFiles
+            .filter((f) => f.status === 'error')
+            .map((f) => ({
+              fileName: f.file.name,
+              error: f.error || 'Could not inspect file.',
+            }));
           setUploadSummaryModal({
             totalFiles: msg.totalFiles,
             successCount: msg.successCount,
             errorCount: msg.errorCount,
             totalRows: msg.totalRows,
             schemaMatched,
+            failedFiles,
           });
           break;
         }
@@ -652,6 +700,7 @@ export default function App() {
           setTotalErrors(msg.totalErrors ?? 0);
           setTotalRowsScanned(msg.totalRowsScanned ?? 0);
           setErrorsCapped(Boolean(msg.capped));
+          setErrorFileSummaries(msg.fileErrorSummaries ?? []);
           setHasScannedErrors(true);
           setIsScanningErrors(false);
           setErrorScanProgress(null);
@@ -678,15 +727,18 @@ export default function App() {
               ? Math.max(0, performance.now() - combineStartRef.current)
               : null;
           const timeSuffix = combineElapsed !== null ? ` in ${formatDuration(combineElapsed)}` : '';
+          const dupRemoved = Number(msg.duplicatesRemoved ?? 0);
+          const dupSuffix =
+            dupRemoved > 0 ? ` (${dupRemoved.toLocaleString()} duplicates removed)` : '';
           setIsCombining(false);
           setCombineProgress(null);
           setCombineError(null);
           showToast(
             msg.streamedToDisk
-              ? `Saved ${msg.rowsCombined.toLocaleString()} rows to ${msg.fileName}${timeSuffix}`
+              ? `Saved ${msg.rowsCombined.toLocaleString()} rows to ${msg.fileName}${dupSuffix}${timeSuffix}`
               : msg.splitSheets > 1
-                ? `Downloaded ${msg.fileName} (${msg.splitSheets} sheets)${timeSuffix}`
-                : `Downloaded ${msg.fileName} (${msg.rowsCombined.toLocaleString()} rows)${timeSuffix}`
+                ? `Downloaded ${msg.fileName} (${msg.splitSheets} sheets)${dupSuffix}${timeSuffix}`
+                : `Downloaded ${msg.fileName} (${msg.rowsCombined.toLocaleString()} rows)${dupSuffix}${timeSuffix}`
           );
           break;
         }
@@ -773,7 +825,14 @@ export default function App() {
           const role = msg.role as ReferenceFileRole;
           setReferenceProgress((prev) => ({
             ...prev,
-            [role]: { percent: msg.percent ?? 0, rowsLoaded: msg.rowsLoaded ?? 0 },
+            [role]: {
+              percent: msg.percent ?? 0,
+              rowsLoaded: msg.rowsLoaded ?? 0,
+              bytesRead: msg.bytesRead ?? prev[role]?.bytesRead,
+              totalBytes: msg.totalBytes ?? prev[role]?.totalBytes,
+              totalRows: msg.totalRows ?? prev[role]?.totalRows,
+              fileName: msg.fileName ?? prev[role]?.fileName,
+            },
           }));
           break;
         }
@@ -913,6 +972,7 @@ export default function App() {
           setExportProgress(null);
           setIsLoadingPage(false);
           setIsLoadingCombinerPreview(false);
+          setCombinePreviewProgress(null);
           setIsCombining(false);
           setCombineProgress(null);
           setIsScanningErrors(false);
@@ -945,6 +1005,7 @@ export default function App() {
       setExportProgress(null);
       setIsLoadingPage(false);
       setIsLoadingCombinerPreview(false);
+      setCombinePreviewProgress(null);
       setIsCombining(false);
       setCombineProgress(null);
       setIsScanningErrors(false);
@@ -1339,7 +1400,16 @@ export default function App() {
     (role: ReferenceFileRole, file: File) => {
       const worker = ensureWorker();
       setReferenceLoading((prev) => ({ ...prev, [role]: true }));
-      setReferenceProgress((prev) => ({ ...prev, [role]: { percent: 1, rowsLoaded: 0 } }));
+      setReferenceProgress((prev) => ({
+        ...prev,
+        [role]: {
+          percent: 0,
+          rowsLoaded: 0,
+          bytesRead: 0,
+          totalBytes: file.size,
+          fileName: file.name,
+        },
+      }));
       setReferenceErrors((prev) => ({ ...prev, [role]: null }));
       if (role === 'ordered') {
         setIsLoadingOrderedCustomer(true);
@@ -1387,10 +1457,11 @@ export default function App() {
 
   const handleSelectReferenceFolder = useCallback(
     async (fileList: FileList | File[]) => {
+      const filesSnapshot = Array.from(fileList);
       const { pickThreeReferenceFilesFromList } = await loadLeadStatusMapping();
       const keepFixed =
         allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
-      const picked = pickThreeReferenceFilesFromList(fileList, {
+      const picked = pickThreeReferenceFilesFromList(filesSnapshot, {
         keepFixedAllCityCold: keepFixed,
       });
 
@@ -1541,6 +1612,12 @@ export default function App() {
                         headers: upd.headers !== undefined ? upd.headers : item.headers,
                         formatReport:
                           upd.formatReport !== undefined ? upd.formatReport : item.formatReport,
+                        minDate: upd.minDate !== undefined ? upd.minDate : item.minDate,
+                        maxDate: upd.maxDate !== undefined ? upd.maxDate : item.maxDate,
+                        minTimestamp:
+                          upd.minTimestamp !== undefined ? upd.minTimestamp : item.minTimestamp,
+                        maxTimestamp:
+                          upd.maxTimestamp !== undefined ? upd.maxTimestamp : item.maxTimestamp,
                         error: upd.error,
                       }
                     : item
@@ -1553,6 +1630,21 @@ export default function App() {
             onComplete: (summary) => {
               setInspectBatchProgress(null);
               if (summary.cachedMetas.length > 0) {
+                const cachedById = new Map(summary.cachedMetas.map((m) => [m.id, m]));
+                setCombinerFiles((prev) =>
+                  prev.map((item) => {
+                    const m = cachedById.get(item.id);
+                    return m
+                      ? {
+                          ...item,
+                          minDate: m.minDate ?? item.minDate,
+                          maxDate: m.maxDate ?? item.maxDate,
+                          minTimestamp: m.minTimestamp ?? item.minTimestamp,
+                          maxTimestamp: m.maxTimestamp ?? item.maxTimestamp,
+                        }
+                      : item;
+                  })
+                );
                 ensureWorker().postMessage({
                   type: 'SYNC_COMBINER_INDEX_CACHE',
                   items: summary.cachedMetas,
@@ -1588,6 +1680,7 @@ export default function App() {
                 errorCount: summary.errorCount,
                 totalRows: summary.totalRows,
                 schemaMatched,
+                failedFiles: summary.failedFiles,
               });
             },
             onError: (message) => {
@@ -1621,6 +1714,7 @@ export default function App() {
     workerRef.current?.postMessage({ type: 'REMOVE_COMBINER_FILE', id });
     setCombinerFiles((prev) => prev.filter((it) => it.id !== id));
     setHasScannedErrors(false);
+    setErrorFileSummaries([]);
     setCustomerMappingStale(true);
   }, []);
 
@@ -1672,6 +1766,7 @@ export default function App() {
     setHasScannedErrors(false);
     setErrorScanDurationMs(null);
     setErrorsCapped(false);
+    setErrorFileSummaries([]);
     setCombinerOverrides({});
     setCombinerWrapupMap({});
     setCombinerPreviewData({
@@ -1680,8 +1775,12 @@ export default function App() {
       rows: [],
       totalRows: 0,
       totalFiltered: 0,
+      duplicatesRemoved: 0,
+      minDate: null,
+      maxDate: null,
     });
     setIsLoadingCombinerPreview(false);
+    setCombinePreviewProgress(null);
     setCustomerMappingStats(null);
     setCustomerMappingRows([]);
     setCustomerMappingTotalFiltered(0);
@@ -1696,12 +1795,29 @@ export default function App() {
 
   const handleRequestCombinerPreview = useCallback(
     (opts: {
-      mode: 'file' | 'combined';
+      mode: 'file' | 'combined' | 'reference';
       fileId?: string;
+      role?: ReferenceFileRole;
       start: number;
       count: number;
       search: string;
     }) => {
+      if (opts.mode === 'reference') {
+        if (!opts.role) return;
+        const worker = ensureWorker();
+        const reqId = ++combinerPreviewReqIdRef.current;
+        setIsLoadingCombinerPreview(true);
+        setCombinePreviewProgress(null);
+        worker.postMessage({
+          type: 'GET_REFERENCE_PREVIEW_PAGE',
+          requestId: reqId,
+          role: opts.role,
+          start: opts.start,
+          count: opts.count,
+          search: opts.search,
+        });
+        return;
+      }
       if (combinerFiles.length === 0) return;
       const worker = ensureWorker();
       const reqId = ++combinerPreviewReqIdRef.current;
@@ -1766,6 +1882,7 @@ export default function App() {
             setTotalErrors(res.totalErrors);
             setTotalRowsScanned(res.totalRowsScanned);
             setErrorsCapped(res.capped);
+            setErrorFileSummaries(res.fileErrorSummaries ?? []);
             setHasScannedErrors(true);
             setIsScanningErrors(false);
             setErrorScanProgress(null);
@@ -1947,11 +2064,14 @@ export default function App() {
                 triggerDownloadLazy(res.blob, res.fileName);
               }
               const combineElapsed = Math.max(0, performance.now() - combineStartRef.current);
+              const dupRemoved = Number(res.duplicatesRemoved ?? 0);
+              const dupSuffix =
+                dupRemoved > 0 ? ` (${dupRemoved.toLocaleString()} duplicates removed)` : '';
               setIsCombining(false);
               setCombineProgress(null);
               setCombineError(null);
               showToast(
-                `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows) in ${formatDuration(combineElapsed)}`
+                `Downloaded ${res.fileName} (${res.rowsCombined.toLocaleString()} rows)${dupSuffix} in ${formatDuration(combineElapsed)}`
               );
             },
             onError: (message) => {
@@ -2252,6 +2372,7 @@ export default function App() {
             isScanningErrors={isScanningErrors}
             errorScanProgress={errorScanProgress}
             errorScanDurationMs={errorScanDurationMs}
+            errorFileSummaries={errorFileSummaries}
             onScanErrors={handleScanCombinedErrors}
             overrides={combinerOverrides}
             onUpdateCellOverride={handleUpdateCombinerOverride}
@@ -2261,6 +2382,7 @@ export default function App() {
             onOpenWrapupMapping={handleOpenCombinerWrapupModal}
             previewData={combinerPreviewData}
             isLoadingPreview={isLoadingCombinerPreview}
+            combinePreviewProgress={combinePreviewProgress}
             onRequestPreview={handleRequestCombinerPreview}
             customerMappingStats={customerMappingStats}
             customerMappingRows={customerMappingRows}

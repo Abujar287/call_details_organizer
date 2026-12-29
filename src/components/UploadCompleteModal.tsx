@@ -7,6 +7,7 @@ export interface UploadSummaryModalData {
   errorCount: number;
   totalRows: number;
   schemaMatched: boolean;
+  failedFiles?: { fileName: string; error: string }[];
 }
 
 interface UploadCompleteModalProps {
@@ -43,7 +44,7 @@ export const UploadCompleteModal: React.FC<UploadCompleteModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-sm rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden"
+        className="w-full max-w-md rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 px-5 pt-5">
@@ -99,6 +100,22 @@ export const UploadCompleteModal: React.FC<UploadCompleteModalProps> = ({
             </div>
           </div>
         </div>
+
+        {hasErrors && summary.failedFiles && summary.failedFiles.length > 0 && (
+          <div className="mx-5 mb-4 rounded-lg border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#991b1b]">
+            <div className="font-semibold mb-1.5">
+              Failed File{summary.failedFiles.length === 1 ? '' : 's'}:
+            </div>
+            <ul className="space-y-1 max-h-36 overflow-y-auto">
+              {summary.failedFiles.map((f, idx) => (
+                <li key={idx} className="break-words">
+                  <span className="font-mono font-semibold">{f.fileName}</span>:{' '}
+                  <span>{f.error}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         <div className="flex justify-end border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3">
           <button

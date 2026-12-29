@@ -138,7 +138,19 @@ export interface CombinerFileItem {
   rowCount?: number;
   headers?: string[];
   formatReport?: FileFormatReport;
+  minDate?: string | null;
+  maxDate?: string | null;
+  minTimestamp?: number | null;
+  maxTimestamp?: number | null;
   error?: string;
+}
+
+export interface ErrorFileSummary {
+  fileId: string;
+  fileName: string;
+  fileOrder: number;
+  errorCount: number;
+  rowsScanned: number;
 }
 
 export interface CombinerPreviewCell {

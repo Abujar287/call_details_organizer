@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -39,6 +40,7 @@ import {
   CombinerPreviewRow,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
+  ErrorFileSummary,
   ExportFormat,
   OrderedCustomerRefMeta,
   ReferenceFilesMetaMap,
@@ -81,12 +83,16 @@ export interface ErrorScanProgressState {
 }
 
 export interface CombinerPreviewState {
-  mode: 'file' | 'combined';
+  mode: 'file' | 'combined' | 'reference';
   fileId?: string;
+  role?: ReferenceFileRole;
   headers: string[];
   rows: CombinerPreviewRow[];
   totalRows: number;
   totalFiltered: number;
+  duplicatesRemoved?: number;
+  minDate?: string | null;
+  maxDate?: string | null;
 }
 
 export interface CustomerMappingProgressState {
@@ -113,6 +119,15 @@ export interface CustomerMappingExportProgressState {
   rowsDone?: number;
   totalRows?: number;
   startedAt?: number;
+}
+
+export interface ReferenceProgressState {
+  percent: number;
+  rowsLoaded: number;
+  bytesRead?: number;
+  totalBytes?: number;
+  totalRows?: number;
+  fileName?: string;
 }
 
 export type CustomerMappingSortField =
@@ -148,6 +163,7 @@ interface CombinerViewProps {
   isScanningErrors: boolean;
   errorScanProgress: ErrorScanProgressState | null;
   errorScanDurationMs?: number | null;
+  errorFileSummaries?: ErrorFileSummary[];
   onScanErrors: () => void;
   overrides: RowOverrideMap;
   onUpdateCellOverride: (rowKey: string, colIndex: number, value: string) => void;
@@ -160,9 +176,11 @@ interface CombinerViewProps {
   // Streaming File & Combined Preview
   previewData: CombinerPreviewState;
   isLoadingPreview: boolean;
+  combinePreviewProgress?: { phase: string; percent: number } | null;
   onRequestPreview: (opts: {
-    mode: 'file' | 'combined';
+    mode: 'file' | 'combined' | 'reference';
     fileId?: string;
+    role?: ReferenceFileRole;
     start: number;
     count: number;
     search: string;
@@ -209,7 +227,7 @@ interface CombinerViewProps {
   // 3-File Reference Pipeline (Ordered Customer, Main Cohort, All City Cold)
   referenceFiles?: ReferenceFilesMetaMap;
   referenceLoading?: Record<ReferenceFileRole, boolean>;
-  referenceProgress?: Record<ReferenceFileRole, { percent: number; rowsLoaded: number } | null>;
+  referenceProgress?: Record<ReferenceFileRole, ReferenceProgressState | null>;
   referenceErrors?: Record<ReferenceFileRole, string | null>;
   allCityColdFixed?: boolean;
   extraFolderName?: string | null;
@@ -345,6 +363,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   isScanningErrors,
   errorScanProgress,
   errorScanDurationMs = null,
+  errorFileSummaries = [],
   onScanErrors,
   overrides,
   onUpdateCellOverride,
@@ -354,6 +373,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onOpenWrapupMapping,
   previewData,
   isLoadingPreview,
+  combinePreviewProgress = null,
   onRequestPreview,
   customerMappingStats,
   customerMappingRows,
@@ -382,7 +402,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   extraFolderPaths,
   onToggleAllCityColdFixed,
   onUploadReferenceFile,
-  onClearReferenceFile,
+  onClearReferenceFile: _onClearReferenceFile,
   onSelectReferenceFolder,
   uniqueLeadStatusCount = 0,
   unmatchedLeadStatusCount = 0,
@@ -394,8 +414,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const orderedInputRef = useRef<HTMLInputElement | null>(null);
-  const mainCohortInputRef = useRef<HTMLInputElement | null>(null);
-  const allCityColdInputRef = useRef<HTMLInputElement | null>(null);
   const refFolderInputRef = useRef<HTMLInputElement | null>(null);
   const [subTab, setSubTab] = useState<
     'files' | 'filePreview' | 'combinedPreview' | 'customerMapping' | 'errors'
@@ -409,6 +427,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [includeBom, setIncludeBom] = useState(true);
 
   const [issueFilter, setIssueFilter] = useState<'all' | 'date' | 'hour' | 'type'>('all');
+  const [selectedErrorFileId, setSelectedErrorFileId] = useState<string | 'all'>('all');
   const [selectedErrorKeys, setSelectedErrorKeys] = useState<Set<string>>(new Set());
 
   // Preview state (shared pagination controls for File Preview and Combined Preview)
@@ -434,28 +453,70 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
   const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status.csv');
   const [cmIncludeBom, setCmIncludeBom] = useState(true);
+  const [cmExtraExpanded, setCmExtraExpanded] = useState(true);
 
   const isInspecting = files.some((f) => f.status === 'queued' || f.status === 'reading');
   const totalSize = files.reduce((sum, item) => sum + item.file.size, 0);
   const totalRows = files.reduce((sum, item) => sum + (item.rowCount ?? 0), 0);
   const overrideCount = Object.keys(overrides).length;
 
-  // Keep selectedFileId valid if files list changes
+  const effectiveRefsObj = useMemo<ReferenceFilesMetaMap>(
+    () =>
+      referenceFiles ?? {
+        ordered: orderedCustomerRef,
+        mainCohort: null,
+        allCityCold: null,
+      },
+    [referenceFiles, orderedCustomerRef]
+  );
+  const effectiveRefLoadingObj = useMemo<Record<ReferenceFileRole, boolean>>(
+    () =>
+      referenceLoading ?? {
+        ordered: Boolean(isLoadingOrderedCustomer),
+        mainCohort: false,
+        allCityCold: false,
+      },
+    [referenceLoading, isLoadingOrderedCustomer]
+  );
+
+  const activeRefRolePreview = useMemo<ReferenceFileRole | null>(() => {
+    if (!selectedFileId || !selectedFileId.startsWith('__ref__:')) return null;
+    const role = selectedFileId.slice(8) as ReferenceFileRole;
+    return effectiveRefsObj[role] ? role : null;
+  }, [selectedFileId, effectiveRefsObj]);
+
+  const hasAnyExtraPreviewFile = Boolean(
+    effectiveRefsObj.mainCohort || effectiveRefsObj.allCityCold
+  );
+
+  // Keep selectedFileId valid if files or reference files list changes
   const activePreviewFile = useMemo(() => {
+    if (activeRefRolePreview) return undefined;
     if (files.length === 0) return undefined;
     return files.find((f) => f.id === selectedFileId) ?? files[0];
-  }, [files, selectedFileId]);
+  }, [files, selectedFileId, activeRefRolePreview]);
 
   useEffect(() => {
+    if (selectedFileId?.startsWith('__ref__:')) {
+      const role = selectedFileId.slice(8) as ReferenceFileRole;
+      if (effectiveRefsObj[role] || effectiveRefLoadingObj[role]) return;
+    }
     if (files.length === 0) {
-      setSelectedFileId(undefined);
-      if (subTab === 'filePreview' || subTab === 'combinedPreview' || subTab === 'customerMapping') {
+      if (effectiveRefsObj.mainCohort) {
+        setSelectedFileId('__ref__:mainCohort');
+      } else if (effectiveRefsObj.allCityCold) {
+        setSelectedFileId('__ref__:allCityCold');
+      } else {
+        setSelectedFileId(undefined);
+        if (subTab === 'filePreview') setSubTab('files');
+      }
+      if (subTab === 'combinedPreview' || subTab === 'customerMapping') {
         setSubTab('files');
       }
     } else if (!selectedFileId || !files.some((f) => f.id === selectedFileId)) {
       setSelectedFileId(files[0].id);
     }
-  }, [files, selectedFileId, subTab]);
+  }, [files, selectedFileId, subTab, effectiveRefsObj, effectiveRefLoadingObj]);
 
   // Debounce search input for massive-file streaming searches
   useEffect(() => {
@@ -488,6 +549,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   useEffect(() => {
     if (subTab !== 'filePreview' && subTab !== 'combinedPreview') return;
+    if (subTab === 'filePreview' && activeRefRolePreview) {
+      if (effectiveRefLoadingObj[activeRefRolePreview]) return;
+      onRequestPreview({
+        mode: 'reference',
+        role: activeRefRolePreview,
+        start: (previewPage - 1) * previewPageSize,
+        count: previewPageSize,
+        search: debouncedSearch,
+      });
+      return;
+    }
+
     if (files.length === 0 || isInspecting) return;
 
     const mode: 'file' | 'combined' = subTab === 'filePreview' ? 'file' : 'combined';
@@ -506,6 +579,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     readyFilesSig,
     isInspecting,
     activePreviewFile?.id,
+    activeRefRolePreview,
+    effectiveRefLoadingObj,
     previewPage,
     previewPageSize,
     debouncedSearch,
@@ -589,9 +664,63 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     return {
       inspectedCount: inspected.length,
       mismatchedCount: mismatched.length,
+      mismatchedFiles: mismatched.map((f) => ({ id: f.id, name: f.file.name })),
       allMatch: inspected.length > 0 && mismatched.length === 0,
     };
   }, [files]);
+
+  const erroredUploadFiles = useMemo(
+    () => files.filter((f) => f.status === 'error'),
+    [files]
+  );
+
+  const overallDateRange = useMemo(() => {
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    let minDate: string | null = null;
+    let maxDate: string | null = null;
+    for (const f of files) {
+      if (f.minTimestamp != null && Number.isFinite(f.minTimestamp)) {
+        if (f.minTimestamp < minTs) {
+          minTs = f.minTimestamp;
+          minDate = f.minDate ?? minDate;
+        }
+      } else if (f.minDate && !minDate) {
+        minDate = f.minDate;
+      }
+      if (f.maxTimestamp != null && Number.isFinite(f.maxTimestamp)) {
+        if (f.maxTimestamp > maxTs) {
+          maxTs = f.maxTimestamp;
+          maxDate = f.maxDate ?? maxDate;
+        }
+      } else if (f.maxDate && !maxDate) {
+        maxDate = f.maxDate;
+      }
+    }
+    return { minDate, maxDate };
+  }, [files]);
+
+  const errorFileSummaryMap = useMemo(() => {
+    const map = new Map<string, ErrorFileSummary>();
+    for (const s of errorFileSummaries) {
+      map.set(s.fileId, s);
+    }
+    return map;
+  }, [errorFileSummaries]);
+
+  const filesWithErrorsList = useMemo(
+    () => errorFileSummaries.filter((s) => s.errorCount > 0),
+    [errorFileSummaries]
+  );
+
+  useEffect(() => {
+    if (
+      selectedErrorFileId !== 'all' &&
+      !files.some((f) => f.id === selectedErrorFileId)
+    ) {
+      setSelectedErrorFileId('all');
+    }
+  }, [files, selectedErrorFileId]);
 
   // Identify Universal Date, Date, and Hour column indices in errorHeaders
   const keyCols = useMemo(() => {
@@ -617,13 +746,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   }, [errorHeaders]);
 
   const filteredErrors = useMemo(() => {
-    if (issueFilter === 'all') return errorRows;
     return errorRows.filter((row) => {
+      if (selectedErrorFileId !== 'all' && row.fileId !== selectedErrorFileId) {
+        return false;
+      }
+      if (issueFilter === 'all') return true;
       if (issueFilter === 'date') return row.mismatchType === 'date' || row.mismatchType === 'both';
       if (issueFilter === 'hour') return row.mismatchType === 'hour' || row.mismatchType === 'both';
       return row.mismatchType === 'type';
     });
-  }, [errorRows, issueFilter]);
+  }, [errorRows, issueFilter, selectedErrorFileId]);
 
   const allVisibleSelected =
     filteredErrors.length > 0 &&
@@ -719,6 +851,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     setSubTab('filePreview');
   };
 
+  const handleOpenReferencePreview = (role: ReferenceFileRole) => {
+    setSelectedFileId(`__ref__:${role}`);
+    setPreviewPage(1);
+    setPreviewSearch('');
+    setDebouncedSearch('');
+    setSubTab('filePreview');
+  };
+
   const handleOpenCombinedPreview = () => {
     setPreviewPage(1);
     setPreviewSearch('');
@@ -739,7 +879,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     }
   };
 
-  const handleOpenErrorsTab = () => {
+  const handleOpenErrorsTab = (filterFileId?: string) => {
+    if (filterFileId) {
+      setSelectedErrorFileId(filterFileId);
+    }
     setSubTab('errors');
     if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
       onScanErrors();
@@ -868,6 +1011,202 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const effectiveUnmatchedLeadCount =
     customerMappingStats?.unmatchedLeadStatusCount ?? unmatchedLeadStatusCount;
 
+  const renderExtraFileCards = () => (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+      {(
+        [
+          {
+            role: 'mainCohort' as ReferenceFileRole,
+            label: 'Main Cohort.xlsx',
+            hint: 'Lifetime_Placed → Order_Count · TS_Placed → TS_Order · Status (1st priority)',
+            matched: customerMappingStats?.mainCohortMatchedCount,
+            isFixed: false,
+          },
+          {
+            role: 'allCityCold' as ReferenceFileRole,
+            label: 'All City Cold.csv',
+            hint: 'Lead_Source (2nd priority · 15 AQN labels mapped · Fixed)',
+            matched: customerMappingStats?.allCityColdMatchedCount,
+            isFixed: allCityColdFixed,
+          },
+        ] as const
+      ).map((slot) => {
+        const meta = effectiveRefs[slot.role];
+        const loading = effectiveRefLoading[slot.role];
+        const prog = referenceProgress?.[slot.role];
+        const errMsg = effectiveRefErrors[slot.role];
+        const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
+        return (
+          <div
+            key={slot.role}
+            className={`rounded-lg border px-3 py-2.5 text-xs transition-colors ${
+              loading
+                ? 'border-[#86efac] bg-[#f0fdf4]'
+                : meta
+                  ? slot.role === 'allCityCold' && slot.isFixed
+                    ? 'border-[#bbf7d0] bg-white'
+                    : 'border-[#cbd5e1] bg-white'
+                  : 'border-dashed border-[#cbd5e1] bg-[#f8fafc]'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <FileSpreadsheet
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      loading || meta ? 'text-[#15803d]' : 'text-[#94a3b8]'
+                    }`}
+                  />
+                  <span className="font-semibold text-[#0f172a] truncate">{slot.label}</span>
+                  {slot.role === 'allCityCold' && onToggleAllCityColdFixed && (
+                    <button
+                      type="button"
+                      onClick={onToggleAllCityColdFixed}
+                      title={
+                        allCityColdFixed
+                          ? 'Fixed: folder re-selection will keep this file'
+                          : 'Unlocked: folder selection can replace this file'
+                      }
+                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                        allCityColdFixed
+                          ? 'bg-[#dcfce7] text-[#15803d]'
+                          : 'bg-[#f1f5f9] text-[#64748b]'
+                      }`}
+                    >
+                      {allCityColdFixed ? (
+                        <Lock className="h-2.5 w-2.5" />
+                      ) : (
+                        <Unlock className="h-2.5 w-2.5" />
+                      )}
+                      {allCityColdFixed ? 'Fixed' : 'Auto'}
+                    </button>
+                  )}
+                  {loading && (
+                    <span className="ml-auto font-mono text-[11px] font-bold text-[#15803d] tabular-nums">
+                      {pct}%
+                    </span>
+                  )}
+                </div>
+
+                {loading ? (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-[#14532d] tabular-nums">
+                      <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                        <Loader2 className="h-3 w-3 animate-spin text-[#15803d] shrink-0" />
+                        <span className="truncate font-semibold">
+                          {prog?.fileName || slot.label}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[#475569]">
+                        {prog?.totalBytes
+                          ? `${formatBytes(prog.bytesRead ?? 0)} / ${formatBytes(prog.totalBytes)}`
+                          : 'Reading…'}
+                        {' · '}
+                        <strong className="text-[#0f172a]">
+                          {(prog?.rowsLoaded ?? 0).toLocaleString()}
+                          {prog?.totalRows ? ` / ${prog.totalRows.toLocaleString()}` : ''}
+                        </strong>{' '}
+                        rows
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#15803d] transition-all duration-150 ease-out"
+                        style={{ width: `${Math.max(2, pct)}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : meta ? (
+                  <div className="space-y-1">
+                    <div
+                      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-[#475569] tabular-nums"
+                      title={extraFolderPaths?.[slot.role] || meta.fileName}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleOpenReferencePreview(slot.role)}
+                        className="text-[#15803d] font-semibold truncate max-w-[210px] hover:underline cursor-pointer"
+                        title={`Click to preview ${meta.fileName}`}
+                      >
+                        {meta.fileName}
+                      </button>
+                      <span className="text-[#cbd5e1]">·</span>
+                      <span className="text-[#0f172a] font-medium">
+                        {formatBytes(meta.fileSize)}
+                      </span>
+                      <span className="text-[#cbd5e1]">·</span>
+                      <span>{meta.totalRows.toLocaleString()} rows</span>
+                      <span className="text-[#cbd5e1]">·</span>
+                      <span>{meta.uniqueMsisdns.toLocaleString()} MSISDNs</span>
+                      {slot.matched !== undefined && (
+                        <>
+                          <span className="text-[#cbd5e1]">·</span>
+                          <span className="text-[#0369a1] font-semibold">
+                            Match {slot.matched.toLocaleString()}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {slot.role === 'mainCohort' && (
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] tabular-nums">
+                        <span
+                          className={`rounded px-1.5 py-0.5 border ${
+                            meta.orderCountHeader
+                              ? 'border-[#bbf7d0] bg-[#f0fdf4] text-[#15803d]'
+                              : 'border-[#fde68a] bg-[#fffbeb] text-[#b45309] font-semibold'
+                          }`}
+                        >
+                          Order_Count ←{' '}
+                          {meta.orderCountHeader
+                            ? `${meta.orderCountHeader} (${(meta.orderCountNonNullCount ?? 0).toLocaleString()})`
+                            : 'Not found'}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 border ${
+                            meta.tsOrderHeader
+                              ? 'border-[#bbf7d0] bg-[#f0fdf4] text-[#15803d]'
+                              : 'border-[#fde68a] bg-[#fffbeb] text-[#b45309] font-semibold'
+                          }`}
+                        >
+                          TS_Order ←{' '}
+                          {meta.tsOrderHeader
+                            ? `${meta.tsOrderHeader} (${(meta.tsOrderNonNullCount ?? 0).toLocaleString()})`
+                            : 'Not found'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="truncate text-[10.5px] text-[#64748b]">{slot.hint}</div>
+                )}
+
+                {errMsg && (
+                  <div className="truncate text-[10.5px] font-medium text-[#dc2626]" title={errMsg}>
+                    {errMsg}
+                  </div>
+                )}
+              </div>
+
+              {meta && !loading && (
+                <div className="flex items-center shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenReferencePreview(slot.role)}
+                    title={`Preview ${meta.fileName}`}
+                    className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#ecfdf5] hover:bg-[#dcfce7] px-2.5 py-1 text-[10.5px] font-semibold text-[#15803d] cursor-pointer whitespace-nowrap"
+                  >
+                    <Eye className="h-3 w-3 shrink-0" />
+                    Preview
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <main className="flex-1 w-full flex flex-col min-h-0 bg-[#f8fafc] font-sans text-[#0f172a]">
       {/* Hidden multi-file picker */}
@@ -878,13 +1217,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         accept=".xlsx,.xls,.csv"
         onChange={(e) => {
           if (e.target.files?.length) {
-            onAddFiles(e.target.files);
+            const snapshot = Array.from(e.target.files);
+            e.target.value = '';
+            onAddFiles(snapshot);
+          } else {
             e.target.value = '';
           }
         }}
         className="hidden"
       />
-      {/* Hidden Extra File Folder picker (always mounted for both Files & Customer Mapping tabs) */}
+      {/* Hidden Extra File Folder picker (always mounted across tabs) */}
       <input
         ref={refFolderInputRef}
         type="file"
@@ -893,7 +1235,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length && onSelectReferenceFolder) {
-            onSelectReferenceFolder(e.target.files);
+            const snapshot = Array.from(e.target.files);
+            e.target.value = '';
+            onSelectReferenceFolder(snapshot);
+          } else {
+            e.target.value = '';
+          }
+        }}
+      />
+      <input
+        ref={orderedInputRef}
+        type="file"
+        accept=".xlsx,.xls,.csv"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            if (onUploadReferenceFile) onUploadReferenceFile('ordered', f);
+            else if (onUploadOrderedCustomer) onUploadOrderedCustomer(f);
           }
           e.target.value = '';
         }}
@@ -922,10 +1281,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0}
+            disabled={files.length === 0 && !hasAnyExtraPreviewFile}
             onClick={() => {
-              if (activePreviewFile) {
+              if (activeRefRolePreview) {
+                handleOpenReferencePreview(activeRefRolePreview);
+              } else if (activePreviewFile) {
                 handleOpenFilePreview(activePreviewFile.id);
+              } else if (effectiveRefs.mainCohort) {
+                handleOpenReferencePreview('mainCohort');
+              } else if (effectiveRefs.allCityCold) {
+                handleOpenReferencePreview('allCityCold');
               }
             }}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
@@ -979,7 +1344,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            onClick={handleOpenErrorsTab}
+            onClick={() => handleOpenErrorsTab()}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
               subTab === 'errors'
                 ? 'border-[#d97706] text-[#92400e]'
@@ -1051,6 +1416,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               onClick={() => {
                 onClearAll();
                 setSelectedErrorKeys(new Set());
+                setSelectedErrorFileId('all');
                 setSubTab('files');
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
@@ -1065,10 +1431,70 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       {/* Main Content Viewport */}
       <div className="flex-1 w-full overflow-auto min-h-0">
         {subTab === 'files' ? (
-          <div className="w-full px-6 py-5 space-y-4">
-            {/* Empty-State Dropzone (when files are loaded, Upload More Files sits right beside the queue header & top bar) */}
+          <div className="w-full px-6 py-4 space-y-4">
+            {/* Section 1: Extra File Folder + 2 Reference Files directly underneath */}
+            <section className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
+                    <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
+                    Extra File Folder
+                  </span>
+                  {extraFolderName ? (
+                    <span
+                      className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 font-mono text-[10.5px] text-[#14532d]"
+                      title={`Selected folder: ${extraFolderName}`}
+                    >
+                      {extraFolderName}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-[#64748b]">
+                      Auto-picks Main Cohort.xlsx &amp; Extra_File\All City Cold.csv
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onOpenLeadStatusMapping && (
+                    <button
+                      type="button"
+                      onClick={onOpenLeadStatusMapping}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                        effectiveUnmatchedLeadCount > 0
+                          ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
+                          : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                      }`}
+                    >
+                      {effectiveUnmatchedLeadCount > 0 ? (
+                        <AlertTriangle className="h-3.5 w-3.5 text-[#d97706]" />
+                      ) : (
+                        <Tag className="h-3.5 w-3.5" />
+                      )}
+                      Lead_Status Map
+                      {effectiveUnmatchedLeadCount > 0
+                        ? ` (${effectiveUnmatchedLeadCount} unmatched)`
+                        : uniqueLeadStatusCount > 0
+                          ? ` (${uniqueLeadStatusCount} matched)`
+                          : ''}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
+                    onClick={() => refFolderInputRef.current?.click()}
+                    title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Extra File Folder Select
+                  </button>
+                </div>
+              </div>
+              <div className="p-3.5">{renderExtraFileCards()}</div>
+            </section>
+
+            {/* Section 2: Call Details header + Empty Dropzone (table appears directly below when files exist) */}
             {files.length === 0 && (
-              <div
+              <section
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -1080,128 +1506,48 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   setIsDraggingUpload(false);
                 }}
                 onDrop={handleDropUpload}
-                className={`w-full rounded-xl border px-8 py-12 transition-colors ${
+                className={`w-full rounded-xl border overflow-hidden transition-colors ${
                   isDraggingUpload
-                    ? 'border-[#15803d] bg-[#ecfdf5] ring-2 ring-[#15803d]/15'
-                    : 'border-[#cbd5e1] border-dashed bg-white'
+                    ? 'border-[#15803d] bg-[#ecfdf5]/50 ring-2 ring-[#15803d]/15'
+                    : 'border-[#e2e8f0] bg-white'
                 }`}
               >
-                <div className="max-w-xl mx-auto flex flex-col items-center text-center gap-4">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0]">
-                    <FolderOpen className="h-6 w-6" />
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
+                      <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                      Call Details
+                    </span>
+                    <span className="font-mono text-[11px] text-[#64748b] tabular-nums">
+                      0 Files
+                    </span>
                   </div>
-                  <div className="space-y-1">
-                    <h2 className="text-base font-bold tracking-tight text-[#0f172a]">
-                      Files &amp; Folder
-                    </h2>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isCombining || isScanningErrors}
+                    onClick={() => inputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Upload Files
+                  </button>
+                </div>
+                <div className="px-4 py-6 flex flex-col sm:flex-row items-center justify-center gap-2 text-xs text-[#64748b]">
+                  <Upload className="h-4 w-4 text-[#94a3b8] shrink-0" />
+                  <span>
+                    Drag &amp; drop Call Details CSV or Excel files here, or click{' '}
                     <button
                       type="button"
                       disabled={isCombining || isScanningErrors}
                       onClick={() => inputRef.current?.click()}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                     >
-                      <Upload className="h-4 w-4" />
                       Upload Files
                     </button>
-                    <button
-                      type="button"
-                      disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
-                      onClick={() => refFolderInputRef.current?.click()}
-                      title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
-                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                    >
-                      <FolderOpen className="h-4 w-4 text-[#15803d]" />
-                      Extra File Folder Select
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Extra File Folder Bar (always available so user can pick or inspect auto-selected files) */}
-            <div className="w-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
-                <button
-                  type="button"
-                  disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
-                  onClick={() => refFolderInputRef.current?.click()}
-                  title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap disabled:opacity-50 shrink-0"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  Extra File Folder Select
-                </button>
-                {extraFolderName && (
-                  <span
-                    className="inline-flex items-center gap-1 rounded bg-white border border-[#bbf7d0] px-2 py-0.5 font-mono text-[11px] text-[#14532d]"
-                    title={`Selected folder: ${extraFolderName}`}
-                  >
-                    <Link2 className="h-3 w-3 text-[#15803d] shrink-0" />
-                    {extraFolderName}
                   </span>
-                )}
-                {(
-                  [
-                    { role: 'mainCohort' as ReferenceFileRole, label: 'Main Cohort' },
-                    { role: 'allCityCold' as ReferenceFileRole, label: 'All City Cold' },
-                  ] as const
-                ).map((item) => {
-                  const meta = effectiveRefs[item.role];
-                  const loading = effectiveRefLoading[item.role];
-                  const relPath = extraFolderPaths?.[item.role];
-                  if (!meta && !loading) return null;
-                  return (
-                    <span
-                      key={item.role}
-                      title={relPath || meta?.fileName}
-                      className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#0f172a]"
-                    >
-                      <span className="font-sans font-semibold text-[#14532d]">
-                        {item.label}:
-                      </span>
-                      {loading ? (
-                        <span className="inline-flex items-center gap-1 text-[#15803d]">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          Loading…
-                        </span>
-                      ) : meta ? (
-                        <span className="tabular-nums">
-                          {meta.fileName} ({meta.uniqueMsisdns.toLocaleString()})
-                          {item.role === 'allCityCold' && allCityColdFixed && (
-                            <Lock className="inline h-2.5 w-2.5 ml-1 text-[#15803d]" />
-                          )}
-                        </span>
-                      ) : null}
-                    </span>
-                  );
-                })}
-                {!effectiveRefs.mainCohort &&
-                  !effectiveRefs.allCityCold &&
-                  !effectiveRefLoading.mainCohort &&
-                  !effectiveRefLoading.allCityCold && (
-                    <span className="text-[11px] text-[#475569]">
-                      Auto-selects Main Cohort.xlsx &amp; Extra_File\All City Cold.csv from the chosen folder
-                    </span>
-                  )}
-              </div>
-              {onOpenLeadStatusMapping && (
-                <button
-                  type="button"
-                  onClick={onOpenLeadStatusMapping}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
-                    effectiveUnmatchedLeadCount > 0
-                      ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e]'
-                      : 'border-[#bbf7d0] bg-white text-[#15803d]'
-                  }`}
-                >
-                  <Tag className="h-3 w-3" />
-                  Lead_Status Map
-                  {effectiveUnmatchedLeadCount > 0 ? ` (${effectiveUnmatchedLeadCount})` : ''}
-                </button>
-              )}
-            </div>
+                </div>
+              </section>
+            )}
 
             {/* Batch Indexing Progress Strip */}
             {isInspecting && inspectBatchProgress && (
@@ -1231,7 +1577,31 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
-            {/* Unified 15-Column Verification Summary */}
+            {/* Exact Per-File Upload/Inspect Errors Alert */}
+            {erroredUploadFiles.length > 0 && (
+              <div
+                role="alert"
+                className="w-full rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-xs text-[#991b1b] space-y-1.5"
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
+                  <span>
+                    {erroredUploadFiles.length} file{erroredUploadFiles.length === 1 ? '' : 's'} failed to read:
+                  </span>
+                </div>
+                <ul className="space-y-1 pl-6 list-disc font-mono text-[11px]">
+                  {erroredUploadFiles.map((f) => (
+                    <li key={f.id}>
+                      <span className="font-semibold text-[#7f1d1d]">{f.file.name}</span>
+                      {' — '}
+                      <span>{f.error || 'Could not inspect file.'}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Unified 15-Column Verification Summary + Global Min/Max Date */}
             {formatSummary.inspectedCount > 0 && (
               <div
                 className={`w-full flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
@@ -1240,7 +1610,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     : 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
                 }`}
               >
-                <div className="flex items-center gap-2.5 font-medium">
+                <div className="flex flex-wrap items-center gap-2.5 font-medium min-w-0">
                   {formatSummary.allMatch ? (
                     <>
                       <ShieldCheck className="h-4 w-4 text-[#15803d] shrink-0" />
@@ -1254,9 +1624,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       <ShieldAlert className="h-4 w-4 text-[#dc2626] shrink-0" />
                       <span>
                         {formatSummary.mismatchedCount} of {formatSummary.inspectedCount} file
-                        {formatSummary.inspectedCount === 1 ? '' : 's'} differ from the 15-column standard format. Click any file to inspect.
+                        {formatSummary.inspectedCount === 1 ? '' : 's'} differ from standard format:{' '}
+                        <span className="font-mono font-semibold">
+                          {formatSummary.mismatchedFiles.map((m) => m.name).join(', ')}
+                        </span>
                       </span>
                     </>
+                  )}
+                  {(overallDateRange.minDate || overallDateRange.maxDate) && (
+                    <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
+                      <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                      <span>
+                        Min Date: <strong className="text-[#0f172a]">{overallDateRange.minDate ?? '—'}</strong>
+                      </span>
+                      <span className="text-[#cbd5e1]">·</span>
+                      <span>
+                        Max Date: <strong className="text-[#0f172a]">{overallDateRange.maxDate ?? '—'}</strong>
+                      </span>
+                    </div>
                   )}
                 </div>
                 <button
@@ -1293,10 +1678,27 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#64748b]">
-                    Combine Queue · {files.length} {files.length === 1 ? 'File' : 'Files'}
-                  </span>
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0f172a]">
+                      <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                      Call Details
+                    </span>
+                    <span className="font-mono text-[11px] text-[#64748b] tabular-nums">
+                      {files.length} {files.length === 1 ? 'File' : 'Files'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {(overallDateRange.minDate || overallDateRange.maxDate) && (
+                      <span className="inline-flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#334155]">
+                        <span>
+                          Min Date: <strong className="text-[#0f172a]">{overallDateRange.minDate ?? '—'}</strong>
+                        </span>
+                        <span className="text-[#cbd5e1]">·</span>
+                        <span>
+                          Max Date: <strong className="text-[#0f172a]">{overallDateRange.maxDate ?? '—'}</strong>
+                        </span>
+                      </span>
+                    )}
                     <span className="font-mono text-[11px] tabular-nums text-[#64748b]">
                       {totalRows.toLocaleString()} total rows · {formatBytes(totalSize)}
                     </span>
@@ -1304,15 +1706,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       type="button"
                       disabled={isCombining || isScanningErrors}
                       onClick={() => inputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-[#15803d]/30 bg-[#ecfdf5] hover:bg-[#dcfce7] text-[#15803d] transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      <Upload className="h-3 w-3" />
-                      Add Files
+                      <Upload className="h-3.5 w-3.5" />
+                      Upload Files
                     </button>
                   </div>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-xs">
+                  <table className="w-max min-w-full border-collapse text-left text-xs">
                     <thead className="bg-white border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
                       <tr>
                         <th className="w-24 px-4 py-2.5 font-semibold">Order</th>
@@ -1320,10 +1722,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         <th className="w-16 px-4 py-2.5 font-semibold">Format</th>
                         <th className="w-28 px-4 py-2.5 font-semibold text-right">Rows</th>
                         <th className="w-24 px-4 py-2.5 font-semibold text-right">Size</th>
-                        <th className="w-52 px-4 py-2.5 font-semibold">15-Col Schema</th>
-                        <th className="w-28 px-4 py-2.5 font-semibold">Cross-File</th>
-                        <th className="w-36 px-4 py-2.5 font-semibold">Read Status</th>
-                        <th className="w-32 px-4 py-2.5 font-semibold text-right">Actions</th>
+                        <th className="w-56 px-4 py-2.5 font-semibold">Min / Max Date</th>
+                        <th className="w-48 px-4 py-2.5 font-semibold">15-Col Schema</th>
+                        <th className="w-28 px-4 py-2.5 font-semibold">Validation</th>
+                        <th className="w-24 px-4 py-2.5 font-semibold">Cross-File</th>
+                        <th className="w-32 px-4 py-2.5 font-semibold">Read Status</th>
+                        <th className="w-28 px-4 py-2.5 font-semibold text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#f1f5f9]">
@@ -1331,6 +1735,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         const schema = getSchemaStatus(item);
                         const isDragTarget = dragOverFileId === item.id && draggedFileId !== item.id;
                         const fmt = item.formatReport;
+                        const fileErrSummary = errorFileSummaryMap.get(item.id);
 
                         return (
                           <tr
@@ -1362,11 +1767,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               setDragOverFileId(null);
                             }}
                             className={`h-11 transition-colors ${
-                              isDragTarget
-                                ? 'bg-[#ecfdf5] ring-2 ring-inset ring-[#15803d]'
-                                : draggedFileId === item.id
-                                  ? 'opacity-50 bg-[#f8fafc]'
-                                  : 'hover:bg-[#f8fafc]'
+                              item.status === 'error'
+                                ? 'bg-[#fef2f2]/60 hover:bg-[#fef2f2]'
+                                : isDragTarget
+                                  ? 'bg-[#ecfdf5] ring-2 ring-inset ring-[#15803d]'
+                                  : draggedFileId === item.id
+                                    ? 'opacity-50 bg-[#f8fafc]'
+                                    : 'hover:bg-[#f8fafc]'
                             }`}
                           >
                             <td className="px-4 py-2">
@@ -1396,8 +1803,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 className="group flex items-center gap-2 min-w-0 text-left cursor-pointer"
                                 title="Click to preview rows and inspect 15-column format"
                               >
-                                <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                                <span className="font-semibold text-[#0f172a] group-hover:text-[#15803d] group-hover:underline truncate max-w-[340px]">
+                                <FileSpreadsheet
+                                  className={`h-4 w-4 shrink-0 ${
+                                    item.status === 'error' ? 'text-[#dc2626]' : 'text-[#15803d]'
+                                  }`}
+                                />
+                                <span
+                                  className={`font-semibold group-hover:underline truncate max-w-[280px] ${
+                                    item.status === 'error'
+                                      ? 'text-[#dc2626]'
+                                      : 'text-[#0f172a] group-hover:text-[#15803d]'
+                                  }`}
+                                >
                                   {item.file.name}
                                 </span>
                               </button>
@@ -1412,6 +1829,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             </td>
                             <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b]">
                               {formatBytes(item.file.size)}
+                            </td>
+                            <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#475569] whitespace-nowrap">
+                              {item.minDate || item.maxDate ? (
+                                <span>
+                                  {item.minDate ?? '—'}{' '}
+                                  <span className="text-[#94a3b8]">→</span>{' '}
+                                  {item.maxDate ?? '—'}
+                                </span>
+                              ) : (
+                                <span className="text-[#94a3b8]">—</span>
+                              )}
                             </td>
                             <td className="px-4 py-2">
                               {item.error ? (
@@ -1444,6 +1872,40 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 </button>
                               ) : (
                                 <span className="text-[#94a3b8]">Checking…</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap">
+                              {item.status === 'error' ? (
+                                <span className="inline-flex items-center gap-1 font-semibold text-[#dc2626]">
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                  Read error
+                                </span>
+                              ) : hasScannedErrors && fileErrSummary ? (
+                                fileErrSummary.errorCount > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenErrorsTab(item.id)}
+                                    className="inline-flex items-center gap-1 rounded border border-[#fcd34d] bg-[#fffbeb] hover:bg-[#fef3c7] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#b45309] cursor-pointer"
+                                    title={`View errors in ${item.file.name}`}
+                                  >
+                                    <AlertTriangle className="h-3 w-3 shrink-0 text-[#d97706]" />
+                                    {fileErrSummary.errorCount.toLocaleString()} err
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#15803d]">
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                    0 err
+                                  </span>
+                                )
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isInspecting || isScanningErrors}
+                                  onClick={() => handleOpenErrorsTab(item.id)}
+                                  className="text-[11px] text-[#64748b] hover:text-[#0f172a] hover:underline cursor-pointer disabled:opacity-40"
+                                >
+                                  Scan
+                                </button>
                               )}
                             </td>
                             <td className="px-4 py-2">
@@ -1538,51 +2000,123 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             {/* Clean Preview Toolbar */}
             <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 py-2.5 border-b border-[#e2e8f0] bg-white shrink-0">
               <div className="flex flex-wrap items-center gap-3">
-                {subTab === 'filePreview' && activePreviewFile ? (
+                {subTab === 'filePreview' && (activePreviewFile || activeRefRolePreview) ? (
                   <>
                     <select
                       aria-label="Select file to preview"
-                      value={activePreviewFile.id}
-                      onChange={(e) => handleOpenFilePreview(e.target.value)}
-                      className="max-w-[300px] rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 text-xs font-semibold text-[#0f172a] focus:border-[#15803d] focus:bg-white focus:outline-none cursor-pointer"
+                      value={
+                        activeRefRolePreview
+                          ? `__ref__:${activeRefRolePreview}`
+                          : activePreviewFile?.id ?? ''
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val.startsWith('__ref__:')) {
+                          handleOpenReferencePreview(val.slice(8) as ReferenceFileRole);
+                        } else {
+                          handleOpenFilePreview(val);
+                        }
+                      }}
+                      className="max-w-[320px] rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 text-xs font-semibold text-[#0f172a] focus:border-[#15803d] focus:bg-white focus:outline-none cursor-pointer"
                     >
-                      {files.map((f, i) => (
-                        <option key={f.id} value={f.id}>
-                          #{i + 1} · {f.file.name} ({(f.rowCount ?? 0).toLocaleString()} rows)
-                        </option>
-                      ))}
+                      {files.length > 0 && (
+                        <optgroup label="Call Details">
+                          {files.map((f, i) => (
+                            <option key={f.id} value={f.id}>
+                              #{i + 1} · {f.file.name} ({(f.rowCount ?? 0).toLocaleString()} rows)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {hasAnyExtraPreviewFile && (
+                        <optgroup label="Extra Reference Files">
+                          {effectiveRefs.mainCohort && (
+                            <option value="__ref__:mainCohort">
+                              Main Cohort · {effectiveRefs.mainCohort.fileName} (
+                              {effectiveRefs.mainCohort.totalRows.toLocaleString()} rows)
+                            </option>
+                          )}
+                          {effectiveRefs.allCityCold && (
+                            <option value="__ref__:allCityCold">
+                              All City Cold · {effectiveRefs.allCityCold.fileName} (
+                              {effectiveRefs.allCityCold.totalRows.toLocaleString()} rows)
+                            </option>
+                          )}
+                        </optgroup>
+                      )}
                     </select>
 
-                    {activePreviewFile.formatReport && (
-                      <button
-                        type="button"
-                        onClick={() => setShowSchemaDetails((v) => !v)}
-                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
-                          activePreviewFile.formatReport.isMatch
-                            ? 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
-                            : 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
-                        }`}
-                      >
-                        {activePreviewFile.formatReport.isMatch ? (
-                          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                        ) : (
-                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                        )}
-                        <span>
-                          {activePreviewFile.formatReport.isMatch
-                            ? '15/15 Format Verified'
-                            : `Format Mismatch (${activePreviewFile.formatReport.matchedCount}/15)`}
+                    {activeRefRolePreview && effectiveRefs[activeRefRolePreview] ? (
+                      <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-1.5 font-mono text-[11px] text-[#14532d] tabular-nums">
+                        <span className="font-sans font-semibold text-[#15803d]">
+                          {activeRefRolePreview === 'mainCohort' ? 'Main Cohort' : 'All City Cold'}
                         </span>
-                        {showSchemaDetails ? (
-                          <ChevronUp className="h-3.5 w-3.5 opacity-75" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+                        <span className="text-[#86efac]">·</span>
+                        <span>{formatBytes(effectiveRefs[activeRefRolePreview]!.fileSize)}</span>
+                        <span className="text-[#86efac]">·</span>
+                        <span>
+                          {effectiveRefs[activeRefRolePreview]!.totalRows.toLocaleString()} rows
+                        </span>
+                        <span className="text-[#86efac]">·</span>
+                        <span>
+                          {effectiveRefs[activeRefRolePreview]!.uniqueMsisdns.toLocaleString()} MSISDNs
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        {activePreviewFile?.formatReport && (
+                          <button
+                            type="button"
+                            onClick={() => setShowSchemaDetails((v) => !v)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                              activePreviewFile.formatReport.isMatch
+                                ? 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                                : 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+                            }`}
+                          >
+                            {activePreviewFile.formatReport.isMatch ? (
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {activePreviewFile.formatReport.isMatch
+                                ? '15/15 Format Verified'
+                                : `Format Mismatch (${activePreviewFile.formatReport.matchedCount}/15)`}
+                            </span>
+                            {showSchemaDetails ? (
+                              <ChevronUp className="h-3.5 w-3.5 opacity-75" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+                            )}
+                          </button>
                         )}
-                      </button>
+                        {(activePreviewFile?.minDate ||
+                          activePreviewFile?.maxDate ||
+                          previewData.minDate ||
+                          previewData.maxDate) && (
+                          <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
+                            <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                            <span>
+                              Min Date:{' '}
+                              <strong className="text-[#0f172a]">
+                                {activePreviewFile?.minDate ?? previewData.minDate ?? '—'}
+                              </strong>
+                            </span>
+                            <span className="text-[#cbd5e1]">·</span>
+                            <span>
+                              Max Date:{' '}
+                              <strong className="text-[#0f172a]">
+                                {activePreviewFile?.maxDate ?? previewData.maxDate ?? '—'}
+                              </strong>
+                            </span>
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 ) : (
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0f172a]">
                       <Layers className="h-4 w-4 text-[#15803d]" />
                       Combined Dataset
@@ -1590,21 +2124,47 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     <span className="text-[#cbd5e1]">·</span>
                     <span className="font-mono text-xs tabular-nums text-[#475569]">
                       {files.length} {files.length === 1 ? 'file' : 'files'} ·{' '}
-                      {previewData.totalRows.toLocaleString()} rows
+                      {previewData.totalRows.toLocaleString()} unique rows
                     </span>
-                    {formatSummary.inspectedCount > 0 && (
-                      <>
-                        <span className="text-[#cbd5e1]">·</span>
-                        <span
-                          className={`inline-flex items-center gap-1 text-xs font-semibold ${
-                            formatSummary.allMatch ? 'text-[#15803d]' : 'text-[#d97706]'
-                          }`}
-                        >
-                          {formatSummary.allMatch
-                            ? 'Schema Verified'
-                            : `${formatSummary.mismatchedCount} mismatch`}
+                    <span className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#ecfdf5] px-2 py-0.5 text-[11px] font-semibold text-[#15803d]">
+                      Sorted: Date &amp; Time ↑
+                    </span>
+                    {(previewData.duplicatesRemoved ?? 0) > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded border border-[#bae6fd] bg-[#f0f9ff] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0369a1] tabular-nums">
+                        {previewData.duplicatesRemoved!.toLocaleString()} duplicates removed
+                      </span>
+                    )}
+                    {(previewData.minDate ||
+                      previewData.maxDate ||
+                      overallDateRange.minDate ||
+                      overallDateRange.maxDate) && (
+                      <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
+                        <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                        <span>
+                          Min Date:{' '}
+                          <strong className="text-[#0f172a]">
+                            {previewData.minDate ?? overallDateRange.minDate ?? '—'}
+                          </strong>
                         </span>
-                      </>
+                        <span className="text-[#cbd5e1]">·</span>
+                        <span>
+                          Max Date:{' '}
+                          <strong className="text-[#0f172a]">
+                            {previewData.maxDate ?? overallDateRange.maxDate ?? '—'}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                    {formatSummary.inspectedCount > 0 && (
+                      <span
+                        className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                          formatSummary.allMatch ? 'text-[#15803d]' : 'text-[#d97706]'
+                        }`}
+                      >
+                        {formatSummary.allMatch
+                          ? 'Schema Verified'
+                          : `${formatSummary.mismatchedCount} mismatch`}
+                      </span>
                     )}
                   </div>
                 )}
@@ -1723,6 +2283,26 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {subTab === 'combinedPreview' && isLoadingPreview && combinePreviewProgress && (
+              <div className="w-full px-6 py-2.5 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0">
+                <div className="flex items-center justify-between gap-2 text-xs mb-1">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#14532d]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+                    {combinePreviewProgress.phase}
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-[#15803d]">
+                    {combinePreviewProgress.percent}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#15803d] transition-all duration-150"
+                    style={{ width: `${Math.max(3, combinePreviewProgress.percent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Organized 15-Column Schema Matrix (Structured Hairline Grid) */}
             {subTab === 'filePreview' && activePreviewFile?.formatReport && showSchemaDetails && (
@@ -1963,6 +2543,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         {formatDuration(customerMappingDurationMs)}
                       </div>
                     )}
+                    {(overallDateRange.minDate || overallDateRange.maxDate) && (
+                      <div className="pl-3.5 inline-flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#475569]">
+                        <Calendar className="h-3 w-3 text-[#15803d] shrink-0" />
+                        <span>
+                          Min Date: <strong className="text-[#0f172a]">{overallDateRange.minDate ?? '—'}</strong>
+                        </span>
+                        <span className="text-[#cbd5e1]">·</span>
+                        <span>
+                          Max Date: <strong className="text-[#0f172a]">{overallDateRange.maxDate ?? '—'}</strong>
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2080,362 +2672,260 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {/* 3 Reference Files Strip + Auto Folder Selection + Lead_Status Mapping */}
-            <div className="w-full px-6 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 space-y-2">
-              <input
-                ref={orderedInputRef}
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) {
-                    if (onUploadReferenceFile) onUploadReferenceFile('ordered', f);
-                    else if (onUploadOrderedCustomer) onUploadOrderedCustomer(f);
-                  }
-                  e.target.value = '';
-                }}
-              />
-              <input
-                ref={mainCohortInputRef}
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f && onUploadReferenceFile) onUploadReferenceFile('mainCohort', f);
-                  e.target.value = '';
-                }}
-              />
-              <input
-                ref={allCityColdInputRef}
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f && onUploadReferenceFile) onUploadReferenceFile('allCityCold', f);
-                  e.target.value = '';
-                }}
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#0f172a]">
-                    <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
-                    Extra Files (2):
-                  </span>
-                  <button
-                    type="button"
-                    disabled={isExportingCustomerMapping}
-                    onClick={() => refFolderInputRef.current?.click()}
-                    title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    Extra File Folder Select
-                  </button>
-                  {extraFolderName && (
-                    <span
-                      className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#334155]"
-                      title={`Selected folder: ${extraFolderName}`}
-                    >
-                      {extraFolderName}
-                    </span>
-                  )}
-                </div>
+            {/* Extra Reference Files Panel (auto-expanded when loading, empty, or errored; collapsible when loaded) */}
+            {(() => {
+              const anyRefLoading = effectiveRefLoading.mainCohort || effectiveRefLoading.allCityCold;
+              const anyRefError = Boolean(effectiveRefErrors.mainCohort || effectiveRefErrors.allCityCold);
+              const bothRefsLoaded = Boolean(effectiveRefs.mainCohort && effectiveRefs.allCityCold);
+              const showExtraCards = cmExtraExpanded || anyRefLoading || anyRefError || !bothRefsLoaded;
+              return (
+                <div className="w-full px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {onOpenLeadStatusMapping && (
-                    <button
-                      type="button"
-                      onClick={onOpenLeadStatusMapping}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
-                        effectiveUnmatchedLeadCount > 0
-                          ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
-                          : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
-                      }`}
-                    >
-                      {effectiveUnmatchedLeadCount > 0 ? (
-                        <AlertTriangle className="h-3.5 w-3.5 text-[#d97706]" />
-                      ) : (
-                        <Tag className="h-3.5 w-3.5" />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#0f172a] whitespace-nowrap">
+                        <Link2 className="h-3.5 w-3.5 text-[#15803d]" />
+                        Extra Files
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isExportingCustomerMapping}
+                        onClick={() => refFolderInputRef.current?.click()}
+                        title="Select folder (e.g. Telesales_Lead) to auto-pick Main Cohort.xlsx and Extra_File\All City Cold.csv"
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        Extra File Folder Select
+                      </button>
+                      {extraFolderName && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#334155]"
+                          title={`Selected folder: ${extraFolderName}`}
+                        >
+                          {extraFolderName}
+                        </span>
                       )}
-                      Lead_Status Map
-                      {effectiveUnmatchedLeadCount > 0
-                        ? ` (${effectiveUnmatchedLeadCount} unmatched)`
-                        : uniqueLeadStatusCount > 0
-                          ? ` (${uniqueLeadStatusCount} matched)`
-                          : ''}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {(
-                  [
-                    {
-                      role: 'mainCohort' as ReferenceFileRole,
-                      label: 'Main Cohort.xlsx',
-                      hint: 'Lifetime_Placed → Order_Count, TS_Placed → TS_Order, Status',
-                      matched: customerMappingStats?.mainCohortMatchedCount,
-                      inputRef: mainCohortInputRef,
-                      isFixed: false,
-                    },
-                    {
-                      role: 'allCityCold' as ReferenceFileRole,
-                      label: 'All City Cold.csv',
-                      hint: 'Lead_Source (1st priority, AQN mapped, Fixed)',
-                      matched: customerMappingStats?.allCityColdMatchedCount,
-                      inputRef: allCityColdInputRef,
-                      isFixed: allCityColdFixed,
-                    },
-                  ] as const
-                ).map((slot) => {
-                  const meta = effectiveRefs[slot.role];
-                  const loading = effectiveRefLoading[slot.role];
-                  const prog = referenceProgress?.[slot.role];
-                  const errMsg = effectiveRefErrors[slot.role];
-                  return (
-                    <div
-                      key={slot.role}
-                      className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
-                        meta
-                          ? slot.role === 'allCityCold' && slot.isFixed
-                            ? 'border-[#86efac] bg-[#f0fdf4]'
-                            : 'border-[#cbd5e1] bg-white'
-                          : 'border-dashed border-[#cbd5e1] bg-white/70'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-semibold text-[#0f172a] truncate">
-                            {slot.label}
+                      {!showExtraCards && bothRefsLoaded && (
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[#475569] tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-[#15803d]">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <strong className="font-sans">Main Cohort</strong>
+                            <span>{formatBytes(effectiveRefs.mainCohort!.fileSize)}</span>
+                            <span className="text-[#94a3b8]">·</span>
+                            <span>{effectiveRefs.mainCohort!.totalRows.toLocaleString()} rows</span>
                           </span>
-                          {slot.role === 'allCityCold' && onToggleAllCityColdFixed && (
-                            <button
-                              type="button"
-                              onClick={onToggleAllCityColdFixed}
-                              title={
-                                allCityColdFixed
-                                  ? 'Fixed: folder re-selection will keep this file'
-                                  : 'Unlocked: folder selection can replace this file'
-                              }
-                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
-                                allCityColdFixed
-                                  ? 'bg-[#dcfce7] text-[#15803d]'
-                                  : 'bg-[#f1f5f9] text-[#64748b]'
-                              }`}
-                            >
-                              {allCityColdFixed ? (
-                                <Lock className="h-2.5 w-2.5" />
-                              ) : (
-                                <Unlock className="h-2.5 w-2.5" />
-                              )}
-                              {allCityColdFixed ? 'Fixed' : 'Auto'}
-                            </button>
-                          )}
+                          <span className="text-[#cbd5e1]">|</span>
+                          <span className="inline-flex items-center gap-1 text-[#15803d]">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <strong className="font-sans">All City Cold</strong>
+                            <span>{formatBytes(effectiveRefs.allCityCold!.fileSize)}</span>
+                            <span className="text-[#94a3b8]">·</span>
+                            <span>{effectiveRefs.allCityCold!.totalRows.toLocaleString()} rows</span>
+                            {allCityColdFixed && <Lock className="h-2.5 w-2.5" />}
+                          </span>
                         </div>
-                        {loading ? (
-                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-[#15803d]">
-                            <Loader2 className="h-3 w-3 animate-spin shrink-0" />
-                            <span>
-                              Loading{prog ? ` ${prog.percent}% (${prog.rowsLoaded.toLocaleString()})` : '…'}
-                            </span>
-                          </div>
-                        ) : meta ? (
-                          <div className="space-y-0.5">
-                            <div className="truncate font-mono text-[10px] text-[#475569] tabular-nums" title={extraFolderPaths?.[slot.role] || meta.fileName}>
-                              <span className="text-[#15803d] font-semibold">{meta.fileName}</span>
-                              {' · '}
-                              {meta.uniqueMsisdns.toLocaleString()} MSISDNs
-                              {slot.matched !== undefined && (
-                                <span className="text-[#0369a1] font-semibold">
-                                  {' · '}Match {slot.matched.toLocaleString()}
-                                </span>
-                              )}
-                            </div>
-                            {slot.role === 'mainCohort' && (
-                              <div className="truncate font-mono text-[9.5px] tabular-nums">
-                                <span className={meta.orderCountHeader ? 'text-[#15803d]' : 'text-[#b45309] font-semibold'}>
-                                  Order_Count ← {meta.orderCountHeader ? `${meta.orderCountHeader} (${(meta.orderCountNonNullCount ?? 0).toLocaleString()})` : 'Not found'}
-                                </span>
-                                {' · '}
-                                <span className={meta.tsOrderHeader ? 'text-[#15803d]' : 'text-[#b45309] font-semibold'}>
-                                  TS_Order ← {meta.tsOrderHeader ? `${meta.tsOrderHeader} (${(meta.tsOrderNonNullCount ?? 0).toLocaleString()})` : 'Not found'}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="truncate text-[10px] text-[#94a3b8]">{slot.hint}</div>
-                        )}
-                        {errMsg && (
-                          <div className="truncate text-[10px] font-medium text-[#dc2626]" title={errMsg}>
-                            {errMsg}
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onOpenLeadStatusMapping && (
                         <button
                           type="button"
-                          disabled={loading || isExportingCustomerMapping}
-                          onClick={() => slot.inputRef.current?.click()}
-                          className="rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2 py-0.5 text-[10px] font-semibold text-[#334155] disabled:opacity-50 cursor-pointer"
+                          onClick={onOpenLeadStatusMapping}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                            effectiveUnmatchedLeadCount > 0
+                              ? 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
+                              : 'border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                          }`}
                         >
-                          {meta ? 'Replace' : 'Pick'}
+                          {effectiveUnmatchedLeadCount > 0 ? (
+                            <AlertTriangle className="h-3.5 w-3.5 text-[#d97706]" />
+                          ) : (
+                            <Tag className="h-3.5 w-3.5" />
+                          )}
+                          Lead_Status Map
+                          {effectiveUnmatchedLeadCount > 0
+                            ? ` (${effectiveUnmatchedLeadCount} unmatched)`
+                            : uniqueLeadStatusCount > 0
+                              ? ` (${uniqueLeadStatusCount} matched)`
+                              : ''}
                         </button>
-                        {meta && (onClearReferenceFile || slot.role === 'ordered') && (
-                          <button
-                            type="button"
-                            disabled={loading || isExportingCustomerMapping}
-                            onClick={() => {
-                              if (onClearReferenceFile) onClearReferenceFile(slot.role);
-                              else if (slot.role === 'ordered' && onClearOrderedCustomer) {
-                                onClearOrderedCustomer();
-                              }
-                            }}
-                            aria-label={`Remove ${slot.label}`}
-                            className="rounded p-0.5 text-[#dc2626] hover:bg-[#fef2f2] disabled:opacity-50 cursor-pointer"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        )}
-                      </div>
+                      )}
+                      {bothRefsLoaded && !anyRefLoading && !anyRefError && (
+                        <button
+                          type="button"
+                          onClick={() => setCmExtraExpanded((v) => !v)}
+                          aria-label={cmExtraExpanded ? 'Collapse extra files' : 'Expand extra files'}
+                          className="inline-flex items-center gap-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2 py-1 text-[11px] font-medium text-[#475569] cursor-pointer whitespace-nowrap"
+                        >
+                          {cmExtraExpanded ? (
+                            <>
+                              <ChevronUp className="h-3.5 w-3.5" />
+                              Hide
+                            </>
+                          ) : (
+                            <>
+                              <ChevronDown className="h-3.5 w-3.5" />
+                              Details
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  </div>
 
-            {/* Category Tabs Bar */}
-            {customerMappingStats?.categoryCounts && (
-              <div className="w-full flex flex-wrap items-center gap-1.5 px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0">
-                <span className="text-[11px] font-semibold text-[#64748b] mr-1">
-                  Category:
-                </span>
-                {CATEGORY_OPTIONS.map((opt) => {
-                  const cnt = customerMappingStats.categoryCounts?.[opt.key] ?? 0;
-                  const isActive = cmCategoryFilter === opt.key;
-                  const isRegularPoor = opt.key === 'regular_lead_but_too_much_poor_connected';
-                  const isColdPoor = opt.key === 'cold_lead_but_too_much_poor_connected';
-                  const isSuper = opt.key === 'super_connected_customer';
-                  const activeCls = isRegularPoor
-                    ? 'bg-[#b45309] text-white'
-                    : isColdPoor
-                      ? 'bg-[#0369a1] text-white'
-                      : isSuper
-                        ? 'bg-[#15803d] text-white'
-                        : 'bg-[#0f172a] text-white';
+                  {showExtraCards && <div className="mt-2">{renderExtraFileCards()}</div>}
+                </div>
+              );
+            })()}
 
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => {
-                        setCmCategoryFilter(opt.key);
-                        setCmPage(1);
-                      }}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        isActive
-                          ? activeCls
-                          : 'bg-[#f1f5f9] text-[#475569] hover:text-[#0f172a] hover:bg-[#e2e8f0]'
-                      }`}
-                    >
-                      {opt.label}{' '}
-                      <span className={`font-mono tabular-nums ${isActive ? 'opacity-90' : 'text-[#64748b]'}`}>
-                        ({cnt.toLocaleString()})
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+            {/* Unified Filter Panel (Category, Source Priority, Excel Splits) */}
+            {(customerMappingStats?.categoryCounts ||
+              customerMappingStats?.leadSourceCounts ||
+              (customerMappingStats && cmSheetCount > 1)) && (
+              <div className="w-full px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0 space-y-1.5">
+                {customerMappingStats?.categoryCounts && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-16 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#94a3b8]">
+                      Category
+                    </span>
+                    {CATEGORY_OPTIONS.map((opt) => {
+                      const cnt = customerMappingStats.categoryCounts?.[opt.key] ?? 0;
+                      const isActive = cmCategoryFilter === opt.key;
+                      const isRegularPoor = opt.key === 'regular_lead_but_too_much_poor_connected';
+                      const isColdPoor = opt.key === 'cold_lead_but_too_much_poor_connected';
+                      const isSuper = opt.key === 'super_connected_customer';
+                      const activeCls = isRegularPoor
+                        ? 'bg-[#b45309] border-[#b45309] text-white'
+                        : isColdPoor
+                          ? 'bg-[#0369a1] border-[#0369a1] text-white'
+                          : isSuper
+                            ? 'bg-[#15803d] border-[#15803d] text-white'
+                            : 'bg-[#0f172a] border-[#0f172a] text-white';
 
-            {customerMappingStats?.leadSourceCounts && (
-              <div className="w-full flex flex-wrap items-center gap-1.5 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
-                <span className="text-[11px] font-semibold text-[#64748b] mr-1">
-                  Final_Lead_Mapping:
-                </span>
-                {LEAD_SOURCE_FILTER_OPTIONS.map((opt) => {
-                  const cnt = customerMappingStats.leadSourceCounts?.[opt.key] ?? 0;
-                  const isActive = cmLeadSourceFilter === opt.key;
-                  const activeCls =
-                    opt.key === 'allCityCold'
-                      ? 'bg-[#0369a1] text-white'
-                      : opt.key === 'mainCohort'
-                        ? 'bg-[#15803d] text-white'
-                        : opt.key === 'notFound'
-                          ? 'bg-[#dc2626] text-white'
-                          : 'bg-[#0f172a] text-white';
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => {
+                            setCmCategoryFilter(opt.key);
+                            setCmPage(1);
+                          }}
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            isActive
+                              ? `${activeCls} font-semibold`
+                              : 'border-[#e2e8f0] bg-[#f8fafc] text-[#475569] hover:text-[#0f172a] hover:bg-[#f1f5f9]'
+                          }`}
+                        >
+                          {opt.label}{' '}
+                          <span
+                            className={`font-mono tabular-nums text-[10.5px] ${
+                              isActive ? 'opacity-90' : 'text-[#64748b]'
+                            }`}
+                          >
+                            ({cnt.toLocaleString()})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => {
-                        setCmLeadSourceFilter(opt.key);
-                        setCmPage(1);
-                      }}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                        isActive
-                          ? activeCls
-                          : 'bg-white border border-[#e2e8f0] text-[#475569] hover:text-[#0f172a] hover:bg-[#f1f5f9]'
-                      }`}
-                    >
-                      {opt.label}{' '}
-                      <span className={`font-mono tabular-nums ${isActive ? 'opacity-90' : 'text-[#64748b]'}`}>
-                        ({cnt.toLocaleString()})
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                {(customerMappingStats?.leadSourceCounts ||
+                  (customerMappingStats && cmSheetCount > 1)) && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+                    {customerMappingStats?.leadSourceCounts && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="w-16 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#94a3b8]">
+                          Source
+                        </span>
+                        {LEAD_SOURCE_FILTER_OPTIONS.map((opt) => {
+                          const cnt = customerMappingStats.leadSourceCounts?.[opt.key] ?? 0;
+                          const isActive = cmLeadSourceFilter === opt.key;
+                          const activeCls =
+                            opt.key === 'mainCohort'
+                              ? 'bg-[#15803d] border-[#15803d] text-white'
+                              : opt.key === 'allCityCold'
+                                ? 'bg-[#0369a1] border-[#0369a1] text-white'
+                                : opt.key === 'notFound'
+                                  ? 'bg-[#dc2626] border-[#dc2626] text-white'
+                                  : 'bg-[#0f172a] border-[#0f172a] text-white';
 
-            {customerMappingStats && cmSheetCount > 1 && (
-              <div className="w-full flex flex-wrap items-center gap-1.5 px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0">
-                <span className="text-[11px] font-semibold text-[#64748b] mr-1">
-                  Excel Splits (900k / tab):
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCmActiveSheet(0);
-                    setCmPage(1);
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                    cmActiveSheet === 0
-                      ? 'bg-[#15803d] text-white'
-                      : 'bg-[#f1f5f9] text-[#475569] hover:text-[#0f172a]'
-                  }`}
-                >
-                  All ({cmTotalCustomers.toLocaleString()})
-                </button>
-                {Array.from({ length: cmSheetCount }, (_, i) => {
-                  const sheetNum = i + 1;
-                  const sheetRowsCount = Math.min(
-                    CUSTOMER_MAPPING_SHEET_SIZE,
-                    Math.max(0, cmTotalCustomers - i * CUSTOMER_MAPPING_SHEET_SIZE)
-                  );
-                  return (
-                    <button
-                      key={sheetNum}
-                      type="button"
-                      onClick={() => {
-                        setCmActiveSheet(sheetNum);
-                        setCmPage(1);
-                      }}
-                      className={`px-2.5 py-1 rounded-md text-xs font-mono transition-colors cursor-pointer ${
-                        cmActiveSheet === sheetNum
-                          ? 'bg-[#15803d] text-white font-semibold'
-                          : 'bg-[#f1f5f9] text-[#334155] hover:bg-[#e2e8f0]'
-                      }`}
-                    >
-                      Sheet{sheetNum} ({sheetRowsCount.toLocaleString()})
-                    </button>
-                  );
-                })}
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => {
+                                setCmLeadSourceFilter(opt.key);
+                                setCmPage(1);
+                              }}
+                              className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                isActive
+                                  ? `${activeCls} font-semibold`
+                                  : 'border-[#e2e8f0] bg-white text-[#475569] hover:text-[#0f172a] hover:bg-[#f8fafc]'
+                              }`}
+                            >
+                              {opt.label}{' '}
+                              <span
+                                className={`font-mono tabular-nums text-[10.5px] ${
+                                  isActive ? 'opacity-90' : 'text-[#64748b]'
+                                }`}
+                              >
+                                ({cnt.toLocaleString()})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {customerMappingStats && cmSheetCount > 1 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#94a3b8] mr-1">
+                          Splits (900k)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCmActiveSheet(0);
+                            setCmPage(1);
+                          }}
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            cmActiveSheet === 0
+                              ? 'bg-[#15803d] border-[#15803d] text-white font-semibold'
+                              : 'border-[#e2e8f0] bg-[#f8fafc] text-[#475569] hover:text-[#0f172a]'
+                          }`}
+                        >
+                          All ({cmTotalCustomers.toLocaleString()})
+                        </button>
+                        {Array.from({ length: cmSheetCount }, (_, i) => {
+                          const sheetNum = i + 1;
+                          const sheetRowsCount = Math.min(
+                            CUSTOMER_MAPPING_SHEET_SIZE,
+                            Math.max(0, cmTotalCustomers - i * CUSTOMER_MAPPING_SHEET_SIZE)
+                          );
+                          return (
+                            <button
+                              key={sheetNum}
+                              type="button"
+                              onClick={() => {
+                                setCmActiveSheet(sheetNum);
+                                setCmPage(1);
+                              }}
+                              className={`px-2 py-0.5 rounded-md border text-[11px] font-mono transition-colors cursor-pointer whitespace-nowrap ${
+                                cmActiveSheet === sheetNum
+                                  ? 'bg-[#15803d] border-[#15803d] text-white font-semibold'
+                                  : 'border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]'
+                              }`}
+                            >
+                              Sheet{sheetNum} ({sheetRowsCount.toLocaleString()})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2733,11 +3223,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                   : 'bg-[#fef2f2] text-[#dc2626] font-medium'
                             }`}
                             title={
-                              row.finalLeadSourceOrigin === 'allCityCold'
-                                ? 'Source: All City Cold (Lead_Source)'
-                                : row.finalLeadSourceOrigin === 'mainCohort'
-                                  ? 'Source: Main Cohort (Customer_Status_Details)'
-                                  : 'Not matched in All City Cold or Main Cohort (Created=0)'
+                              row.finalLeadSourceOrigin === 'mainCohort'
+                                ? 'Source: Main Cohort (Customer_Status_Details) — 1st priority'
+                                : row.finalLeadSourceOrigin === 'allCityCold'
+                                  ? 'Source: All City Cold (Lead_Source) — 2nd priority'
+                                  : 'Not matched in Main Cohort or All City Cold (Created=0)'
                             }
                           >
                             {row.finalLeadMapping || 'Created=0'}
@@ -2877,6 +3367,65 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
+            {erroredUploadFiles.length > 0 && (
+              <div className="px-6 py-2 border-b border-[#fecaca] bg-[#fef2f2] text-xs text-[#991b1b] shrink-0 flex flex-wrap items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
+                <span className="font-semibold">File read errors:</span>
+                {erroredUploadFiles.map((f) => (
+                  <span
+                    key={f.id}
+                    className="rounded border border-[#fecaca] bg-white px-2 py-0.5 font-mono text-[11px] text-[#991b1b]"
+                    title={f.error}
+                  >
+                    {f.file.name} ({f.error || 'Read failed'})
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {hasScannedErrors && filesWithErrorsList.length > 0 && (
+              <div className="px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748b] mr-1">
+                  Files with Errors:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedErrorFileId('all')}
+                  className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                    selectedErrorFileId === 'all'
+                      ? 'bg-[#0f172a] border-[#0f172a] text-white'
+                      : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f1f5f9]'
+                  }`}
+                >
+                  All Files ({totalErrors.toLocaleString()})
+                </button>
+                {filesWithErrorsList.map((summary) => {
+                  const active = selectedErrorFileId === summary.fileId;
+                  return (
+                    <button
+                      key={summary.fileId}
+                      type="button"
+                      onClick={() =>
+                        setSelectedErrorFileId(active ? 'all' : summary.fileId)
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer whitespace-nowrap transition-colors ${
+                        active
+                          ? 'bg-[#d97706] border-[#d97706] text-white font-semibold'
+                          : 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
+                      }`}
+                    >
+                      <span>
+                        #{summary.fileOrder} {summary.fileName}
+                      </span>
+                      <span className="tabular-nums font-bold">
+                        ({summary.errorCount.toLocaleString()})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {errorsCapped && (
               <div className="px-6 py-2 border-b border-[#fcd34d] bg-[#fffbeb] text-xs text-[#92400e] shrink-0">
                 Showing first {errorRows.length.toLocaleString()} of {totalErrors.toLocaleString()} error rows for fast editing.
@@ -2902,9 +3451,28 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </button>
                 </div>
               ) : filteredErrors.length === 0 && !isScanningErrors ? (
-                <div className="h-full flex flex-col items-center justify-center p-12 gap-2 text-[#15803d]">
-                  <CheckCircle2 className="h-8 w-8" />
-                  <p className="text-sm font-semibold">No validation errors found</p>
+                <div className="h-full flex flex-col items-center justify-center p-12 gap-2 text-[#15803d] text-center">
+                  {selectedErrorFileId !== 'all' &&
+                  errorsCapped &&
+                  (errorFileSummaryMap.get(selectedErrorFileId)?.errorCount ?? 0) > 0 ? (
+                    <>
+                      <AlertTriangle className="h-8 w-8 text-[#d97706]" />
+                      <p className="text-sm font-semibold text-[#92400e]">
+                        {errorFileSummaryMap
+                          .get(selectedErrorFileId)!
+                          .errorCount.toLocaleString()}{' '}
+                        errors in {errorFileSummaryMap.get(selectedErrorFileId)!.fileName}
+                      </p>
+                      <p className="text-xs text-[#64748b] max-w-md">
+                        These error rows occur after the first {errorRows.length.toLocaleString()} capped rows.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-8 w-8" />
+                      <p className="text-sm font-semibold">No validation errors found</p>
+                    </>
+                  )}
                 </div>
               ) : (
                 <table className="w-max min-w-full border-collapse text-left text-xs">

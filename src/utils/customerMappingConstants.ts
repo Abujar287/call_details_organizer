@@ -19,8 +19,8 @@ export type CategoryFilterKey = (typeof CATEGORY_OPTIONS)[number]['key'];
 
 export const LEAD_SOURCE_FILTER_OPTIONS = [
   { key: 'all', label: 'All' },
-  { key: 'allCityCold', label: 'All City Cold (Lead_Source)' },
   { key: 'mainCohort', label: 'Main Cohort (Customer_Status_Details)' },
+  { key: 'allCityCold', label: 'All City Cold (Lead_Source)' },
   { key: 'notFound', label: 'Created=0' },
 ] as const;
 

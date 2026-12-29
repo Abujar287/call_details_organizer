@@ -1011,6 +1011,21 @@ export function extractDateOnly(
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
 }
 
+export function parseDateTimeTimestampMs(
+  raw: string | undefined | null,
+  orderHint: 'DMY' | 'MDY' = 'DMY',
+  expectedMonthKey?: string | null
+): number {
+  const parts = parseDatePartsSmart(raw, orderHint, expectedMonthKey);
+  if (!parts) return NaN;
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+}
+
+export function formatTimestampUtc(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+
 /**
  * Extracts hour (0–23) from a datetime64/date string or Excel serial number.
  */
