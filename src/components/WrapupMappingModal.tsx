@@ -257,7 +257,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
     try {
       const writer = new FastXlsxWriter();
       writer.beginSheet(
-        'Wrap Up Mapping',
+        'Sheet1',
         ['Unique Value', 'Rows', 'Mapped Output', 'Status'],
         [36, 12, 36, 12]
       );

@@ -331,16 +331,25 @@ export function getFinalLeadMappingOriginCode(mappedLabel: string): 0 | 1 | 2 | 
 
 /**
  * Custom business ordering for Customer Status Details & Lead Status Mapping:
- * 1. 0 Served cold
- * 2. 1 Served
- * 3. 2-5 Served
- * 4. 6-10 Served
- * 5. 11-20 Served
- * 6. 20+ Served
- * 7. Created=0
- * 8. All remaining statuses/names after those
+ * Top Buckets / Cohorts:
+ *   0 Served cold / 0 Served
+ *   1 Served
+ *   2-5 Served
+ *   6-10 Served
+ *   0-4, 4-25, 25-50, 50-60, 60-70
+ *   11-20 (11-20 Served)
+ *   20+ (20+ Served)
+ * Lower Status Grouping Order:
+ *   1. All Old Customer statuses together
+ *   2. Create 0 (created=0 / Created=0 / Create Zero)
+ *   3. All Acquisition statuses together
+ *   4. Remaining unmatched statuses
+ *   5. Blank / (Blank)
  */
-export function getCustomerStatusSortPriority(raw: string): number {
+export function getCustomerStatusSortPriority(
+  raw: string,
+  customMap?: LeadStatusMapping
+): number {
   const trimmed = (raw ?? '').trim();
   if (!trimmed || trimmed === '(Blank)') return 999;
 
@@ -363,10 +372,17 @@ export function getCustomerStatusSortPriority(raw: string): number {
   // 4. 6-10 Served
   if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 3;
 
-  // 5. 11-20 Served (also covers 11-12 if present)
+  // 4b. Top buckets: 0-4, 4-25, 25-50, 50-60, 60-70 (ordered before 11-20, 20+)
+  if (/^0(?:\s+to\s+|\s+)4(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.1;
+  if (/^4(?:\s+to\s+|\s+)25(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.2;
+  if (/^25(?:\s+to\s+|\s+)50(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.3;
+  if (/^50(?:\s+to\s+|\s+)60(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.4;
+  if (/^60(?:\s+to\s+|\s+)70(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.5;
+
+  // 5. 11-20 / 11-20 Served (also covers 11-12 if present)
   if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 4;
 
-  // 6. 20+ Served
+  // 6. 20+ / 20+ Served
   if (
     /(?:^|\b)(?:20\s*(?:\+|plus)|21\s*\+|above\s*20|more\s*than\s*20)(?:\s*serv(?:e|ed)?)?(?=\s|$)/.test(
       lower
@@ -375,11 +391,17 @@ export function getCustomerStatusSortPriority(raw: string): number {
     return 5;
   }
 
-  // 7. Created=0 / Create Zero (exact label so campaign tags like "45+ S AQN Created=0" stay in remaining)
-  if (/^(?:create|created)\s*=?\s*(?:0|zero)$/.test(lower)) return 6;
+  // Lower Status Grouping Order:
+  // 2. Create 0 / Created=0 / Create Zero (placed after Old Customer, before Acquisition)
+  if (/^(?:create|created)\s*=?\s*(?:0|zero)$/.test(lower)) return 20;
 
-  // 8. All remaining statuses/names
-  return 20;
+  // 1. Old Customer statuses together / 3. Acquisition statuses together
+  const { group } = resolveLeadStatusGroup(trimmed, customMap);
+  if (group === 'Old Customer') return 10;
+  if (group === 'Acquisition') return 30;
+
+  // 4. All remaining unmatched statuses
+  return 40;
 }
 
 const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();

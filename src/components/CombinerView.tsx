@@ -68,10 +68,11 @@ import {
 } from '../utils/typeEngine';
 import {
   formatBytes,
-  formatCustomDateRangeHeaderLabel,
   formatDuration,
   normalizeHeaderKey,
+  type CustomerMappingPeriodMode,
 } from '../utils/formatters';
+import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
 
 export interface CombineProgressState {
   phase: string;
@@ -187,6 +188,7 @@ interface CombinerViewProps {
   errorHeaders: string[];
   errorColumns: ColumnConfig[];
   totalErrors: number;
+  summaryErrorCount?: number;
   totalRowsScanned: number;
   errorsCapped: boolean;
   hasScannedErrors: boolean;
@@ -251,9 +253,14 @@ interface CombinerViewProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
+  periodMode: CustomerMappingPeriodMode;
   dateRangeStart: string;
   dateRangeEnd: string;
-  onChangeDateRange: (next: { startDate: string; endDate: string }) => void;
+  onChangeDateRange: (next: {
+    mode: CustomerMappingPeriodMode;
+    startDate: string;
+    endDate: string;
+  }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -579,6 +586,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   errorHeaders,
   errorColumns: _errorColumns,
   totalErrors,
+  summaryErrorCount,
   totalRowsScanned,
   errorsCapped,
   hasScannedErrors,
@@ -635,6 +643,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
+  periodMode,
   dateRangeStart,
   dateRangeEnd,
   onChangeDateRange,
@@ -1101,7 +1110,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         maxDate = f.maxDate;
       }
     }
-    return { minDate, maxDate };
+    return {
+      minDate,
+      maxDate,
+      maxYmd: Number.isFinite(maxTs) ? new Date(maxTs).toISOString().slice(0, 10) : null,
+    };
   }, [files]);
 
   const errorFileSummaryMap = useMemo(() => {
@@ -1274,8 +1287,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
   const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
-  const activeCustomRangeLabel =
-    formatCustomDateRangeHeaderLabel(dateRangeStart, dateRangeEnd) || recentRangeLabel;
   const cmTableHeaders = useMemo(
     () => buildCustomerMappingHeaders(recentRangeLabel),
     [recentRangeLabel]
@@ -2939,70 +2950,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {/* Custom Date-Range Picker Bar (adds 3 columns right after Final_Lead_Mapping) */}
+            {/* Period & Date-Range Selector Bar (adds 3 columns right after Final_Lead_Mapping) */}
             {files.length > 0 && (
-              <div className="w-full flex flex-wrap items-center justify-between gap-2 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="inline-flex items-center gap-1.5 font-semibold text-[#334155] whitespace-nowrap">
-                    <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                    <span>Date-Range Columns:</span>
-                  </div>
-                  <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
-                    <span className="font-medium">Start Date</span>
-                    <input
-                      type="date"
-                      aria-label="Customer mapping start date"
-                      value={dateRangeStart}
-                      onChange={(e) => {
-                        const nextStart = e.target.value;
-                        if (nextStart && dateRangeEnd) setCmPage(1);
-                        onChangeDateRange({ startDate: nextStart, endDate: dateRangeEnd });
-                      }}
-                      className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
-                    />
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
-                    <span className="font-medium">End Date</span>
-                    <input
-                      type="date"
-                      aria-label="Customer mapping end date"
-                      value={dateRangeEnd}
-                      onChange={(e) => {
-                        const nextEnd = e.target.value;
-                        if (dateRangeStart && nextEnd) setCmPage(1);
-                        onChangeDateRange({ startDate: dateRangeStart, endDate: nextEnd });
-                      }}
-                      className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
-                    />
-                  </label>
-                  {(dateRangeStart || dateRangeEnd || recentRangeLabel) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCmPage(1);
-                        onChangeDateRange({ startDate: '', endDate: '' });
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[11px] font-semibold text-[#475569] cursor-pointer whitespace-nowrap"
-                    >
-                      <X className="h-3 w-3" />
-                      Clear
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {activeCustomRangeLabel ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-0.5 text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
-                      <span>Columns:</span>
-                      <span className="font-mono">{activeCustomRangeLabel}</span>
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-[#64748b] whitespace-nowrap">
-                      Select Start Date &amp; End Date to add Dial, Answer &amp; Answer Ratio columns after Final_Lead_Mapping
-                    </span>
-                  )}
-                </div>
-              </div>
+              <CustomerPeriodRangeBar
+                periodMode={periodMode}
+                dateRangeStart={dateRangeStart}
+                dateRangeEnd={dateRangeEnd}
+                anchorMaxDate={customerMappingStats?.recentRangeMaxDate ?? overallDateRange.maxYmd}
+                recentRangeLabel={recentRangeLabel}
+                onChangePeriod={onChangeDateRange}
+                onResetPage={() => setCmPage(1)}
+              />
             )}
 
             {isBuildingCustomerMapping && customerMappingProgress && (
@@ -3085,9 +3043,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           Final_Lead_Mapping: 'finalLeadMapping',
                         };
                         if (recentRangeLabel) {
-                          sortKeyMap[`${recentRangeLabel} Dial`] = 'recentDial';
-                          sortKeyMap[`${recentRangeLabel} Answer`] = 'recentAns';
-                          sortKeyMap[`${recentRangeLabel} Answer Ratio`] = 'recentAnsRatio';
+                          sortKeyMap[`Dial (${recentRangeLabel})`] = 'recentDial';
+                          sortKeyMap[`Answer (${recentRangeLabel})`] = 'recentAns';
+                          sortKeyMap[`Answer Ratio (${recentRangeLabel})`] = 'recentAnsRatio';
                         }
                         const sortField = sortKeyMap[header];
                         const isStickyMsisdn = header === 'MSISDN';
@@ -3341,7 +3299,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
           <CombinedSummaryPanel
             fileCount={files.length}
             totalRows={totalRows}
-            totalErrors={totalErrors}
+            totalErrors={summaryErrorCount ?? totalErrors}
             hasScannedErrors={hasScannedErrors}
             isScanningErrors={isScanningErrors}
             duplicateRows={
@@ -3353,6 +3311,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             customerMappingProgress={customerMappingProgress}
             isRefreshDisabled={isInspecting}
             onRefresh={handleRefreshCombined}
+            customLeadStatusMap={customLeadStatusMap}
           />
         ) : (
           /* ERRORS ONLY VIEW */

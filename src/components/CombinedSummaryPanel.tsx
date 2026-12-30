@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { BarChart3, Loader2, RefreshCw } from 'lucide-react';
 import type { CustomerMappingSummaryStats } from '../types/schema';
-import { getCustomerStatusSortPriority } from '../utils/leadStatusMapping';
+import {
+  getCustomerStatusSortPriority,
+  type LeadStatusMapping,
+} from '../utils/leadStatusMapping';
 import { formatDuration } from '../utils/formatters';
 
 export interface CombinedSummaryProgress {
@@ -27,6 +30,8 @@ export interface CombinedSummaryPanelProps {
   isRefreshDisabled?: boolean;
   onRefresh: () => void;
   emptyMessage?: string;
+  hideConversionSummary?: boolean;
+  customLeadStatusMap?: LeadStatusMapping;
 }
 
 const SummaryElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
@@ -54,6 +59,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   isRefreshDisabled = false,
   onRefresh,
   emptyMessage = 'Click Refresh to calculate Combined Summary metrics across the imported Call Details files.',
+  hideConversionSummary = false,
+  customLeadStatusMap,
 }) => {
   const uniqueCustomers = customerMappingStats?.totalCustomers ?? 0;
   const regularLeads = customerMappingStats?.leadSourceCounts?.mainCohort ?? 0;
@@ -81,6 +88,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     label: string;
     value: string;
     valueColor?: string;
+    tone?: 'slate' | 'forest' | 'deepRed';
   };
 
   const duplicateRowsCount = duplicateRows ?? customerMappingStats?.duplicateRows ?? 0;
@@ -103,17 +111,31 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Internal Lead', value: internalLeads.toLocaleString() },
   ];
 
-  const row2: KpiCardItem[] = [
-    { label: 'Total Calls', value: totalRows.toLocaleString() },
-    { label: 'Answer', value: totalAnswered.toLocaleString() },
-    { label: 'Answer Ratio', value: answerRatioPct, valueColor: 'text-[#1d4ed8]' },
-    { label: 'Total Orders', value: totalOrders.toLocaleString() },
-    {
-      label: 'Conversion Ratio',
-      value: conversionRatioPct,
-      valueColor: 'text-[#6d28d9]',
-    },
-  ];
+  const row2: KpiCardItem[] = hideConversionSummary
+    ? [
+        { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
+        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
+        {
+          label: 'Answer Ratio',
+          value: answerRatioPct,
+          valueColor: 'text-[#1d4ed8]',
+          tone: 'forest',
+        },
+        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
+      ]
+    : [
+        { label: 'Total Calls', value: totalRows.toLocaleString() },
+        { label: 'Answer', value: totalAnswered.toLocaleString() },
+        { label: 'Answer Ratio', value: answerRatioPct, valueColor: 'text-[#1d4ed8]' },
+        { label: 'Total Orders', value: totalOrders.toLocaleString() },
+        {
+          label: 'Conversion Ratio',
+          value: conversionRatioPct,
+          valueColor: 'text-[#6d28d9]',
+        },
+      ];
 
   const row3: KpiCardItem[] = [
     { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },
@@ -123,8 +145,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
   const renderRowCard = (
     card: KpiCardItem,
-    tone: 'slate' | 'forest' | 'deepRed'
+    defaultTone: 'slate' | 'forest' | 'deepRed'
   ) => {
+    const tone = card.tone ?? defaultTone;
     const cardClass =
       tone === 'deepRed'
         ? 'border-[#e2e8f0] bg-white'
@@ -169,7 +192,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   const conversionRatioRows = sum?.conversionRatioBreakdown ?? [];
   const customerStatusRows = [...(sum?.customerStatusBreakdown ?? [])].sort((a, b) => {
     const prioDiff =
-      getCustomerStatusSortPriority(a.label) - getCustomerStatusSortPriority(b.label);
+      getCustomerStatusSortPriority(a.label, customLeadStatusMap) -
+      getCustomerStatusSortPriority(b.label, customLeadStatusMap);
     if (prioDiff !== 0) return prioDiff;
     return b.count - a.count || a.label.localeCompare(b.label);
   });
@@ -327,15 +351,23 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {row1.map((card) => renderRowCard(card, 'slate'))}
               </div>
 
-              {/* Row 2: Call, Order & Conversion Performance (Deep Forest / Teal-Green Tint) */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+              {/* Row 2: Call Performance & DND Outcomes */}
+              <div
+                className={`grid gap-4 ${
+                  hideConversionSummary
+                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
+                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'
+                }`}
+              >
                 {row2.map((card) => renderRowCard(card, 'forest'))}
               </div>
 
-              {/* Row 3: DND / Call Outcomes (Neutral Card, Red Numeric Value Only) */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                {row3.map((card) => renderRowCard(card, 'deepRed'))}
-              </div>
+              {/* Row 3: DND / Call Outcomes (only separate when Row 2 includes conversion cards) */}
+              {!hideConversionSummary && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  {row3.map((card) => renderRowCard(card, 'deepRed'))}
+                </div>
+              )}
 
               {/* Breakdown Summary Tables */}
               <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-1">
@@ -363,12 +395,13 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                   finalCallStatusRows,
                   'No call status data available.'
                 )}
-                {renderBreakdownTable(
-                  'Lead Conversion Ratio Wise',
-                  'Conversion Ratio',
-                  conversionRatioRows,
-                  'No non-blank lead conversion ratio values found.'
-                )}
+                {!hideConversionSummary &&
+                  renderBreakdownTable(
+                    'Lead Conversion Ratio Wise',
+                    'Conversion Ratio',
+                    conversionRatioRows,
+                    'No non-blank lead conversion ratio values found.'
+                  )}
                 {renderBreakdownTable(
                   'Customer Status Details Wise',
                   'Customer Status',

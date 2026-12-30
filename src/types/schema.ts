@@ -262,9 +262,9 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
   base.splice(
     insertAt,
     0,
-    `${cleanLabel} Dial`,
-    `${cleanLabel} Answer`,
-    `${cleanLabel} Answer Ratio`
+    `Dial (${cleanLabel})`,
+    `Answer (${cleanLabel})`,
+    `Answer Ratio (${cleanLabel})`
   );
   return base;
 }

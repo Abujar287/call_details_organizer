@@ -65,6 +65,7 @@ import {
   formatDuration,
   getUniqueExportName,
   normalizeHeaderKey,
+  type CustomerMappingPeriodMode,
 } from './utils/formatters';
 
 
@@ -208,13 +209,19 @@ export default function App() {
 
   // Single-file background error row count & preview state
   const [singleErrorRowCount, setSingleErrorRowCount] = useState(0);
+  const [initialSingleErrorCount, setInitialSingleErrorCount] = useState<number | null>(null);
+  const initialSingleErrorCountRef = useRef<number | null>(null);
+  initialSingleErrorCountRef.current = initialSingleErrorCount;
   const [singleErrorRowsScanned, setSingleErrorRowsScanned] = useState(0);
   const [singleErrorScanPct, setSingleErrorScanPct] = useState(0);
   const [isScanningSingleErrors, setIsScanningSingleErrors] = useState(false);
   const [hasScannedSingleErrors, setHasScannedSingleErrors] = useState(false);
   const [singleErrorPreviewRows, setSingleErrorPreviewRows] = useState<SingleErrorPreviewRow[]>([]);
   const [showSingleErrorPreviewModal, setShowSingleErrorPreviewModal] = useState(false);
+  const [isFixingSingleErrors, setIsFixingSingleErrors] = useState(false);
   const singleErrorScanIdRef = useRef(0);
+  const singleFixAllReqIdRef = useRef(0);
+  const skipNextSingleErrorScanRef = useRef(false);
 
   // Combined Organized File tab state
   const [combinerFiles, setCombinerFiles] = useState<CombinerFileItem[]>([]);
@@ -237,6 +244,9 @@ export default function App() {
   const [errorHeaders, setErrorHeaders] = useState<string[]>([]);
   const [errorColumns, setErrorColumns] = useState<ColumnConfig[]>([]);
   const [totalErrors, setTotalErrors] = useState(0);
+  const [initialCombinerErrorCount, setInitialCombinerErrorCount] = useState<number | null>(null);
+  const initialCombinerErrorCountRef = useRef<number | null>(null);
+  initialCombinerErrorCountRef.current = initialCombinerErrorCount;
   const [totalRowsScanned, setTotalRowsScanned] = useState(0);
   const [errorsCapped, setErrorsCapped] = useState(false);
   const [hasScannedErrors, setHasScannedErrors] = useState(false);
@@ -355,11 +365,12 @@ export default function App() {
   const referenceFilesRef = useRef(referenceFiles);
   referenceFilesRef.current = referenceFiles;
 
-  // Custom Start Date / End Date range for the 3 date-range columns after Final_Lead_Mapping
+  // Period preset / Start Date / End Date range for the 3 date-range columns after Final_Lead_Mapping
   const [customerMappingDateRange, setCustomerMappingDateRange] = useState<{
+    mode: CustomerMappingPeriodMode;
     startDate: string;
     endDate: string;
-  }>({ startDate: '', endDate: '' });
+  }>({ mode: 'none', startDate: '', endDate: '' });
   const customerMappingDateRangeRef = useRef(customerMappingDateRange);
   customerMappingDateRangeRef.current = customerMappingDateRange;
 
@@ -566,6 +577,8 @@ export default function App() {
               setCustomerMappingStale(true);
             }
             singleErrorScanIdRef.current++;
+            initialSingleErrorCountRef.current = null;
+            setInitialSingleErrorCount(null);
             setSingleErrorRowCount(0);
             setSingleErrorRowsScanned(0);
             setSingleErrorScanPct(0);
@@ -656,12 +669,87 @@ export default function App() {
         }
         case 'SINGLE_ERROR_SCAN_DONE': {
           if (msg.requestId === singleErrorScanIdRef.current) {
+            const nextErrCount = msg.errorRowCount ?? 0;
+            if (initialSingleErrorCountRef.current === null) {
+              initialSingleErrorCountRef.current = nextErrCount;
+              setInitialSingleErrorCount(nextErrCount);
+            }
             setIsScanningSingleErrors(false);
             setHasScannedSingleErrors(true);
-            setSingleErrorRowCount(msg.errorRowCount ?? 0);
+            setSingleErrorRowCount(nextErrCount);
             setSingleErrorRowsScanned(msg.rowsScanned ?? 0);
             setSingleErrorScanPct(100);
             setSingleErrorPreviewRows(Array.isArray(msg.previewRows) ? msg.previewRows : []);
+          }
+          break;
+        }
+        case 'SINGLE_FIX_ALL_PROGRESS': {
+          if (msg.requestId === singleFixAllReqIdRef.current) {
+            setIsFixingSingleErrors(true);
+          }
+          break;
+        }
+        case 'SINGLE_FIX_ALL_DONE': {
+          if (msg.requestId === singleFixAllReqIdRef.current) {
+            const patches = Array.isArray(msg.patches)
+              ? (msg.patches as Array<[number, number, string]>)
+              : [];
+            const fixedCellsCount = Number(msg.fixedCellsCount ?? 0);
+            const fixedRowsCount = Number(msg.fixedRowsCount ?? 0);
+            const remainingErr = Number(msg.remainingErrorRowCount ?? 0);
+
+            if (patches.length > 0) {
+              skipNextSingleErrorScanRef.current = true;
+              setSingleOverrides((prev) => {
+                const next: RowOverrideMap = { ...prev };
+                for (const [rowIndex, colIndex, value] of patches) {
+                  const key = String(rowIndex);
+                  next[key] = {
+                    ...(next[key] ?? {}),
+                    [colIndex]: value,
+                  };
+                }
+                singleOverridesRef.current = next;
+                return next;
+              });
+              setCustomerMappingStale(true);
+            }
+
+            if (initialSingleErrorCountRef.current === null) {
+              const snapshot = remainingErr + fixedRowsCount;
+              initialSingleErrorCountRef.current = snapshot;
+              setInitialSingleErrorCount(snapshot);
+            }
+
+            setIsScanningSingleErrors(false);
+            setHasScannedSingleErrors(true);
+            setSingleErrorRowCount(remainingErr);
+            setSingleErrorRowsScanned(Number(msg.rowsScanned ?? 0));
+            setSingleErrorScanPct(100);
+            setSingleErrorPreviewRows(Array.isArray(msg.previewRows) ? msg.previewRows : []);
+            setIsFixingSingleErrors(false);
+
+            if (patches.length > 0 && metaRef.current) {
+              const reqId = ++pageReqIdRef.current;
+              worker.postMessage({
+                type: 'GET_PAGE',
+                requestId: reqId,
+                start: (pageRef.current - 1) * pageSizeRef.current,
+                count: pageSizeRef.current,
+                search: searchQueryRef.current,
+                errorsOnly: errorsOnlyRef.current,
+                columns: columnsRef.current,
+                globalStrategy: globalErrorRef.current,
+                overrides: singleOverridesRef.current,
+                wrapupMap: singleWrapupMapRef.current,
+              });
+            }
+
+            showToast(
+              fixedCellsCount > 0
+                ? `Fixed ${fixedCellsCount.toLocaleString()} cell${fixedCellsCount === 1 ? '' : 's'} across ${fixedRowsCount.toLocaleString()} row${fixedRowsCount === 1 ? '' : 's'}`
+                : 'No fixable errors remaining'
+            );
           }
           break;
         }
@@ -788,10 +876,15 @@ export default function App() {
             errorScanStartRef.current > 0
               ? Math.max(0, performance.now() - errorScanStartRef.current)
               : null;
+          const scannedErrTotal = msg.totalErrors ?? 0;
+          if (initialCombinerErrorCountRef.current === null) {
+            initialCombinerErrorCountRef.current = scannedErrTotal;
+            setInitialCombinerErrorCount(scannedErrTotal);
+          }
           setErrorHeaders(msg.headers ?? []);
           setErrorColumns(msg.columns ?? []);
           setErrorRows(msg.errorRows ?? []);
-          setTotalErrors(msg.totalErrors ?? 0);
+          setTotalErrors(scannedErrTotal);
           setTotalRowsScanned(msg.totalRowsScanned ?? 0);
           setErrorsCapped(Boolean(msg.capped));
           setErrorFileSummaries(msg.fileErrorSummaries ?? []);
@@ -846,10 +939,17 @@ export default function App() {
           combinerAutoFixRef.current = resetFix;
           setCombinerAutoFix(resetFix);
           setCustomerMappingStale(true);
+          const sum = msg.summary as FixAllSummary | undefined;
+          const remainingCombinerErr = msg.totalErrors ?? 0;
+          if (initialCombinerErrorCountRef.current === null) {
+            const snapshot = remainingCombinerErr + (sum?.fixedCellsCount ?? 0);
+            initialCombinerErrorCountRef.current = snapshot;
+            setInitialCombinerErrorCount(snapshot);
+          }
           setErrorHeaders(msg.headers ?? []);
           setErrorColumns(msg.columns ?? []);
           setErrorRows(msg.errorRows ?? []);
-          setTotalErrors(msg.totalErrors ?? 0);
+          setTotalErrors(remainingCombinerErr);
           setTotalRowsScanned(msg.totalRowsScanned ?? 0);
           setErrorsCapped(Boolean(msg.capped));
           setErrorFileSummaries(msg.fileErrorSummaries ?? []);
@@ -859,7 +959,6 @@ export default function App() {
           setIsFixingErrors(false);
           setErrorScanProgress(null);
           if (fixElapsed !== null) setErrorScanDurationMs(fixElapsed);
-          const sum = msg.summary as FixAllSummary | undefined;
           if (sum) {
             showToast(
               sum.fixedCellsCount > 0
@@ -1147,6 +1246,7 @@ export default function App() {
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
           setIsLoadingOrderedCustomer(false);
+          setIsFixingSingleErrors(false);
           setReferenceLoading({ ordered: false, mainCohort: false, allCityCold: false });
           setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
           setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
@@ -1378,6 +1478,10 @@ export default function App() {
   // Background non-blocking error row count & preview scan for File Data Organizer
   useEffect(() => {
     if (!meta || meta.isCountingRows || columns.length === 0) return;
+    if (skipNextSingleErrorScanRef.current) {
+      skipNextSingleErrorScanRef.current = false;
+      return;
+    }
     const worker = workerRef.current;
     if (!worker) return;
     const timer = window.setTimeout(() => {
@@ -1475,6 +1579,8 @@ export default function App() {
     setShowExportModal(false);
     setShowSingleErrorPreviewModal(false);
     singleErrorScanIdRef.current++;
+    initialSingleErrorCountRef.current = null;
+    setInitialSingleErrorCount(null);
     setSingleErrorRowCount(0);
     setSingleErrorRowsScanned(0);
     setSingleErrorScanPct(0);
@@ -1616,6 +1722,19 @@ export default function App() {
     },
     [showToast]
   );
+
+  const handleFixAllSingleErrors = useCallback(() => {
+    if (!metaRef.current || !workerRef.current) return;
+    const reqId = ++singleFixAllReqIdRef.current;
+    setIsFixingSingleErrors(true);
+    workerRef.current.postMessage({
+      type: 'FIX_SINGLE_ERRORS',
+      requestId: reqId,
+      columns: columnsRef.current,
+      globalStrategy: globalErrorRef.current,
+      overrides: singleOverridesRef.current,
+    });
+  }, []);
 
   const handleExport = useCallback(
     async (opts: {
@@ -1923,6 +2042,8 @@ export default function App() {
       }
 
       setCombineError(null);
+      initialCombinerErrorCountRef.current = null;
+      setInitialCombinerErrorCount(null);
       setHasScannedErrors(false);
       setCustomerMappingStale(true);
       const newItems: CombinerFileItem[] = regularFiles.map((file) => {
@@ -2239,6 +2360,8 @@ export default function App() {
     }
     workerRef.current?.postMessage({ type: 'REMOVE_COMBINER_FILE', id });
     setCombinerFiles((prev) => prev.filter((it) => it.id !== id));
+    initialCombinerErrorCountRef.current = null;
+    setInitialCombinerErrorCount(null);
     setHasScannedErrors(false);
     setErrorFileSummaries([]);
     setCustomerMappingStale(true);
@@ -2316,6 +2439,8 @@ export default function App() {
     setErrorHeaders([]);
     setErrorColumns([]);
     setTotalErrors(0);
+    initialCombinerErrorCountRef.current = null;
+    setInitialCombinerErrorCount(null);
     setTotalRowsScanned(0);
     setIsScanningErrors(false);
     setErrorScanProgress(null);
@@ -2551,6 +2676,10 @@ export default function App() {
             onProgress: (prog) => setErrorScanProgress({ ...prog, startedAt }),
             onComplete: (res) => {
               const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
+              if (initialCombinerErrorCountRef.current === null) {
+                initialCombinerErrorCountRef.current = res.totalErrors;
+                setInitialCombinerErrorCount(res.totalErrors);
+              }
               setErrorHeaders(res.headers);
               setErrorColumns(res.columns);
               setErrorRows(res.errorRows);
@@ -2662,6 +2791,11 @@ export default function App() {
             setCustomerMappingStale(true);
             workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
 
+            if (initialCombinerErrorCountRef.current === null) {
+              const snapshot = res.totalErrors + (res.summary?.fixedCellsCount ?? 0);
+              initialCombinerErrorCountRef.current = snapshot;
+              setInitialCombinerErrorCount(snapshot);
+            }
             setErrorHeaders(res.headers);
             setErrorColumns(res.columns);
             setErrorRows(res.errorRows);
@@ -3078,11 +3212,15 @@ export default function App() {
   }, [organizerSourceItems, singleOverrides, handleBuildCustomerMappingForFiles]);
 
   const handleChangeCustomerMappingDateRange = useCallback(
-    (next: { startDate: string; endDate: string }, source: 'combiner' | 'organizer') => {
+    (
+      next: { mode: CustomerMappingPeriodMode; startDate: string; endDate: string },
+      source: 'combiner' | 'organizer'
+    ) => {
       setCustomerMappingDateRange(next);
       customerMappingDateRangeRef.current = next;
       const nextConfig = buildCustomRangeConfig(next.startDate, next.endDate);
       const shouldClearRebuild =
+        next.mode === 'none' &&
         next.startDate === '' &&
         next.endDate === '' &&
         customerMappingSourceRef.current === source;
@@ -3332,6 +3470,7 @@ export default function App() {
             errorHeaders={errorHeaders}
             errorColumns={errorColumns}
             totalErrors={totalErrors}
+            summaryErrorCount={initialCombinerErrorCount ?? totalErrors}
             totalRowsScanned={totalRowsScanned}
             errorsCapped={errorsCapped}
             hasScannedErrors={hasScannedErrors}
@@ -3380,6 +3519,7 @@ export default function App() {
             isExportingCustomerMapping={isExportingCustomerMapping}
             customerMappingExportProgress={customerMappingExportProgress}
             onBuildCustomerMapping={handleBuildCustomerMapping}
+            periodMode={customerMappingDateRange.mode}
             dateRangeStart={customerMappingDateRange.startDate}
             dateRangeEnd={customerMappingDateRange.endDate}
             onChangeDateRange={(next) =>
@@ -3471,9 +3611,12 @@ export default function App() {
             isLoadingWrapups={singleWrapupData.isLoading}
             wrapupProgress={singleWrapupData.progress}
             singleErrorRowCount={singleErrorRowCount}
+            summarySingleErrorCount={initialSingleErrorCount ?? singleErrorRowCount}
             singleErrorScanPct={singleErrorScanPct}
             isScanningSingleErrors={isScanningSingleErrors}
             hasScannedSingleErrors={hasScannedSingleErrors}
+            isFixingSingleErrors={isFixingSingleErrors}
+            onFixAllSingleErrors={handleFixAllSingleErrors}
             isExporting={isExporting}
             lastExportInfo={lastOrganizerExport}
             hasSourceFile={organizerSourceItems.length > 0}
@@ -3541,6 +3684,7 @@ export default function App() {
             isExportingCustomerMapping={isExportingCustomerMapping}
             customerMappingExportProgress={customerMappingExportProgress}
             onBuildCustomerMapping={handleBuildOrganizerCustomerMapping}
+            periodMode={customerMappingDateRange.mode}
             dateRangeStart={customerMappingDateRange.startDate}
             dateRangeEnd={customerMappingDateRange.endDate}
             onChangeDateRange={(next) =>

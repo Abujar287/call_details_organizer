@@ -7,7 +7,6 @@ import {
   Eye,
   FileSpreadsheet,
   FolderOpen,
-  Info,
   Loader2,
   RotateCcw,
   SlidersHorizontal,
@@ -15,6 +14,7 @@ import {
   Trash2,
   Upload,
   Users,
+  Wrench,
 } from 'lucide-react';
 import type {
   ColumnConfig,
@@ -31,7 +31,7 @@ import type {
   WrapupMapping,
 } from '../types/schema';
 import type { LeadStatusMapping } from '../utils/leadStatusMapping';
-import { formatBytes } from '../utils/formatters';
+import { formatBytes, type CustomerMappingPeriodMode } from '../utils/formatters';
 import { SchemaPanel } from './SchemaPanel';
 import { PreviewTable, type PreviewRowItem } from './PreviewTable';
 import { WrapupMappingPanel } from './WrapupMappingModal';
@@ -89,9 +89,12 @@ export interface OrganizerWorkspaceProps {
   isLoadingWrapups: boolean;
   wrapupProgress: ParseProgress | null;
   singleErrorRowCount: number;
+  summarySingleErrorCount?: number;
   singleErrorScanPct: number;
   isScanningSingleErrors: boolean;
   hasScannedSingleErrors: boolean;
+  isFixingSingleErrors?: boolean;
+  onFixAllSingleErrors?: () => void;
   isExporting: boolean;
   lastExportInfo: OrganizerExportBannerInfo | null;
   hasSourceFile: boolean;
@@ -161,9 +164,14 @@ export interface OrganizerWorkspaceProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
+  periodMode: CustomerMappingPeriodMode;
   dateRangeStart: string;
   dateRangeEnd: string;
-  onChangeDateRange: (next: { startDate: string; endDate: string }) => void;
+  onChangeDateRange: (next: {
+    mode: CustomerMappingPeriodMode;
+    startDate: string;
+    endDate: string;
+  }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -229,16 +237,19 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   isLoadingWrapups,
   wrapupProgress,
   singleErrorRowCount,
+  summarySingleErrorCount,
   singleErrorScanPct,
   isScanningSingleErrors,
   hasScannedSingleErrors,
+  isFixingSingleErrors = false,
+  onFixAllSingleErrors,
   isExporting,
   lastExportInfo,
   hasSourceFile,
   activeSubTab,
   onChangeSubTab,
   onFileSelected,
-  onLoadSample,
+  onLoadSample: _onLoadSample,
   onOpenSheetPicker,
   onOpenErrorPreview,
   onOpenWrapupMappingModal,
@@ -265,10 +276,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   referenceProgress,
   referenceErrors,
   allCityColdFixed,
-  extraFolderName,
-  extraFolderStatus = null,
+  extraFolderName: _extraFolderName,
+  extraFolderStatus: _extraFolderStatus = null,
   onToggleAllCityColdFixed,
-  onUploadReferenceFile,
+  onUploadReferenceFile: _onUploadReferenceFile,
   onClearReferenceFile,
   onSelectReferenceFolder,
   uniqueLeadStatusItems,
@@ -284,6 +295,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
+  periodMode,
   dateRangeStart,
   dateRangeEnd,
   onChangeDateRange,
@@ -294,8 +306,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   const replaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const refFolderInputRef = useRef<HTMLInputElement | null>(null);
   const refMultiFileFallbackRef = useRef<HTMLInputElement | null>(null);
-  const refFileInputsRef = useRef<Partial<Record<OrganizerCohortRole, HTMLInputElement | null>>>({});
-  const [showRefFiles, setShowRefFiles] = useState(true);
   const [showColumnFormatting, setShowColumnFormatting] = useState(false);
 
   const isDirectoryPickerSupported = useMemo(() => {
@@ -421,6 +431,22 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             <Eye className="h-3 w-3" />
             Error preview
           </button>
+          {isFilePreview && onFixAllSingleErrors && (
+            <button
+              type="button"
+              disabled={isFixingSingleErrors || isScanningSingleErrors || meta.isCountingRows}
+              onClick={onFixAllSingleErrors}
+              title="Automatically fix all detected errors across rows using target column formats"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded border border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {isFixingSingleErrors ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wrench className="h-3 w-3" />
+              )}
+              <span>{isFixingSingleErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
+            </button>
+          )}
           {isFilePreview && (
             <button
               type="button"
@@ -549,22 +575,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           e.target.value = '';
         }}
       />
-      {COHORT_SLOTS.map(({ role }) => (
-        <input
-          key={role}
-          ref={(el) => {
-            refFileInputsRef.current[role] = el;
-          }}
-          type="file"
-          accept=".csv,.xlsx,.xls"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onUploadReferenceFile(role, f);
-            e.target.value = '';
-          }}
-        />
-      ))}
 
       {/* Sub-Navigation Bar (mirrors Combined & Organize Files) */}
       <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 border-b border-[#e2e8f0] bg-white shrink-0">
@@ -619,36 +629,20 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         }`}
       >
         {activeSubTab === 'filesFolders' ? (
-          /* FILES & FOLDERS TAB — File actions, Extra Required Files (Main Cohort & All City Cohort), and Imported/Required File Metadata */
+          /* FILES & FOLDERS TAB — Top 3 actions & Extra Required Files status */
           <div className="w-full px-6 py-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => replaceFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap"
+                  onClick={() =>
+                    isDirectoryPickerSupported
+                      ? refFolderInputRef.current?.click()
+                      : refMultiFileFallbackRef.current?.click()
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
                 >
-                  <Upload className="h-3.5 w-3.5" />
-                  Choose File
-                </button>
-                <button
-                  type="button"
-                  onClick={onLoadSample}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                  Sample Data
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowRefFiles((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap transition-colors ${
-                    showRefFiles
-                      ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
-                      : 'border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
-                  }`}
-                >
-                  <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                  <FolderOpen className="h-3.5 w-3.5" />
                   Extra Required Files
                 </button>
                 <button
@@ -656,7 +650,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   onClick={() => replaceFileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
                 >
-                  <Upload className="h-3.5 w-3.5 text-[#475569]" />
+                  <Upload className="h-3.5 w-3.5 text-[#15803d]" />
                   Choose Different Files
                 </button>
                 <button
@@ -668,345 +662,194 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   Reset
                 </button>
               </div>
-              <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
-                {loadedCohortCount}/2 cohort files loaded
-              </span>
             </div>
 
-            {showRefFiles && (
-              <section className="rounded-xl border border-[#cbd5e1] bg-white p-4 space-y-3 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a]">
-                      Extra Required Files
-                    </h3>
-                    <p className="text-xs text-[#64748b]">
-                      {extraFolderName
-                        ? `Selected folder: ${extraFolderName} — auto-detects Main Cohort & All City Cohort.`
-                        : 'Select a folder to automatically detect and load Main Cohort and All City Cohort, or pick each file individually.'}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
-                      <input
-                        type="checkbox"
-                        checked={allCityColdFixed}
-                        onChange={(e) => onToggleAllCityColdFixed(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[#15803d]"
-                      />
-                      Keep All City Cohort fixed
-                    </label>
-                    {isDirectoryPickerSupported ? (
-                      <button
-                        type="button"
-                        onClick={() => refFolderInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-[#15803d] bg-[#ecfdf5] hover:bg-[#d1fae5] text-[#14532d] cursor-pointer whitespace-nowrap transition-colors"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                        {extraFolderName ? 'Re-select Folder' : 'Select Folder'}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => refMultiFileFallbackRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-[#15803d] bg-[#ecfdf5] hover:bg-[#d1fae5] text-[#14532d] cursor-pointer whitespace-nowrap transition-colors"
-                      >
-                        <Upload className="h-3.5 w-3.5 text-[#15803d]" />
-                        Select Cohort Files
-                      </button>
-                    )}
-                    {isDirectoryPickerSupported && (
-                      <button
-                        type="button"
-                        onClick={() => refMultiFileFallbackRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#475569] cursor-pointer whitespace-nowrap transition-colors"
-                        title="Fallback if your browser or embedded view blocks folder picking"
-                      >
-                        <Upload className="h-3.5 w-3.5" />
-                        Pick Multiple Files
-                      </button>
-                    )}
-                  </div>
+            <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FolderOpen className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                  <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
+                    Extra Required Files
+                  </h3>
+                  <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
+                    · {loadedCohortCount}/2 loaded
+                  </span>
                 </div>
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={allCityColdFixed}
+                    onChange={(e) => onToggleAllCityColdFixed(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#15803d]"
+                  />
+                  Keep All City Cohort fixed
+                </label>
+              </div>
 
-                {!isDirectoryPickerSupported && (
-                  <div className="flex items-start gap-2 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e]">
-                    <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#d97706]" />
-                    <span>
-                      Folder selection is not supported in this browser. Use{' '}
-                      <strong>Select Cohort Files</strong> to pick both cohort files together, or
-                      upload each cohort card individually below.
-                    </span>
-                  </div>
-                )}
-
-                {extraFolderStatus && (
-                  <div
-                    role="status"
-                    className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
-                      extraFolderStatus.kind === 'success'
-                        ? 'border-[#bbf7d0] bg-[#ecfdf5] text-[#065f46]'
-                        : extraFolderStatus.kind === 'warning'
-                          ? 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
-                          : 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
-                    }`}
-                  >
-                    {extraFolderStatus.kind === 'success' ? (
-                      <Check className="h-4 w-4 shrink-0 mt-0.5 text-[#15803d]" />
-                    ) : (
-                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                    )}
-                    <div className="min-w-0">
-                      <p className="font-medium">{extraFolderStatus.message}</p>
-                      {extraFolderStatus.missingRoles.length > 0 && (
-                        <p className="mt-0.5 text-[11px] opacity-90">
-                          You can upload missing files manually using the card buttons below or
-                          re-select a different folder.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {COHORT_SLOTS.map(({ role, title, hint, matchHint }) => {
-                    const refMeta = referenceFiles[role];
-                    const loading = Boolean(referenceLoading[role]);
-                    const prog = referenceProgress[role];
-                    const errMsg = referenceErrors[role];
-                    const missingInLastScan =
-                      !loading && !refMeta && extraFolderStatus?.missingRoles.includes(role);
+              <div className="p-4">
+                {(() => {
+                  const activeSlots = COHORT_SLOTS.filter(({ role }) =>
+                    Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
+                  );
+                  if (activeSlots.length === 0) {
                     return (
-                      <div
-                        key={role}
-                        className={`rounded-lg border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
-                          loading
-                            ? 'border-[#86efac] bg-[#f0fdf4]'
-                            : refMeta
-                              ? 'border-[#bbf7d0] bg-[#f0fdf4]/60'
-                              : missingInLastScan
-                                ? 'border-[#fde68a] bg-[#fffbeb]/70'
-                                : 'border-[#e2e8f0] bg-[#f8fafc]'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-xs sm:text-sm font-semibold text-[#0f172a] truncate">
-                                {title}
-                              </span>
-                              {loading ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#15803d] whitespace-nowrap">
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                  Loading…
-                                </span>
-                              ) : refMeta ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d] whitespace-nowrap">
-                                  <Check className="h-3 w-3" />
-                                  Loaded
-                                </span>
-                              ) : missingInLastScan ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#b45309] whitespace-nowrap">
-                                  <AlertTriangle className="h-3 w-3" />
-                                  Not found
-                                </span>
-                              ) : (
-                                <span className="text-[11px] font-medium text-[#64748b] whitespace-nowrap">
-                                  Not loaded
-                                </span>
-                              )}
-                            </div>
-                            {refMeta && !loading && (
-                              <button
-                                type="button"
-                                onClick={() => onClearReferenceFile(role)}
-                                aria-label={`Clear ${title}`}
-                                title={`Clear ${title}`}
-                                className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer whitespace-nowrap"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                                Clear
-                              </button>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-[#64748b]">{hint}</p>
-                        </div>
-
-                        {loading ? (
-                          <div className="space-y-1">
-                            <div className="text-[11px] font-numeric tabular-nums text-[#15803d] flex items-center justify-between gap-2">
-                              <span className="truncate">{prog?.fileName || prog?.phase || 'Parsing…'}</span>
-                              <span className="font-semibold shrink-0">{prog?.percent ?? 0}%</span>
-                            </div>
-                            <div className="w-full h-1.5 rounded-full bg-[#dcfce7] overflow-hidden">
-                              <div
-                                className="h-full bg-[#15803d] transition-all duration-150"
-                                style={{ width: `${Math.min(100, Math.max(4, prog?.percent ?? 0))}%` }}
-                              />
-                            </div>
-                          </div>
-                        ) : refMeta ? (
-                          <div className="rounded-md border border-[#dcfce7] bg-white px-2.5 py-2 space-y-0.5">
-                            <p className="text-xs text-[#0f172a] font-medium truncate" title={refMeta.fileName}>
-                              {refMeta.fileName}
-                            </p>
-                            <p className="text-[11px] font-numeric tabular-nums text-[#475569]">
-                              {refMeta.totalRows.toLocaleString()} rows
-                              {typeof refMeta.uniqueMsisdns === 'number'
-                                ? ` · ${refMeta.uniqueMsisdns.toLocaleString()} unique MSISDNs`
-                                : ''}
-                            </p>
-                          </div>
-                        ) : (
-                          <p className="text-[11px] text-[#64748b] italic">{matchHint}</p>
-                        )}
-
-                        {errMsg && (
-                          <p className="text-[11px] text-[#dc2626] font-medium flex items-start gap-1">
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                            <span>{errMsg}</span>
-                          </p>
-                        )}
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={loading}
-                            onClick={() => refFileInputsRef.current[role]?.click()}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                          >
-                            <Upload className="h-3 w-3" />
-                            {refMeta ? 'Re-select File' : 'Upload File'}
-                          </button>
-                        </div>
+                      <div className="py-6 text-center text-xs text-[#64748b]">
+                        No data found
                       </div>
                     );
-                  })}
-                </div>
-              </section>
-            )}
+                  }
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {activeSlots.map(({ role, title, hint }) => {
+                        const refMeta = referenceFiles[role];
+                        const loading = Boolean(referenceLoading[role]);
+                        const prog = referenceProgress[role];
+                        const errMsg = referenceErrors[role];
+                        return (
+                          <div
+                            key={role}
+                            className={`rounded-lg border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
+                              loading
+                                ? 'border-[#86efac] bg-[#f0fdf4]'
+                                : 'border-[#bbf7d0] bg-[#f0fdf4]/60'
+                            }`}
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="text-xs sm:text-sm font-semibold text-[#0f172a] truncate">
+                                    {title}
+                                  </span>
+                                  {loading ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#15803d] whitespace-nowrap">
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      Loading…
+                                    </span>
+                                  ) : refMeta ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d] whitespace-nowrap">
+                                      <Check className="h-3 w-3" />
+                                      Loaded
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {refMeta && !loading && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onClearReferenceFile(role)}
+                                    aria-label={`Clear ${title}`}
+                                    title={`Clear ${title}`}
+                                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    Clear
+                                  </button>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#64748b]">{hint}</p>
+                            </div>
 
-            {/* Imported & Required Files Metadata Table */}
-            <div className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-              <div className="px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between gap-2">
-                <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a]">
-                  Imported &amp; Required Files
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => handleOpenSubTab('filePreview')}
-                  className="text-xs font-semibold text-[#15803d] hover:underline cursor-pointer"
-                >
-                  Open File Preview
-                </button>
+                            {loading ? (
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-numeric tabular-nums text-[#15803d] flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    {prog?.fileName || prog?.phase || 'Parsing…'}
+                                  </span>
+                                  <span className="font-semibold shrink-0">{prog?.percent ?? 0}%</span>
+                                </div>
+                                <div className="w-full h-1.5 rounded-full bg-[#dcfce7] overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#15803d] transition-all duration-150"
+                                    style={{ width: `${Math.min(100, Math.max(4, prog?.percent ?? 0))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : refMeta ? (
+                              <div className="rounded-md border border-[#dcfce7] bg-white px-2.5 py-2 space-y-0.5">
+                                <p
+                                  className="text-xs text-[#0f172a] font-medium truncate"
+                                  title={refMeta.fileName}
+                                >
+                                  {refMeta.fileName}
+                                </p>
+                                <p className="text-[11px] font-numeric tabular-nums text-[#475569]">
+                                  {refMeta.totalRows.toLocaleString()} rows
+                                  {typeof refMeta.uniqueMsisdns === 'number'
+                                    ? ` · ${refMeta.uniqueMsisdns.toLocaleString()} unique MSISDNs`
+                                    : ''}
+                                </p>
+                              </div>
+                            ) : null}
+
+                            {errMsg && (
+                              <p className="text-[11px] text-[#dc2626] font-medium flex items-start gap-1">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                                <span>{errMsg}</span>
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            </section>
+
+            {/* Uploaded Call Details File Metadata */}
+            <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                  <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
+                    Call Details
+                  </h3>
+                </div>
+                {meta.sheetNames.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={onOpenSheetPicker}
+                    className="text-xs font-semibold text-[#15803d] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Sheet: {meta.activeSheet}
+                  </button>
+                )}
               </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
-                  <thead className="bg-[#f1f5f9] text-[#475569] border-b border-[#e2e8f0]">
+                  <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
                     <tr>
                       <th className="px-4 py-2 font-semibold">File Name</th>
-                      <th className="px-4 py-2 font-semibold">Sheet</th>
-                      <th className="px-4 py-2 font-semibold text-right">Rows</th>
-                      <th className="px-4 py-2 font-semibold text-right">Columns</th>
-                      <th className="px-4 py-2 font-semibold text-right">Size</th>
-                      <th className="px-4 py-2 font-semibold text-right">Errors</th>
+                      <th className="px-4 py-2 font-semibold text-right">File Size</th>
+                      <th className="px-4 py-2 font-semibold">Format</th>
+                      <th className="px-4 py-2 font-semibold text-right">Row Count</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#f1f5f9]">
+                  <tbody>
                     <tr className="hover:bg-[#f8fafc]">
                       <td className="px-4 py-3 font-medium text-[#0f172a]">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
                           <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                          <span className="truncate max-w-[360px]" title={meta.fileName}>
+                          <span className="truncate max-w-[420px]" title={meta.fileName}>
                             {meta.fileName}
-                          </span>
-                          <span className="rounded bg-[#ecfdf5] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d] whitespace-nowrap">
-                            Call Details
                           </span>
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-[#475569] whitespace-nowrap">
-                        {meta.sheetNames.length > 1 ? (
-                          <button
-                            type="button"
-                            onClick={onOpenSheetPicker}
-                            className="text-[#15803d] hover:underline font-medium cursor-pointer"
-                          >
-                            {meta.activeSheet}
-                          </button>
-                        ) : (
-                          meta.activeSheet
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#0f172a]">
-                        {meta.rowCount.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569]">
-                        {columns.length.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
+                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
                         {formatBytes(meta.fileSize)}
                       </td>
-                      <td
-                        className={`px-4 py-3 text-right font-numeric tabular-nums font-semibold ${
-                          singleErrorRowCount > 0 ? 'text-[#dc2626]' : 'text-[#15803d]'
-                        }`}
-                      >
-                        {isScanningSingleErrors
-                          ? `${singleErrorScanPct}%…`
-                          : hasScannedSingleErrors
-                            ? singleErrorRowCount.toLocaleString()
-                            : '—'}
+                      <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                        {meta.fileExt.toUpperCase()}
+                      </td>
+                      <td className="px-4 py-3 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
+                        {meta.rowCount.toLocaleString()}
+                        {meta.isCountingRows ? ' (indexing…)' : ''}
                       </td>
                     </tr>
-                    {COHORT_SLOTS.map(({ role, title }) => {
-                      const refMeta = referenceFiles[role];
-                      if (!refMeta) return null;
-                      const sheetDisplay =
-                        refMeta.sheetName ||
-                        (refMeta.fileName.toLowerCase().endsWith('.csv') ? 'CSV' : 'Sheet1');
-                      const colCountDisplay =
-                        typeof refMeta.columnCount === 'number' && refMeta.columnCount > 0
-                          ? refMeta.columnCount.toLocaleString()
-                          : refMeta.detectedColumns?.length
-                            ? refMeta.detectedColumns.length.toLocaleString()
-                            : '—';
-                      return (
-                        <tr key={role} className="hover:bg-[#f8fafc]">
-                          <td className="px-4 py-3 font-medium text-[#0f172a]">
-                            <div className="flex items-center gap-2">
-                              <FileSpreadsheet className="h-4 w-4 text-[#0369a1] shrink-0" />
-                              <span className="truncate max-w-[360px]" title={refMeta.fileName}>
-                                {refMeta.fileName}
-                              </span>
-                              <span className="rounded bg-[#f0f9ff] px-1.5 py-0.5 text-[10px] font-semibold text-[#0369a1] whitespace-nowrap">
-                                {title}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-[#475569] whitespace-nowrap">
-                            {sheetDisplay}
-                          </td>
-                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#0f172a]">
-                            {refMeta.totalRows.toLocaleString()}
-                          </td>
-                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569]">
-                            {colCountDisplay}
-                          </td>
-                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
-                            {formatBytes(refMeta.fileSize)}
-                          </td>
-                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
-                            —
-                          </td>
-                        </tr>
-                      );
-                    })}
                   </tbody>
                 </table>
               </div>
-            </div>
+            </section>
           </div>
         ) : activeSubTab === 'filePreview' ? (
           /* FILE PREVIEW TAB — Mirrors full Files functionality & actions (scoped to File Data Organizer) */
@@ -1055,8 +898,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             isExportingCustomerMapping={isExportingCustomerMapping}
             customerMappingExportProgress={customerMappingExportProgress}
             onBuildCustomerMapping={onBuildCustomerMapping}
+            periodMode={periodMode}
             dateRangeStart={dateRangeStart}
             dateRangeEnd={dateRangeEnd}
+            anchorMaxDate={customerMappingStats?.recentRangeMaxDate}
             onChangeDateRange={onChangeDateRange}
             onRequestCustomerMappingPage={onRequestCustomerMappingPage}
             onExportCustomerMapping={onExportCustomerMapping}
@@ -1066,13 +911,15 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           <CombinedSummaryPanel
             fileCount={1}
             totalRows={meta.rowCount}
-            totalErrors={singleErrorRowCount}
+            totalErrors={summarySingleErrorCount ?? singleErrorRowCount}
             hasScannedErrors={hasScannedSingleErrors}
             isScanningErrors={isScanningSingleErrors}
             customerMappingStats={customerMappingStats}
             isBuildingCustomerMapping={isBuildingCustomerMapping}
             customerMappingProgress={customerMappingProgress}
             onRefresh={onBuildCustomerMapping}
+            customLeadStatusMap={customLeadStatusMap}
+            hideConversionSummary
             emptyMessage="Click Refresh to calculate Combined Summary metrics for the imported file."
           />
         )}

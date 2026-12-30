@@ -115,15 +115,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
 
     const list = Array.from(map.values());
     list.sort((a, b) => {
-      const pa = getCustomerStatusSortPriority(a.value);
-      const pb = getCustomerStatusSortPriority(b.value);
-      if (pa < 20 || pb < 20) {
-        if (pa !== pb) return pa - pb;
-        return a.value.localeCompare(b.value);
-      }
-      const ra = resolveLeadStatusGroup(a.value, draft).group === null ? 0 : 1;
-      const rb = resolveLeadStatusGroup(b.value, draft).group === null ? 0 : 1;
-      if (ra !== rb) return ra - rb; // Unmatched remaining statuses first
+      const pa = getCustomerStatusSortPriority(a.value, draft);
+      const pb = getCustomerStatusSortPriority(b.value, draft);
+      if (pa !== pb) return pa - pb;
       if (b.count !== a.count) return b.count - a.count;
       return a.value.localeCompare(b.value);
     });

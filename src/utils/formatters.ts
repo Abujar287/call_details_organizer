@@ -209,6 +209,14 @@ export function parseYmdToUtcBounds(
   };
 }
 
+export type CustomerMappingPeriodMode =
+  | 'none'
+  | 'lastYear'
+  | 'last6Months'
+  | 'last3Months'
+  | 'monthRange'
+  | 'dateRange';
+
 export function formatCustomDateRangeHeaderLabel(
   startYmd?: string | null,
   endYmd?: string | null
@@ -219,15 +227,72 @@ export function formatCustomDateRangeHeaderLabel(
   const e = parseYmdParts(bounds.endDate)!;
   const sMon = SHORT_MONTH_NAMES[s.month - 1] ?? '';
   const eMon = SHORT_MONTH_NAMES[e.month - 1] ?? '';
-  if (bounds.startDate === bounds.endDate) {
-    return `${s.day} ${sMon}`;
-  }
-  if (s.year === e.year) {
-    return `${s.day} ${sMon} - ${e.day} ${eMon}`;
-  }
   const sYr = String(s.year).slice(-2);
   const eYr = String(e.year).slice(-2);
-  return `${s.day} ${sMon} ${sYr} - ${e.day} ${eYr}`;
+  if (bounds.startDate === bounds.endDate) {
+    return `${s.day} ${sMon} ${sYr}`;
+  }
+  if (s.year === e.year) {
+    return `${s.day} ${sMon} to ${e.day} ${eMon} ${eYr}`;
+  }
+  return `${s.day} ${sMon} ${sYr} to ${e.day} ${eMon} ${eYr}`;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function getTodayYmd(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+}
+
+export function normalizeAnchorYmd(anchorMaxYmd?: string | null): string {
+  const parsed = parseYmdParts(anchorMaxYmd);
+  if (parsed) {
+    return `${parsed.year}-${pad2(parsed.month)}-${pad2(parsed.day)}`;
+  }
+  return getTodayYmd();
+}
+
+export function computePresetDateRange(
+  mode: 'lastYear' | 'last6Months' | 'last3Months',
+  anchorMaxYmd?: string | null
+): { startDate: string; endDate: string } {
+  const endDate = normalizeAnchorYmd(anchorMaxYmd);
+  const e = parseYmdParts(endDate)!;
+  const monthsBack = mode === 'lastYear' ? 11 : mode === 'last6Months' ? 5 : 2;
+  const startUtc = new Date(Date.UTC(e.year, e.month - 1 - monthsBack, 1));
+  const startDate = `${startUtc.getUTCFullYear()}-${pad2(startUtc.getUTCMonth() + 1)}-01`;
+  return { startDate, endDate };
+}
+
+export function parseYmParts(ym?: string | null): { year: number; month: number } | null {
+  if (!ym) return null;
+  const m = ym.trim().match(/^(\d{4})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+export function monthRangeToDateRange(
+  startYm?: string | null,
+  endYm?: string | null
+): { startDate: string; endDate: string } | null {
+  const s = parseYmParts(startYm);
+  const e = parseYmParts(endYm);
+  if (!s || !e) return null;
+  const sNum = s.year * 12 + s.month;
+  const eNum = e.year * 12 + e.month;
+  const first = sNum <= eNum ? s : e;
+  const second = sNum <= eNum ? e : s;
+  const lastDay = new Date(Date.UTC(second.year, second.month, 0)).getUTCDate();
+  return {
+    startDate: `${first.year}-${pad2(first.month)}-01`,
+    endDate: `${second.year}-${pad2(second.month)}-${pad2(lastDay)}`,
+  };
 }
 
 export function buildCustomRangeConfig(

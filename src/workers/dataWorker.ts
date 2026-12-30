@@ -3335,7 +3335,7 @@ async function combineMultipleFiles(
     xlsxWriter = new FastXlsxWriter();
     xlsxTextStyleIdx = xlsxWriter.registerStyle('@');
     sheetIdx = 1;
-    xlsxWriter.beginSheet('Combined', headerNames, colWidths);
+    xlsxWriter.beginSheet('Sheet1', headerNames, colWidths);
   }
 
   // Per-file rule context stored for Phase 2 formatting/dedup
@@ -3771,7 +3771,7 @@ async function combineMultipleFiles(
         if (xlsxWriter.getActiveRowCount() >= EXCEL_MAX_DATA_ROWS) {
           void xlsxWriter.finishSheet();
           sheetIdx++;
-          xlsxWriter.beginSheet(`Combined_${sheetIdx}`, headerNames, colWidths);
+          xlsxWriter.beginSheet(`Sheet${sheetIdx}`, headerNames, colWidths);
         }
       }
       totalCombinedRows++;
@@ -6748,10 +6748,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   }
 
   const getCategorySubPriority = (label: string): number => {
-    const prio = getCustomerStatusSortPriority(label);
-    if (prio < 20) return prio;
+    const prio = getCustomerStatusSortPriority(label, activeCustomLeadStatusMap);
+    if (prio < 40) return prio;
     if (/\bregular\b/i.test(label)) return 8;
-    return 20;
+    return 40;
   };
 
   const getCategoryTierRank = (label: string): number => {
@@ -6804,7 +6804,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       .map(([label, count]) => ({ label, count }))
       .sort((a, b) => {
         const prioDiff =
-          getCustomerStatusSortPriority(a.label) - getCustomerStatusSortPriority(b.label);
+          getCustomerStatusSortPriority(a.label, activeCustomLeadStatusMap) -
+          getCustomerStatusSortPriority(b.label, activeCustomLeadStatusMap);
         if (prioDiff !== 0) return prioDiff;
         return b.count - a.count || a.label.localeCompare(b.label);
       });
@@ -10883,6 +10884,99 @@ self.onmessage = async (e: MessageEvent) => {
           type: 'SINGLE_ERROR_SCAN_DONE',
           requestId,
           errorRowCount,
+          rowsScanned,
+          previewRows,
+        });
+        break;
+      }
+
+      case 'FIX_SINGLE_ERRORS': {
+        const { requestId, columns, globalStrategy, overrides } = msg;
+        const timeCtx = buildTimeRuleContext(columns);
+        const maxPreview = 500;
+        const totalExpected =
+          csvTotalRows > 0
+            ? csvTotalRows
+            : excelRowCount > 0
+              ? excelRowCount
+              : currentMeta?.rowCount ?? sampleMatrix.length;
+
+        const patches: Array<[number, number, string]> = [];
+        const previewRows: { rowIndex: number; data: string[] }[] = [];
+        let fixedCellsCount = 0;
+        let fixedRowsCount = 0;
+        let remainingErrorRowCount = 0;
+        let rowsScanned = 0;
+        let lastSent = performance.now();
+
+        await forEachSourceRow(
+          (row, rowIndex) => {
+            rowsScanned++;
+            const existingOv = overrides ? overrides[String(rowIndex)] : undefined;
+            if (checkRowHasErrorFast(row, columns, timeCtx, undefined, existingOv)) {
+              const fixes = computeRowErrorFixes(row, columns, globalStrategy, timeCtx, existingOv);
+              if (fixes.length > 0) {
+                const patchedRow = row.slice();
+                const nextOv = existingOv ? { ...existingOv } : {};
+                let appliedInRow = 0;
+                for (let i = 0; i < fixes.length; i++) {
+                  const fx = fixes[i];
+                  if ((patchedRow[fx.colIndex] ?? '') !== fx.value) {
+                    patchedRow[fx.colIndex] = fx.value;
+                    nextOv[fx.colIndex] = fx.value;
+                    patches.push([rowIndex, fx.colIndex, fx.value]);
+                    fixedCellsCount++;
+                    appliedInRow++;
+                  }
+                }
+                if (appliedInRow > 0) fixedRowsCount++;
+                if (checkRowHasErrorFast(patchedRow, columns, timeCtx, undefined, nextOv)) {
+                  remainingErrorRowCount++;
+                  if (previewRows.length < maxPreview) {
+                    previewRows.push({ rowIndex, data: patchedRow });
+                  }
+                }
+              } else {
+                remainingErrorRowCount++;
+                if (previewRows.length < maxPreview) {
+                  previewRows.push({ rowIndex, data: row.slice() });
+                }
+              }
+            }
+            if ((rowsScanned & 4095) === 0) {
+              const now = performance.now();
+              if (now - lastSent > 200) {
+                const percent =
+                  totalExpected > 0
+                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
+                    : 50;
+                self.postMessage({
+                  type: 'SINGLE_FIX_ALL_PROGRESS',
+                  requestId,
+                  rowsScanned,
+                  fixedCellsCount,
+                  percent,
+                });
+                lastSent = now;
+              }
+            }
+          },
+          'Fixing errors…',
+          overrides,
+          async () => {
+            await new Promise((r) => setTimeout(r, 0));
+          },
+          undefined,
+          false
+        );
+
+        self.postMessage({
+          type: 'SINGLE_FIX_ALL_DONE',
+          requestId,
+          patches,
+          fixedCellsCount,
+          fixedRowsCount,
+          remainingErrorRowCount,
           rowsScanned,
           previewRows,
         });
