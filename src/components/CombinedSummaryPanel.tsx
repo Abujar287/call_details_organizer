@@ -32,6 +32,13 @@ export interface CombinedSummaryPanelProps {
   emptyMessage?: string;
   hideConversionSummary?: boolean;
   customLeadStatusMap?: LeadStatusMapping;
+  recentRangeLabel?: string | null;
+  recentTotalDialed?: number;
+  recentTotalAnswered?: number;
+  timePeriodBreakdown?: Array<{ label: string; count: number }>;
+  answerRatioBreakdown?: Array<{ label: string; count: number }>;
+  categoryBreakdown?: Array<{ label: string; count: number }>;
+  finalCallStatusBreakdown?: Array<{ label: string; count: number }>;
 }
 
 const SummaryElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
@@ -61,6 +68,13 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   emptyMessage = 'Click Refresh to calculate Combined Summary metrics across the imported Call Details files.',
   hideConversionSummary = false,
   customLeadStatusMap,
+  recentRangeLabel,
+  recentTotalDialed = 0,
+  recentTotalAnswered = 0,
+  timePeriodBreakdown,
+  answerRatioBreakdown,
+  categoryBreakdown,
+  finalCallStatusBreakdown,
 }) => {
   const uniqueCustomers = customerMappingStats?.totalCustomers ?? 0;
   const regularLeads = customerMappingStats?.leadSourceCounts?.mainCohort ?? 0;
@@ -71,6 +85,11 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   const totalAnswered = customerMappingStats?.totalAnswered ?? 0;
   const answerRatioPct =
     dialDenominator > 0 ? `${((totalAnswered / dialDenominator) * 100).toFixed(2)}%` : '0%';
+
+  const recentDialCount = recentTotalDialed || customerMappingStats?.recentTotalDialed || 0;
+  const recentAnsCount = recentTotalAnswered || customerMappingStats?.recentTotalAnswered || 0;
+  const recentAnsRatioPct =
+    recentDialCount > 0 ? `${((recentAnsCount / recentDialCount) * 100).toFixed(2)}%` : '0%';
   const sum = customerMappingStats?.summary;
   const neverCallAgain = sum?.neverCallAgain ?? 0;
   const outOfArea = sum?.outOfArea ?? 0;
@@ -121,8 +140,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
           valueColor: 'text-[#1d4ed8]',
           tone: 'forest',
         },
-        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Connected', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Period', value: outOfArea.toLocaleString(), tone: 'deepRed' },
         { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
       ]
     : [
@@ -185,10 +204,10 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     );
   };
 
-  const timePeriodRows = sum?.timePeriodBreakdown ?? [];
-  const answerRatioRows = sum?.answerRatioBreakdown ?? [];
-  const categoryRows = sum?.categoryBreakdown ?? [];
-  const finalCallStatusRows = sum?.finalCallStatusBreakdown ?? [];
+  const timePeriodRows = timePeriodBreakdown ?? sum?.timePeriodBreakdown ?? [];
+  const answerRatioRows = answerRatioBreakdown ?? sum?.answerRatioBreakdown ?? [];
+  const categoryRows = categoryBreakdown ?? sum?.categoryBreakdown ?? [];
+  const finalCallStatusRows = finalCallStatusBreakdown ?? sum?.finalCallStatusBreakdown ?? [];
   const conversionRatioRows = sum?.conversionRatioBreakdown ?? [];
   const customerStatusRows = [...(sum?.customerStatusBreakdown ?? [])].sort((a, b) => {
     const prioDiff =
@@ -362,6 +381,40 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {row2.map((card) => renderRowCard(card, 'forest'))}
               </div>
 
+              {/* Period-Scoped Summary Header Block */}
+              {hideConversionSummary && recentRangeLabel && (
+                <div className="rounded-xl border border-[#bbf7d0] bg-[#ecfdf5]/70 p-4 space-y-2 shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#065f46]">
+                      Period-Scoped Metrics ({recentRangeLabel})
+                    </span>
+                    <span className="font-numeric tabular-nums text-xs text-[#166534] font-medium">
+                      Filtered range summary
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
+                      <span className="text-[11px] font-medium text-[#047857]">Dial ({recentRangeLabel})</span>
+                      <span className="mt-1 font-numeric text-xl font-bold text-[#064e3b] tabular-nums">
+                        {recentDialCount.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
+                      <span className="text-[11px] font-medium text-[#047857]">Answer ({recentRangeLabel})</span>
+                      <span className="mt-1 font-numeric text-xl font-bold text-[#064e3b] tabular-nums">
+                        {recentAnsCount.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
+                      <span className="text-[11px] font-medium text-[#047857]">Answer Ratio ({recentRangeLabel})</span>
+                      <span className="mt-1 font-numeric text-xl font-bold text-[#1d4ed8] tabular-nums">
+                        {recentAnsRatioPct}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Row 3: DND / Call Outcomes (only separate when Row 2 includes conversion cards) */}
               {!hideConversionSummary && (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -369,45 +422,49 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 </div>
               )}
 
-              {/* Breakdown Summary Tables */}
-              <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-1">
-                {renderBreakdownTable(
-                  'Time Period Wise',
-                  'Time Period',
-                  timePeriodRows,
-                  'No time period data available.'
-                )}
-                {renderBreakdownTable(
-                  'Answer Ratio Wise',
-                  'Answer Ratio',
-                  answerRatioRows,
-                  'No answer ratio data available.'
-                )}
-                {renderBreakdownTable(
-                  'Category Wise',
-                  'Category',
-                  categoryRows,
-                  'No category data available.'
-                )}
-                {renderBreakdownTable(
-                  'Final Call Status Wise',
-                  'Final Call Status',
-                  finalCallStatusRows,
-                  'No call status data available.'
-                )}
-                {!hideConversionSummary &&
-                  renderBreakdownTable(
-                    'Lead Conversion Ratio Wise',
-                    'Conversion Ratio',
-                    conversionRatioRows,
-                    'No non-blank lead conversion ratio values found.'
+              {/* Breakdown Summary Tables (Row 3 & Row 4 period-scoped breakouts for organizer) */}
+              <div className="w-full space-y-4 pt-1">
+                <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {renderBreakdownTable(
+                    'Time Period Wise',
+                    'Time Period',
+                    timePeriodRows,
+                    'No time period data available.'
                   )}
-                {renderBreakdownTable(
-                  'Customer Status Details Wise',
-                  'Customer Status',
-                  customerStatusRows,
-                  'No customer status details available.'
-                )}
+                  {renderBreakdownTable(
+                    'Answer Ratio Wise',
+                    'Answer Ratio',
+                    answerRatioRows,
+                    'No answer ratio data available.'
+                  )}
+                  {renderBreakdownTable(
+                    'Category Wise',
+                    'Category',
+                    categoryRows,
+                    'No category data available.'
+                  )}
+                </div>
+                <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {renderBreakdownTable(
+                    'Final Call Status Wise',
+                    'Final Call Status',
+                    finalCallStatusRows,
+                    'No call status data available.'
+                  )}
+                  {!hideConversionSummary &&
+                    renderBreakdownTable(
+                      'Lead Conversion Ratio Wise',
+                      'Conversion Ratio',
+                      conversionRatioRows,
+                      'No non-blank lead conversion ratio values found.'
+                    )}
+                  {renderBreakdownTable(
+                    'Customer Status Details Wise',
+                    'Customer Status',
+                    customerStatusRows,
+                    'No customer status details available.'
+                  )}
+                </div>
               </div>
             </div>
           )}
