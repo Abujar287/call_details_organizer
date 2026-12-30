@@ -576,6 +576,9 @@ export function loadSavedExtraFolderPaths(): ExtraFolderPathsMap {
     if (typeof parsed.ordered === 'string') out.ordered = parsed.ordered;
     if (typeof parsed.mainCohort === 'string') out.mainCohort = parsed.mainCohort;
     if (typeof parsed.allCityCold === 'string') out.allCityCold = parsed.allCityCold;
+    if (typeof parsed.metabaseDnd === 'string') out.metabaseDnd = parsed.metabaseDnd;
+    if (typeof parsed.kamTagged === 'string') out.kamTagged = parsed.kamTagged;
+    if (typeof parsed.manualExclude === 'string') out.manualExclude = parsed.manualExclude;
     return out;
   } catch {
     return {};
@@ -616,6 +619,15 @@ export function classifyReferenceFileRole(fileName: string): ReferenceFileRole |
   if (/(?:^|[^a-z0-9])main[\s_-]*cohort(?:$|[^a-z0-9])/i.test(fileName)) {
     return 'mainCohort';
   }
+  if (/metabase[\s_-]*dnd(?:[\s_-]*list)?/i.test(fileName)) {
+    return 'metabaseDnd';
+  }
+  if (/kam[\s_-]*tagged(?:[\s_-]*customer)?(?:[\s_-]*list)?/i.test(fileName)) {
+    return 'kamTagged';
+  }
+  if (/manual[\s_-]*exclude(?:[\s_-]*list)?/i.test(fileName)) {
+    return 'manualExclude';
+  }
   return null;
 }
 
@@ -627,6 +639,9 @@ export function pickThreeReferenceFilesFromList(
   ordered: File | null;
   mainCohort: File | null;
   allCityCold: File | null;
+  metabaseDnd: File | null;
+  kamTagged: File | null;
+  manualExclude: File | null;
   matchedPaths: ExtraFolderPathsMap;
   otherFiles: File[];
 } {
@@ -635,6 +650,9 @@ export function pickThreeReferenceFilesFromList(
   let ordered: File | null = null;
   let mainCohort: File | null = null;
   let allCityCold: File | null = null;
+  let metabaseDnd: File | null = null;
+  let kamTagged: File | null = null;
+  let manualExclude: File | null = null;
   const matchedPaths: ExtraFolderPathsMap = {};
   const otherFiles: File[] = [];
 
@@ -679,6 +697,36 @@ export function pickThreeReferenceFilesFromList(
       if (/ts[\s_-]*ordered[\s_-]*customer/.test(lowerName)) score += 80;
       if (/ordered[\s_-]*customer/.test(lowerName)) score += 40;
       if (rel.split('/').length <= 2) score += 20;
+    } else if (role === 'metabaseDnd') {
+      if (
+        lowerName === 'metabase dnd list.xlsx' ||
+        lowerName === 'metabase dnd list.xls' ||
+        lowerName === 'metabase dnd list.csv'
+      ) {
+        score += 100;
+      }
+      if (/metabase[\s_-]*dnd[\s_-]*list/.test(lowerName)) score += 60;
+      if (rel.split('/').length <= 2) score += 20;
+    } else if (role === 'kamTagged') {
+      if (
+        lowerName === 'kam tagged customer list.xlsx' ||
+        lowerName === 'kam tagged customer list.xls' ||
+        lowerName === 'kam tagged customer list.csv'
+      ) {
+        score += 100;
+      }
+      if (/kam[\s_-]*tagged[\s_-]*customer/.test(lowerName)) score += 60;
+      if (rel.split('/').length <= 2) score += 20;
+    } else if (role === 'manualExclude') {
+      if (
+        lowerName === 'manual exclude list.xlsx' ||
+        lowerName === 'manual exclude list.xls' ||
+        lowerName === 'manual exclude list.csv'
+      ) {
+        score += 100;
+      }
+      if (/manual[\s_-]*exclude[\s_-]*list/.test(lowerName)) score += 60;
+      if (rel.split('/').length <= 2) score += 20;
     }
     return score;
   };
@@ -715,8 +763,36 @@ export function pickThreeReferenceFilesFromList(
         allCityCold = file;
         matchedPaths.allCityCold = relPath;
       }
+    } else if (role === 'metabaseDnd') {
+      if (!metabaseDnd || scorePath('metabaseDnd', file) >= scorePath('metabaseDnd', metabaseDnd)) {
+        metabaseDnd = file;
+        matchedPaths.metabaseDnd = relPath;
+      }
+    } else if (role === 'kamTagged') {
+      if (!kamTagged || scorePath('kamTagged', file) >= scorePath('kamTagged', kamTagged)) {
+        kamTagged = file;
+        matchedPaths.kamTagged = relPath;
+      }
+    } else if (role === 'manualExclude') {
+      if (
+        !manualExclude ||
+        scorePath('manualExclude', file) >= scorePath('manualExclude', manualExclude)
+      ) {
+        manualExclude = file;
+        matchedPaths.manualExclude = relPath;
+      }
     }
   }
 
-  return { folderName, ordered, mainCohort, allCityCold, matchedPaths, otherFiles };
+  return {
+    folderName,
+    ordered,
+    mainCohort,
+    allCityCold,
+    metabaseDnd,
+    kamTagged,
+    manualExclude,
+    matchedPaths,
+    otherFiles,
+  };
 }

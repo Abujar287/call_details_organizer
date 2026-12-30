@@ -14,6 +14,7 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  FolderDown,
   FolderOpen,
   GripVertical,
   Layers,
@@ -25,7 +26,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Tag,
-  Trash2,
   Upload,
   Users,
   Wrench,
@@ -38,6 +38,8 @@ import {
   isCustomerMappingNumericHeader,
   isRecentPeriodSortField,
   type CustomerMappingSortField,
+  AllExportFileKey,
+  AllExportPreviewData,
   ColumnConfig,
   CombinedAutoFixOptions,
   CombinedErrorRow,
@@ -63,8 +65,16 @@ import { SchemaPanel } from './SchemaPanel';
 import { WrapupMappingPanel } from './WrapupMappingModal';
 import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
 import { CombinedSummaryPanel } from './CombinedSummaryPanel';
+import { AllExportFilesPanel } from './AllExportFilesPanel';
+import {
+  ExtraRequiredFilesSection,
+  PendingSelectionSection,
+} from './RequiredFilesTables';
 import type { LeadStatusMapping } from '../utils/leadStatusMapping';
 import {
+  EXTRA_REQUIRED_FILE_SLOTS,
+  EXTRA_REQUIRED_ROLE_LABELS,
+  type ExtraRequiredRole,
   type LeadSourceFilterKey,
   type ReferenceFileRole,
 } from '../utils/customerMappingConstants';
@@ -314,6 +324,16 @@ interface CombinerViewProps {
   customLeadStatusMap?: LeadStatusMapping;
   onApplyLeadStatusMapping?: (nextCustomMap: LeadStatusMapping) => void;
   onOpenLeadStatusMapping?: () => void;
+  // All Export Files (4 independent exports)
+  activeAllExportKey?: AllExportFileKey | null;
+  activeAllExportPreviewKey?: AllExportFileKey | null;
+  isLoadingAllExportPreview?: boolean;
+  allExportPreview?: AllExportPreviewData | null;
+  allExportError?: string | null;
+  onPreviewAllFile?: (key: AllExportFileKey) => void;
+  onCloseAllExportPreview?: () => void;
+  onExportAllFile?: (key: AllExportFileKey, format: ExportFormat) => void;
+  onDismissAllExportError?: () => void;
   // Combine & export
   onCombine: (opts: {
     format: ExportFormat;
@@ -581,7 +601,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   files,
   stagedFiles = [],
   onStageFiles,
-  onRemoveStagedFile,
+  onRemoveStagedFile: _onRemoveStagedFile,
   onClearStagedFiles,
   onUploadStagedFiles,
   uploadCompleted = false,
@@ -590,7 +610,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onCombineAllData,
   inspectBatchProgress,
   onAddFiles,
-  onRemoveFile,
+  onRemoveFile: _onRemoveFile,
   onMoveFile,
   onReorderFileToIndex,
   onClearAll,
@@ -685,6 +705,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   customLeadStatusMap = {},
   onApplyLeadStatusMapping,
   onOpenLeadStatusMapping,
+  activeAllExportKey = null,
+  activeAllExportPreviewKey = null,
+  isLoadingAllExportPreview = false,
+  allExportPreview = null,
+  allExportError = null,
+  onPreviewAllFile,
+  onCloseAllExportPreview,
+  onExportAllFile,
+  onDismissAllExportError,
   onCombine,
   isCombining,
   combineProgress,
@@ -700,6 +729,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     | 'mapping'
     | 'combinedPreview'
     | 'customerMapping'
+    | 'allExportFiles'
     | 'combinedSummary'
     | 'errors'
   >('files');
@@ -768,6 +798,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         ordered: orderedCustomerRef,
         mainCohort: null,
         allCityCold: null,
+        metabaseDnd: null,
+        kamTagged: null,
+        manualExclude: null,
       },
     [referenceFiles, orderedCustomerRef]
   );
@@ -777,6 +810,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         ordered: Boolean(isLoadingOrderedCustomer),
         mainCohort: false,
         allCityCold: false,
+        metabaseDnd: false,
+        kamTagged: false,
+        manualExclude: false,
       },
     [referenceLoading, isLoadingOrderedCustomer]
   );
@@ -787,9 +823,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     return effectiveRefsObj[role] ? role : null;
   }, [selectedFileId, effectiveRefsObj]);
 
-  const hasAnyExtraPreviewFile = Boolean(
-    effectiveRefsObj.mainCohort || effectiveRefsObj.allCityCold
-  );
+  const firstLoadedExtraRole = useMemo<ExtraRequiredRole | null>(() => {
+    for (const slot of EXTRA_REQUIRED_FILE_SLOTS) {
+      if (effectiveRefsObj[slot.role]) return slot.role;
+    }
+    return null;
+  }, [effectiveRefsObj]);
+
+  const hasAnyExtraPreviewFile = firstLoadedExtraRole !== null;
 
   // Keep selectedFileId valid if files or reference files list changes
   const activePreviewFile = useMemo(() => {
@@ -804,10 +845,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       if (effectiveRefsObj[role] || effectiveRefLoadingObj[role]) return;
     }
     if (files.length === 0) {
-      if (effectiveRefsObj.mainCohort) {
-        setSelectedFileId('__ref__:mainCohort');
-      } else if (effectiveRefsObj.allCityCold) {
-        setSelectedFileId('__ref__:allCityCold');
+      if (firstLoadedExtraRole) {
+        setSelectedFileId(`__ref__:${firstLoadedExtraRole}`);
       } else {
         setSelectedFileId(undefined);
         if (subTab === 'filePreview') setSubTab('files');
@@ -815,6 +854,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       if (
         subTab === 'combinedPreview' ||
         subTab === 'customerMapping' ||
+        subTab === 'allExportFiles' ||
         subTab === 'combinedSummary'
       ) {
         setSubTab('files');
@@ -1404,6 +1444,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     }
   };
 
+  const handleOpenAllExportFilesTab = () => {
+    setSubTab('allExportFiles');
+    if (
+      files.length > 0 &&
+      (!customerMappingStats || customerMappingStale) &&
+      !isBuildingCustomerMapping &&
+      !isInspecting
+    ) {
+      setCmPage(1);
+      onBuildCustomerMapping();
+    }
+  };
+
   const handleOpenCombinedSummaryTab = () => {
     setSubTab('combinedSummary');
     if (
@@ -1584,108 +1637,47 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     ordered: orderedCustomerRef,
     mainCohort: null,
     allCityCold: null,
+    metabaseDnd: null,
+    kamTagged: null,
+    manualExclude: null,
   };
   const effectiveRefLoading: Record<ReferenceFileRole, boolean> = referenceLoading ?? {
     ordered: Boolean(isLoadingOrderedCustomer),
     mainCohort: false,
     allCityCold: false,
+    metabaseDnd: false,
+    kamTagged: false,
+    manualExclude: false,
   };
   const effectiveRefErrors: Record<ReferenceFileRole, string | null> = referenceErrors ?? {
     ordered: orderedCustomerError ?? null,
     mainCohort: null,
     allCityCold: null,
+    metabaseDnd: null,
+    kamTagged: null,
+    manualExclude: null,
   };
   const effectiveUnmatchedLeadCount =
     customerMappingStats?.unmatchedLeadStatusCount ?? unmatchedLeadStatusCount;
 
   const renderExtraFileCards = () => (
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      {(
-        [
-          {
-            role: 'mainCohort' as ReferenceFileRole,
-            label: 'Main Cohort.xlsx',
-          },
-          {
-            role: 'allCityCold' as ReferenceFileRole,
-            label: 'All City Cold.csv',
-          },
-        ] as const
-      ).map((slot) => {
-        const meta = effectiveRefs[slot.role];
-        const loading = effectiveRefLoading[slot.role];
-        const prog = referenceProgress?.[slot.role];
-        const errMsg = effectiveRefErrors[slot.role];
-        const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
-
-        return (
-          <div
-            key={slot.role}
-            className={`rounded-lg border px-3.5 py-2.5 text-xs transition-colors min-w-0 ${
-              loading
-                ? 'border-[#86efac] bg-[#f0fdf4]'
-                : meta
-                  ? 'border-[#cbd5e1] bg-white'
-                  : 'border-dashed border-[#cbd5e1] bg-[#f8fafc]'
-            }`}
+    <ExtraRequiredFilesSection
+      referenceFiles={effectiveRefs}
+      referenceLoading={effectiveRefLoading}
+      referenceProgress={referenceProgress}
+      referenceErrors={effectiveRefErrors}
+      extraFolderPaths={extraFolderPaths}
+      headerRight={
+        extraFolderName ? (
+          <span
+            className="text-[11px] text-[#64748b] truncate max-w-[260px]"
+            title={extraFolderName}
           >
-            {loading ? (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[#14532d] tabular-nums min-w-0">
-                  <span className="inline-flex items-center gap-1.5 min-w-0 flex-1">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
-                    <span className="font-sans font-semibold text-[#0f172a] truncate">
-                      {prog?.fileName || slot.label}
-                    </span>
-                  </span>
-                  <span className="shrink-0 whitespace-nowrap font-bold text-[#15803d]">
-                    {pct}%
-                  </span>
-                </div>
-                <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#15803d] transition-all duration-150 ease-out"
-                    style={{ width: `${Math.max(2, pct)}%` }}
-                  />
-                </div>
-              </div>
-            ) : meta ? (
-              <div
-                className="flex items-center justify-between gap-3 min-w-0"
-                title={extraFolderPaths?.[slot.role] || meta.fileName}
-              >
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
-                  <span className="font-semibold text-[#0f172a] truncate">
-                    {meta.fileName}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap font-mono text-[11px] text-[#475569] tabular-nums">
-                  <span>{formatBytes(meta.fileSize)}</span>
-                  <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
-                  <span>{meta.totalRows.toLocaleString()} rows</span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between gap-2 py-0.5 min-w-0">
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#94a3b8]" />
-                  <span className="font-semibold text-[#0f172a] truncate">{slot.label}</span>
-                </div>
-                <span className="text-[11px] text-[#94a3b8] shrink-0 whitespace-nowrap">
-                  Not loaded
-                </span>
-              </div>
-            )}
-            {errMsg && (
-              <div className="mt-1 truncate text-[10.5px] font-medium text-[#dc2626]" title={errMsg}>
-                {errMsg}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
+            {extraFolderName}
+          </span>
+        ) : undefined
+      }
+    />
   );
 
   return (
@@ -1790,10 +1782,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 handleOpenReferencePreview(activeRefRolePreview);
               } else if (activePreviewFile) {
                 handleOpenFilePreview(activePreviewFile.id);
-              } else if (effectiveRefs.mainCohort) {
-                handleOpenReferencePreview('mainCohort');
-              } else if (effectiveRefs.allCityCold) {
-                handleOpenReferencePreview('allCityCold');
+              } else if (firstLoadedExtraRole) {
+                handleOpenReferencePreview(firstLoadedExtraRole);
               }
             }}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
@@ -1859,6 +1849,22 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
           <button
             type="button"
             disabled={files.length === 0}
+            onClick={handleOpenAllExportFilesTab}
+            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
+              subTab === 'allExportFiles'
+                ? 'border-[#15803d] text-[#0f172a]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            <FolderDown
+              className={`h-3.5 w-3.5 ${subTab === 'allExportFiles' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
+            />
+            <span>All Export Files</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={files.length === 0}
             onClick={handleOpenCombinedSummaryTab}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'combinedSummary'
@@ -1885,7 +1891,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   type="button"
                   disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
                   onClick={() => refFolderInputRef.current?.click()}
-                  title="Select folder containing Main Cohort.xlsx and All City Cold.csv (stages files until Upload is clicked)"
+                  title="Select Extra Required Files (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List) — stages files until Upload is clicked"
                   className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
@@ -2023,132 +2029,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             )}
 
-            {/* Section 1: Extra File (Main Cohort & All City Cold) */}
-            <section className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
-              <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Link2 className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                  <span className="text-xs font-semibold text-[#0f172a] whitespace-nowrap">
-                    Extra File
-                  </span>
-                  <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
-                  <span className="text-xs text-[#64748b] truncate">
-                    {extraFolderName
-                      ? `${extraFolderName} (Main Cohort & All City Cold)`
-                      : 'Main Cohort & All City Cold'}
-                  </span>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-[#64748b] whitespace-nowrap shrink-0">
-                  {[effectiveRefs.mainCohort, effectiveRefs.allCityCold].filter(Boolean).length}/2 loaded
-                </span>
-              </div>
-              <div className="p-3">{renderExtraFileCards()}</div>
-            </section>
+            {/* Section 1: Extra Required Files (shared 5-file list & compact Call Details style) */}
+            {renderExtraFileCards()}
 
-            {/* Staged / Pending Selection Queue (Deferred Import before clicking Upload) */}
-            {stagedFiles.length > 0 && (
-              <section
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (!isDraggingUpload) setIsDraggingUpload(true);
-                }}
-                onDragLeave={(e) => {
-                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-                  setIsDraggingUpload(false);
-                }}
-                onDrop={handleDropUpload}
-                className={`w-full rounded-xl border overflow-hidden transition-colors ${
-                  isDraggingUpload
-                    ? 'border-[#15803d] bg-[#ecfdf5]/40 ring-2 ring-[#15803d]/15'
-                    : 'border-[#bbf7d0] bg-white'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#bbf7d0] bg-[#f0fdf4]">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
-                    <Clock className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                    <span className="font-semibold text-[#14532d] whitespace-nowrap">
-                      Pending Selection ({stagedFiles.length} {stagedFiles.length === 1 ? 'file' : 'files'})
-                    </span>
-                    <span className="text-[#86efac]" aria-hidden="true">·</span>
-                    <span className="font-mono text-[11px] tabular-nums text-[#166534] whitespace-nowrap">
-                      {formatBytes(stagedFiles.reduce((sum, s) => sum + s.file.size, 0))}
-                    </span>
-                    <span className="text-[#166534]/80 text-[11px] whitespace-nowrap">
-                      Ready to import — click Upload to process all
-                    </span>
-                  </div>
-                </div>
-                <div className="overflow-x-auto max-h-64 overflow-y-auto">
-                  <table className="w-max min-w-full border-collapse text-left text-xs">
-                    <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
-                      <tr>
-                        <th className="w-12 px-4 py-2 font-semibold text-right">#</th>
-                        <th className="px-4 py-2 font-semibold">File Name</th>
-                        <th className="px-4 py-2 font-semibold">Resolved Path</th>
-                        <th className="w-32 px-4 py-2 font-semibold">Detected As</th>
-                        <th className="w-16 px-4 py-2 font-semibold">Format</th>
-                        <th className="w-24 px-4 py-2 font-semibold text-right">Size</th>
-                        <th className="w-16 px-4 py-2 font-semibold text-right">Remove</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#f1f5f9]">
-                      {stagedFiles.map((item, idx) => (
-                        <tr key={item.id} className="hover:bg-[#f8fafc]">
-                          <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
-                            {idx + 1}
-                          </td>
-                          <td className="px-4 py-2 min-w-0">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
-                              <span
-                                className="font-semibold text-[#0f172a] truncate max-w-[260px]"
-                                title={item.file.name}
-                              >
-                                {item.file.name}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-4 py-2 font-mono text-[11px] text-[#475569]">
-                            <span
-                              className="block truncate max-w-[380px]"
-                              title={item.relativePath}
-                            >
-                              {item.relativePath}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2 whitespace-nowrap text-[11px] font-semibold">
-                            {item.role === 'mainCohort' ? (
-                              <span className="text-[#0369a1]">Main Cohort</span>
-                            ) : item.role === 'allCityCold' ? (
-                              <span className="text-[#7c3aed]">All City Cold</span>
-                            ) : (
-                              <span className="text-[#15803d]">Call Details</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
-                            {item.fileExt}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b] whitespace-nowrap">
-                            {formatBytes(item.file.size)}
-                          </td>
-                          <td className="px-4 py-2 text-right">
-                            <button
-                              type="button"
-                              onClick={() => onRemoveStagedFile?.(item.id)}
-                              aria-label={`Remove ${item.file.name} from pending queue`}
-                              className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            )}
+            {/* Staged / Pending Selection Queue (shared layout, no Remove buttons) */}
+            <PendingSelectionSection
+              stagedFiles={stagedFiles}
+              isDragging={isDraggingUpload}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!isDraggingUpload) setIsDraggingUpload(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setIsDraggingUpload(false);
+              }}
+              onDrop={handleDropUpload}
+            />
 
             {/* Section 2: Main File (Call Details) Empty Dropzone */}
             {files.length === 0 && (
@@ -2547,15 +2445,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 >
                                   <ArrowDown className="h-3.5 w-3.5" />
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={isCombining}
-                                  onClick={() => onRemoveFile(item.id)}
-                                  aria-label="Remove file"
-                                  className="rounded p-1.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] disabled:opacity-30 cursor-pointer"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
                               </div>
                             </td>
                           </tr>
@@ -2630,19 +2519,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         </optgroup>
                       )}
                       {hasAnyExtraPreviewFile && (
-                        <optgroup label="Extra Reference Files">
-                          {effectiveRefs.mainCohort && (
-                            <option value="__ref__:mainCohort">
-                              Main Cohort · {effectiveRefs.mainCohort.fileName} (
-                              {effectiveRefs.mainCohort.totalRows.toLocaleString()} rows)
-                            </option>
-                          )}
-                          {effectiveRefs.allCityCold && (
-                            <option value="__ref__:allCityCold">
-                              All City Cold · {effectiveRefs.allCityCold.fileName} (
-                              {effectiveRefs.allCityCold.totalRows.toLocaleString()} rows)
-                            </option>
-                          )}
+                        <optgroup label="Extra Required Files">
+                          {EXTRA_REQUIRED_FILE_SLOTS.map(({ role, title }) => {
+                            const refMeta = effectiveRefs[role];
+                            if (!refMeta) return null;
+                            return (
+                              <option key={role} value={`__ref__:${role}`}>
+                                {title} · {refMeta.fileName} ({refMeta.totalRows.toLocaleString()} rows)
+                              </option>
+                            );
+                          })}
                         </optgroup>
                       )}
                     </select>
@@ -2650,7 +2536,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     {activeRefRolePreview && effectiveRefs[activeRefRolePreview] ? (
                       <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-1.5 font-mono text-[11px] text-[#14532d] tabular-nums">
                         <span className="font-sans font-semibold text-[#15803d]">
-                          {activeRefRolePreview === 'mainCohort' ? 'Main Cohort' : 'All City Cold'}
+                          {activeRefRolePreview === 'ordered'
+                            ? 'Ordered Customer'
+                            : EXTRA_REQUIRED_ROLE_LABELS[activeRefRolePreview]}
                         </span>
                         <span className="text-[#86efac]">·</span>
                         <span>
@@ -3553,6 +3441,27 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               )}
             </div>
           </div>
+        ) : subTab === 'allExportFiles' ? (
+          <AllExportFilesPanel
+            fileCount={files.length}
+            referenceFiles={effectiveRefsObj}
+            customerMappingStats={customerMappingStats}
+            customerMappingStale={customerMappingStale}
+            isBuildingCustomerMapping={isBuildingCustomerMapping}
+            activeExportKey={activeAllExportKey}
+            activePreviewKey={activeAllExportPreviewKey}
+            isLoadingPreview={isLoadingAllExportPreview}
+            previewData={allExportPreview}
+            error={allExportError}
+            onBuildCustomerMapping={() => {
+              setCmPage(1);
+              onBuildCustomerMapping();
+            }}
+            onPreviewFile={(key) => onPreviewAllFile?.(key)}
+            onClosePreview={() => onCloseAllExportPreview?.()}
+            onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
+            onDismissError={onDismissAllExportError}
+          />
         ) : subTab === 'combinedSummary' ? (
           <CombinedSummaryPanel
             fileCount={files.length}
@@ -3967,7 +3876,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       </div>
 
       {/* Bottom Edge-to-Edge Export Bar */}
-      {subTab === 'combinedSummary' || subTab === 'mapping' ? null : subTab === 'customerMapping' ? (
+      {subTab === 'combinedSummary' || subTab === 'mapping' || subTab === 'allExportFiles' ? null : subTab === 'customerMapping' ? (
         <div className="w-full border-t border-[#e2e8f0] bg-white px-6 py-3 shrink-0 space-y-2.5">
 
 

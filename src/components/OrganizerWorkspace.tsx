@@ -7,15 +7,14 @@ import {
   Eye,
   FileSpreadsheet,
   FolderOpen,
-  Layers,
   Loader2,
   RotateCcw,
   SlidersHorizontal,
   Tag,
-  Trash2,
   Upload,
   Users,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   ColumnConfig,
@@ -27,6 +26,7 @@ import type {
   ParseProgress,
   ReferenceFilesMetaMap,
   RowOverrideMap,
+  StagedImportFile,
   UniqueLeadStatusItem,
   UniqueWrapupItem,
   WrapupMapping,
@@ -39,6 +39,10 @@ import { WrapupMappingPanel } from './WrapupMappingModal';
 import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
 import { CombinedSummaryPanel } from './CombinedSummaryPanel';
 import { CustomerMappingPanel } from './CustomerMappingPanel';
+import {
+  ExtraRequiredFilesSection,
+  PendingSelectionSection,
+} from './RequiredFilesTables';
 import type {
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
@@ -50,11 +54,15 @@ export type OrganizerSubTab =
   | 'errorsOnly'
   | 'filePreview'
   | 'mapping'
-  | 'combinedPreview'
   | 'customerMapping'
   | 'combinedSummary';
 
-export type OrganizerCohortRole = 'mainCohort' | 'allCityCold';
+export type OrganizerCohortRole =
+  | 'mainCohort'
+  | 'allCityCold'
+  | 'metabaseDnd'
+  | 'kamTagged'
+  | 'manualExclude';
 
 export interface OrganizerFolderScanStatus {
   kind: 'success' | 'warning' | 'error';
@@ -126,7 +134,9 @@ export interface OrganizerWorkspaceProps {
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;
   onExportCsv: () => void;
   onExportXlsx: () => void;
-  onOpenExportModal: () => void;
+  exportError?: string | null;
+  onRetryExport?: () => void;
+  onDismissExportError?: () => void;
   onReset: () => void;
   // Reference files & Lead Status mapping (Main Cohort & All City Cohort only)
   referenceFiles: ReferenceFilesMetaMap;
@@ -153,9 +163,14 @@ export interface OrganizerWorkspaceProps {
   onUploadReferenceFile: (role: OrganizerCohortRole, file: File) => void;
   onClearReferenceFile: (role: OrganizerCohortRole) => void;
   onSelectReferenceFolder: (files: FileList | File[]) => void;
+  stagedFiles?: StagedImportFile[];
+  onStageFiles?: (files: FileList | File[], opts?: { referenceOnly?: boolean }) => void;
+  onUploadStagedFiles?: () => void;
+  extraFolderPaths?: Partial<Record<OrganizerCohortRole, string>>;
   uniqueLeadStatusItems: UniqueLeadStatusItem[];
   customLeadStatusMap: LeadStatusMapping;
   onApplyLeadStatusMapping: (nextMap: LeadStatusMapping) => void;
+  leadStatusMappingError?: string | null;
   // Customer Mapping Data & Combined Summary (single-file scoped)
   customerMappingStats: CustomerMappingSummaryStats | null;
   customerMappingRows: CustomerMappingRow[];
@@ -197,26 +212,6 @@ export interface OrganizerWorkspaceProps {
   }) => void;
   error?: string | null;
 }
-
-const COHORT_SLOTS: Array<{
-  role: OrganizerCohortRole;
-  title: string;
-  hint: string;
-  matchHint: string;
-}> = [
-  {
-    role: 'mainCohort',
-    title: 'Main Cohort',
-    hint: 'Lifetime Served & Cohort status lookup',
-    matchHint: 'Matches filenames containing "Main Cohort" (.xlsx / .xls / .csv)',
-  },
-  {
-    role: 'allCityCold',
-    title: 'All City Cohort',
-    hint: 'External lead source reference',
-    matchHint: 'Matches filenames containing "All City Cohort" or "All City Cold"',
-  },
-];
 
 export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   meta,
@@ -272,7 +267,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onChangeGlobalErrorHandling,
   onExportCsv,
   onExportXlsx,
-  onOpenExportModal,
+  exportError = null,
+  onRetryExport,
+  onDismissExportError,
   onReset,
   referenceFiles,
   referenceLoading,
@@ -283,11 +280,16 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   extraFolderStatus: _extraFolderStatus = null,
   onToggleAllCityColdFixed,
   onUploadReferenceFile: _onUploadReferenceFile,
-  onClearReferenceFile,
+  onClearReferenceFile: _onClearReferenceFile,
   onSelectReferenceFolder,
+  stagedFiles = [],
+  onStageFiles,
+  onUploadStagedFiles,
+  extraFolderPaths,
   uniqueLeadStatusItems,
   customLeadStatusMap,
   onApplyLeadStatusMapping,
+  leadStatusMappingError = null,
   customerMappingStats,
   customerMappingRows,
   customerMappingTotalFiltered,
@@ -317,18 +319,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
     return 'webkitdirectory' in probe;
   }, []);
 
-  const loadedCohortCount = useMemo(
-    () => COHORT_SLOTS.filter(({ role }) => Boolean(referenceFiles[role])).length,
-    [referenceFiles]
-  );
-
   const hasSingleErrors = hasScannedSingleErrors && singleErrorRowCount > 0;
 
   const handleOpenSubTab = (tab: OrganizerSubTab) => {
     onChangeSubTab(tab);
     if (tab === 'errorsOnly' && !errorsOnly) {
       onToggleErrorsOnly();
-    } else if ((tab === 'filePreview' || tab === 'combinedPreview') && errorsOnly) {
+    } else if (tab === 'filePreview' && errorsOnly) {
       onToggleErrorsOnly();
     }
     if (
@@ -486,22 +483,72 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={isExporting}
-            onClick={onOpenExportModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-          >
-            {isExporting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            Export Dataset…
-          </button>
-        </div>
+        {isFilePreview && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={onExportCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isExporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-[#15803d]" />
+              )}
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={onExportXlsx}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isExporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>Export XLSX</span>
+            </button>
+          </div>
+        )}
       </div>
+
+      {exportError && (
+        <div
+          role="alert"
+          className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#fecaca] bg-[#fef2f2] text-xs text-[#991b1b] shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0 font-medium">
+            <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
+            <span className="truncate">{exportError}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRetryExport && (
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={onRetryExport}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#fca5a5] bg-white hover:bg-[#fee2e2] text-[11px] font-semibold text-[#b91c1c] cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry
+              </button>
+            )}
+            {onDismissExportError && (
+              <button
+                type="button"
+                onClick={onDismissExportError}
+                aria-label="Dismiss export error"
+                className="rounded p-1 text-[#b91c1c] hover:bg-[#fee2e2] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {lastExportInfo && (
         <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#bbf7d0] bg-[#ecfdf5] text-xs text-[#065f46] shrink-0">
@@ -543,16 +590,24 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
 
   return (
     <div className="flex-1 w-full flex flex-col min-h-0 overflow-hidden bg-[#f8fafc]">
-      {/* Hidden File Inputs */}
+      {/* Hidden File Inputs (Select-only — stage in state without auto-uploading) */}
       <input
         ref={replaceFileInputRef}
         type="file"
         accept=".csv,.xlsx,.xls"
         className="hidden"
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) onFileSelected(f);
-          e.target.value = '';
+          if (e.target.files && e.target.files.length > 0) {
+            const snapshot = Array.from(e.target.files);
+            e.target.value = '';
+            if (onStageFiles) {
+              onStageFiles(snapshot);
+            } else if (snapshot[0]) {
+              onFileSelected(snapshot[0]);
+            }
+          } else {
+            e.target.value = '';
+          }
         }}
       />
       <input
@@ -563,9 +618,16 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onSelectReferenceFolder(e.target.files);
+            const snapshot = Array.from(e.target.files);
+            e.target.value = '';
+            if (onStageFiles) {
+              onStageFiles(snapshot, { referenceOnly: true });
+            } else {
+              onSelectReferenceFolder(snapshot);
+            }
+          } else {
+            e.target.value = '';
           }
-          e.target.value = '';
         }}
       />
       <input
@@ -576,9 +638,16 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onSelectReferenceFolder(e.target.files);
+            const snapshot = Array.from(e.target.files);
+            e.target.value = '';
+            if (onStageFiles) {
+              onStageFiles(snapshot, { referenceOnly: true });
+            } else {
+              onSelectReferenceFolder(snapshot);
+            }
+          } else {
+            e.target.value = '';
           }
-          e.target.value = '';
         }}
       />
 
@@ -594,7 +663,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               { id: 'errorsOnly' as OrganizerSubTab, label: 'Errors Only', icon: AlertTriangle },
               { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               { id: 'mapping' as OrganizerSubTab, label: 'Mapping', icon: Tag },
-              { id: 'combinedPreview' as OrganizerSubTab, label: 'Combined Preview', icon: Layers },
               {
                 id: 'customerMapping' as OrganizerSubTab,
                 label: 'Customer Mapping Data',
@@ -602,7 +670,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               },
               {
                 id: 'combinedSummary' as OrganizerSubTab,
-                label: 'Combined Summary',
+                label: 'Summary',
                 icon: BarChart3,
               },
             ] as const
@@ -610,7 +678,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             const isActive = activeSubTab === id;
             const isErrTab = id === 'errorsOnly';
             const disabled =
-              (id === 'customerMapping' || id === 'combinedSummary' || id === 'combinedPreview') &&
+              (id === 'customerMapping' || id === 'combinedSummary') &&
               !hasSourceFile;
             return (
               <button
@@ -672,8 +740,20 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   onClick={() => replaceFileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
                 >
-                  <Upload className="h-3.5 w-3.5 text-[#15803d]" />
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
                   Choose Different Files
+                </button>
+                <button
+                  type="button"
+                  disabled={stagedFiles.length === 0 || isExportingCustomerMapping}
+                  onClick={() => onUploadStagedFiles?.()}
+                  title="Upload and process all selected files"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>
+                    {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -686,17 +766,15 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </div>
             </div>
 
-            <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <FolderOpen className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                  <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
-                    Extra Required Files
-                  </h3>
-                  <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
-                    · {loadedCohortCount}/2 loaded
-                  </span>
-                </div>
+            <PendingSelectionSection stagedFiles={stagedFiles} />
+
+            <ExtraRequiredFilesSection
+              referenceFiles={referenceFiles}
+              referenceLoading={referenceLoading}
+              referenceProgress={referenceProgress}
+              referenceErrors={referenceErrors}
+              extraFolderPaths={extraFolderPaths}
+              headerRight={
                 <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
                   <input
                     type="checkbox"
@@ -706,116 +784,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   />
                   Keep All City Cohort fixed
                 </label>
-              </div>
-
-              <div className="p-4">
-                {(() => {
-                  const activeSlots = COHORT_SLOTS.filter(({ role }) =>
-                    Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
-                  );
-                  if (activeSlots.length === 0) {
-                    return (
-                      <div className="py-6 text-center text-xs text-[#64748b]">
-                        No data found
-                      </div>
-                    );
-                  }
-                  return (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {activeSlots.map(({ role, title, hint }) => {
-                        const refMeta = referenceFiles[role];
-                        const loading = Boolean(referenceLoading[role]);
-                        const prog = referenceProgress[role];
-                        const errMsg = referenceErrors[role];
-                        return (
-                          <div
-                            key={role}
-                            className={`rounded-lg border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
-                              loading
-                                ? 'border-[#86efac] bg-[#f0fdf4]'
-                                : 'border-[#bbf7d0] bg-[#f0fdf4]/60'
-                            }`}
-                          >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <span className="text-xs sm:text-sm font-semibold text-[#0f172a] truncate">
-                                    {title}
-                                  </span>
-                                  {loading ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#15803d] whitespace-nowrap">
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                      Loading…
-                                    </span>
-                                  ) : refMeta ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d] whitespace-nowrap">
-                                      <Check className="h-3 w-3" />
-                                      Loaded
-                                    </span>
-                                  ) : null}
-                                </div>
-                                {refMeta && !loading && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onClearReferenceFile(role)}
-                                    aria-label={`Clear ${title}`}
-                                    title={`Clear ${title}`}
-                                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer whitespace-nowrap"
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                    Clear
-                                  </button>
-                                )}
-                              </div>
-                              <p className="text-[11px] text-[#64748b]">{hint}</p>
-                            </div>
-
-                            {loading ? (
-                              <div className="space-y-1">
-                                <div className="text-[11px] font-numeric tabular-nums text-[#15803d] flex items-center justify-between gap-2">
-                                  <span className="truncate">
-                                    {prog?.fileName || prog?.phase || 'Parsing…'}
-                                  </span>
-                                  <span className="font-semibold shrink-0">{prog?.percent ?? 0}%</span>
-                                </div>
-                                <div className="w-full h-1.5 rounded-full bg-[#dcfce7] overflow-hidden">
-                                  <div
-                                    className="h-full bg-[#15803d] transition-all duration-150"
-                                    style={{ width: `${Math.min(100, Math.max(4, prog?.percent ?? 0))}%` }}
-                                  />
-                                </div>
-                              </div>
-                            ) : refMeta ? (
-                              <div className="rounded-md border border-[#dcfce7] bg-white px-2.5 py-2 space-y-0.5">
-                                <p
-                                  className="text-xs text-[#0f172a] font-medium truncate"
-                                  title={refMeta.fileName}
-                                >
-                                  {refMeta.fileName}
-                                </p>
-                                <p className="text-[11px] font-numeric tabular-nums text-[#475569]">
-                                  {refMeta.totalRows.toLocaleString()} rows
-                                  {typeof refMeta.uniqueMsisdns === 'number'
-                                    ? ` · ${refMeta.uniqueMsisdns.toLocaleString()} unique MSISDNs`
-                                    : ''}
-                                </p>
-                              </div>
-                            ) : null}
-
-                            {errMsg && (
-                              <p className="text-[11px] text-[#dc2626] font-medium flex items-start gap-1">
-                                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                                <span>{errMsg}</span>
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
-              </div>
-            </section>
+              }
+            />
 
             {/* Uploaded Call Details File Metadata */}
             <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
@@ -876,8 +846,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         ) : activeSubTab === 'errorsOnly' ? (
           /* ERRORS ONLY TAB — Filtered error view with Fix All Errors */
           renderFilesSubTab(false)
-        ) : activeSubTab === 'filePreview' || activeSubTab === 'combinedPreview' ? (
-          /* FILE PREVIEW / COMBINED PREVIEW TAB — Mirrors full Files functionality & actions */
+        ) : activeSubTab === 'filePreview' ? (
+          /* FILE PREVIEW TAB — Mirrors full Files functionality & actions */
           renderFilesSubTab(true)
         ) : activeSubTab === 'mapping' ? (
           /* MAPPING TAB — Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
@@ -903,6 +873,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   items={uniqueLeadStatusItems}
                   customMapping={customLeadStatusMap}
                   onApply={onApplyLeadStatusMapping}
+                  error={leadStatusMappingError}
                 />
               </div>
             </div>
@@ -946,7 +917,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             onRefresh={onBuildCustomerMapping}
             customLeadStatusMap={customLeadStatusMap}
             hideConversionSummary
-            emptyMessage="Click Refresh to calculate Combined Summary metrics for the imported file."
+            emptyMessage="Click Refresh to calculate Summary metrics for the imported file."
           />
         )}
       </div>

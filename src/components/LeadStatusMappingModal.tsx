@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -23,6 +23,7 @@ export interface LeadStatusMappingPanelProps {
   items: UniqueLeadStatusItem[];
   customMapping: LeadStatusMapping;
   onApply: (nextCustomMapping: LeadStatusMapping) => void;
+  error?: string | null;
   onClose?: () => void;
   inline?: boolean;
 }
@@ -32,6 +33,7 @@ interface LeadStatusMappingModalProps {
   items: UniqueLeadStatusItem[];
   customMapping: LeadStatusMapping;
   onApply: (nextCustomMapping: LeadStatusMapping) => void;
+  error?: string | null;
   onClose: () => void;
 }
 
@@ -45,23 +47,31 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
   items,
   customMapping,
   onApply,
+  error = null,
   onClose,
   inline = false,
 }) => {
-  const [draft, setDraft] = useState<LeadStatusMapping>({});
+  const [draft, setDraft] = useState<LeadStatusMapping>(() => ({ ...customMapping }));
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'unmatched' | 'Acquisition' | 'Old Customer'>('all');
   const [selectedValues, setSelectedValues] = useState<Set<string>>(new Set());
   const [newStatusName, setNewStatusName] = useState('');
   const [newStatusGroup, setNewStatusGroup] = useState<LeadStatusGroup>('Acquisition');
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const autoSwitchedItemsRef = useRef<UniqueLeadStatusItem[] | null>(null);
 
   useEffect(() => {
     setDraft({ ...customMapping });
+  }, [customMapping]);
+
+  useEffect(() => {
+    if (autoSwitchedItemsRef.current === items) return;
+    autoSwitchedItemsRef.current = items;
     const hasUnmatched = items.some(
       (it) => resolveLeadStatusGroup(it.value, customMapping).group === null
     );
     if (hasUnmatched) setFilterMode('unmatched');
-  }, [customMapping, items]);
+  }, [items, customMapping]);
 
   useEffect(() => {
     if (inline || !onClose) return;
@@ -153,33 +163,41 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
     });
   }, [combinedItems, draft, filterMode, search]);
 
+  const commitMapping = (next: LeadStatusMapping) => {
+    setDraft(next);
+    try {
+      setApplyError(null);
+      onApply(next);
+    } catch (err) {
+      setApplyError(
+        err instanceof Error && err.message ? err.message : 'Failed to apply lead status mapping.'
+      );
+    }
+  };
+
   const setMappingForValue = (val: string, group: LeadStatusGroup) => {
-    setDraft((prev) => {
-      const next = { ...prev };
+    const next = { ...draft };
+    const defaultMatch = getDefaultLeadStatusMatch(val);
+    if (defaultMatch === group) {
+      delete next[val];
+    } else {
+      next[val] = group;
+    }
+    commitMapping(next);
+  };
+
+  const handleBulkAssign = (group: LeadStatusGroup) => {
+    if (selectedValues.size === 0) return;
+    const next = { ...draft };
+    selectedValues.forEach((val) => {
       const defaultMatch = getDefaultLeadStatusMatch(val);
       if (defaultMatch === group) {
         delete next[val];
       } else {
         next[val] = group;
       }
-      return next;
     });
-  };
-
-  const handleBulkAssign = (group: LeadStatusGroup) => {
-    if (selectedValues.size === 0) return;
-    setDraft((prev) => {
-      const next = { ...prev };
-      selectedValues.forEach((val) => {
-        const defaultMatch = getDefaultLeadStatusMatch(val);
-        if (defaultMatch === group) {
-          delete next[val];
-        } else {
-          next[val] = group;
-        }
-      });
-      return next;
-    });
+    commitMapping(next);
     setSelectedValues(new Set());
   };
 
@@ -240,6 +258,29 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
             </button>
           )}
         </div>
+
+        {/* Error Feedback (shown only when an error occurs during mapping) */}
+        {(applyError || error) && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-5 py-2 text-xs text-[#991b1b] shrink-0"
+          >
+            <div className="flex items-center gap-2 font-medium min-w-0">
+              <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
+              <span className="truncate">{applyError || error}</span>
+            </div>
+            {applyError && (
+              <button
+                type="button"
+                onClick={() => setApplyError(null)}
+                aria-label="Dismiss error"
+                className="rounded p-0.5 text-[#b91c1c] hover:bg-[#fee2e2] cursor-pointer shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Unmatched Warning Strip */}
         {counts.unmatched > 0 && (
@@ -337,7 +378,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setDraft({})}
+              onClick={() => commitMapping({})}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
             >
               <RotateCcw className="h-3.5 w-3.5 text-[#64748b]" />
@@ -555,29 +596,17 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
           <span className={`text-xs font-mono ${counts.unmatched > 0 ? 'font-semibold text-[#dc2626]' : 'text-[#475569]'}`}>
             {counts.unmatched > 0
               ? `${counts.unmatched} unmatched value${counts.unmatched === 1 ? '' : 's'} highlighted`
-              : 'All values matched · Saved automatically'}
+              : 'All values matched · Auto-applied'}
           </span>
-          <div className="flex items-center gap-2">
-            {!inline && onClose && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
-              >
-                Cancel
-              </button>
-            )}
+          {!inline && onClose && (
             <button
               type="button"
-              onClick={() => {
-                onApply(draft);
-                if (!inline && onClose) onClose();
-              }}
+              onClick={onClose}
               className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
             >
-              Apply Mapping
+              Done
             </button>
-          </div>
+          )}
         </div>
     </div>
   );
@@ -588,6 +617,7 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
   items,
   customMapping,
   onApply,
+  error = null,
   onClose,
 }) => {
   if (!isOpen) return null;
@@ -603,6 +633,7 @@ export const LeadStatusMappingModal: React.FC<LeadStatusMappingModalProps> = ({
         items={items}
         customMapping={customMapping}
         onApply={onApply}
+        error={error}
         onClose={onClose}
       />
     </div>

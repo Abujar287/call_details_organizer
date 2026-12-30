@@ -96,10 +96,19 @@ export function parseDurationToSeconds(raw: string | null | undefined): number {
 
 const exportNameCounts = new Map<string, number>();
 
+export function sanitizeExportBaseName(rawName: string): string {
+  const withoutExt = rawName.replace(/\.(xlsx|xls|csv)$/i, '').trim();
+  const sanitized = withoutExt
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .trim();
+  return sanitized || 'data';
+}
+
 export function getUniqueExportName(fileName: string, format: 'csv' | 'xlsx'): string {
-  const ext = `.${format}`;
-  const cleanName = fileName.replace(new RegExp(`\\${ext}$`, 'i'), '').trim() || 'data';
-  const baseName = cleanName.replace(/\s*\(\d+\)$/, '').trim();
+  const cleanName = sanitizeExportBaseName(fileName);
+  const baseName = cleanName.replace(/\s*\(\d+\)$/, '').trim() || 'data';
   const key = `${baseName.toLowerCase()}.${format}`;
 
   const count = exportNameCounts.get(key) || 0;

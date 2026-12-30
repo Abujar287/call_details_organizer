@@ -1,0 +1,259 @@
+import React from 'react';
+import {
+  AlertTriangle,
+  Clock,
+  FileSpreadsheet,
+  FolderOpen,
+  Loader2,
+} from 'lucide-react';
+import type {
+  ReferenceFilesMetaMap,
+  StagedImportFile,
+} from '../types/schema';
+import {
+  EXTRA_REQUIRED_FILE_SLOTS,
+  EXTRA_REQUIRED_ROLE_LABELS,
+  getFileExtensionLabel,
+  type ExtraRequiredRole,
+} from '../utils/customerMappingConstants';
+import { formatBytes } from '../utils/formatters';
+
+export interface ExtraRequiredProgressLike {
+  percent: number;
+  fileName?: string;
+}
+
+export interface ExtraRequiredFilesSectionProps {
+  referenceFiles: ReferenceFilesMetaMap;
+  referenceLoading: Partial<Record<ExtraRequiredRole, boolean>>;
+  referenceProgress?: Partial<Record<ExtraRequiredRole, ExtraRequiredProgressLike | null>>;
+  referenceErrors: Partial<Record<ExtraRequiredRole, string | null>>;
+  extraFolderPaths?: Partial<Record<ExtraRequiredRole, string>>;
+  headerRight?: React.ReactNode;
+}
+
+export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps> = ({
+  referenceFiles,
+  referenceLoading,
+  referenceProgress,
+  referenceErrors,
+  extraFolderPaths,
+  headerRight,
+}) => {
+  const loadedCount = EXTRA_REQUIRED_FILE_SLOTS.filter((slot) =>
+    Boolean(referenceFiles[slot.role])
+  ).length;
+  const activeSlots = EXTRA_REQUIRED_FILE_SLOTS.filter(({ role }) =>
+    Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
+  );
+
+  return (
+    <section className="w-full rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+        <div className="flex items-center gap-2 min-w-0">
+          <FolderOpen className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+          <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
+            Extra Required Files
+          </h3>
+          <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
+            · {loadedCount}/{EXTRA_REQUIRED_FILE_SLOTS.length} loaded
+          </span>
+        </div>
+        {headerRight}
+      </div>
+
+      {activeSlots.length === 0 ? (
+        <div className="py-6 text-center text-xs text-[#64748b]">No data found</div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+              <tr>
+                <th className="px-4 py-2 font-semibold">File Name</th>
+                <th className="px-4 py-2 font-semibold text-right">File Size</th>
+                <th className="px-4 py-2 font-semibold">Format</th>
+                <th className="px-4 py-2 font-semibold text-right">Row Count</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#f1f5f9]">
+              {activeSlots.map(({ role, title }) => {
+                const refMeta = referenceFiles[role];
+                const loading = Boolean(referenceLoading[role]);
+                const prog = referenceProgress?.[role];
+                const errMsg = referenceErrors[role];
+                const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
+
+                if (loading) {
+                  return (
+                    <tr key={role} className="bg-[#f0fdf4]/50">
+                      <td colSpan={4} className="px-4 py-2.5">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs text-[#15803d]">
+                            <span className="inline-flex items-center gap-2 min-w-0 font-medium">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                              <span className="truncate text-[#0f172a]">
+                                {prog?.fileName || title}
+                              </span>
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold tabular-nums shrink-0">
+                              {pct}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-[#dcfce7] overflow-hidden">
+                            <div
+                              className="h-full bg-[#15803d] transition-all duration-150"
+                              style={{ width: `${Math.max(4, pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                }
+
+                return (
+                  <tr key={role} className="hover:bg-[#f8fafc]">
+                    <td
+                      className="px-4 py-3 font-medium text-[#0f172a]"
+                      title={extraFolderPaths?.[role] || refMeta?.fileName || title}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
+                        <span className="truncate max-w-[420px]">
+                          {refMeta?.fileName || title}
+                        </span>
+                      </div>
+                      {errMsg && (
+                        <p className="mt-1 text-[11px] text-[#dc2626] font-medium flex items-start gap-1">
+                          <AlertTriangle className="h-3 w-3 shrink-0 mt-0.5" />
+                          <span>{errMsg}</span>
+                        </p>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
+                      {refMeta ? formatBytes(refMeta.fileSize) : '—'}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                      {refMeta ? getFileExtensionLabel(refMeta.fileName) : '—'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
+                      {refMeta ? refMeta.totalRows.toLocaleString() : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+};
+
+export interface PendingSelectionSectionProps {
+  stagedFiles: StagedImportFile[];
+  isDragging?: boolean;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDragLeave?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+}
+
+export const PendingSelectionSection: React.FC<PendingSelectionSectionProps> = ({
+  stagedFiles,
+  isDragging = false,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+}) => {
+  if (stagedFiles.length === 0) return null;
+
+  return (
+    <section
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      className={`w-full rounded-xl border overflow-hidden transition-colors ${
+        isDragging
+          ? 'border-[#15803d] bg-[#ecfdf5]/40 ring-2 ring-[#15803d]/15'
+          : 'border-[#bbf7d0] bg-white'
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#bbf7d0] bg-[#f0fdf4]">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
+          <Clock className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+          <span className="font-semibold text-[#14532d] whitespace-nowrap">
+            Pending Selection ({stagedFiles.length}{' '}
+            {stagedFiles.length === 1 ? 'file' : 'files'})
+          </span>
+          <span className="text-[#86efac]" aria-hidden="true">
+            ·
+          </span>
+          <span className="font-mono text-[11px] tabular-nums text-[#166534] whitespace-nowrap">
+            {formatBytes(stagedFiles.reduce((sum, s) => sum + s.file.size, 0))}
+          </span>
+          <span className="text-[#166534]/80 text-[11px] whitespace-nowrap">
+            Selected only — click Upload to process
+          </span>
+        </div>
+      </div>
+
+      <div className="overflow-x-auto max-h-64 overflow-y-auto">
+        <table className="w-max min-w-full border-collapse text-left text-xs">
+          <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+            <tr>
+              <th className="w-12 px-4 py-2 font-semibold text-right">#</th>
+              <th className="px-4 py-2 font-semibold">File Name</th>
+              <th className="px-4 py-2 font-semibold">Resolved Path</th>
+              <th className="w-40 px-4 py-2 font-semibold">Detected As</th>
+              <th className="w-16 px-4 py-2 font-semibold">Format</th>
+              <th className="w-24 px-4 py-2 font-semibold text-right">Size</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#f1f5f9]">
+            {stagedFiles.map((item, idx) => (
+              <tr key={item.id} className="hover:bg-[#f8fafc]">
+                <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                  {idx + 1}
+                </td>
+                <td className="px-4 py-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+                    <span
+                      className="font-semibold text-[#0f172a] truncate max-w-[260px]"
+                      title={item.file.name}
+                    >
+                      {item.file.name}
+                    </span>
+                  </div>
+                </td>
+                <td className="px-4 py-2 font-mono text-[11px] text-[#475569]">
+                  <span
+                    className="block truncate max-w-[380px]"
+                    title={item.relativePath}
+                  >
+                    {item.relativePath}
+                  </span>
+                </td>
+                <td className="px-4 py-2 whitespace-nowrap text-[11px] font-semibold">
+                  {item.role === 'main' ? (
+                    <span className="text-[#15803d]">Call Details</span>
+                  ) : (
+                    <span className="text-[#0369a1]">
+                      {EXTRA_REQUIRED_ROLE_LABELS[item.role]}
+                    </span>
+                  )}
+                </td>
+                <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                  {item.fileExt}
+                </td>
+                <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b] whitespace-nowrap">
+                  {formatBytes(item.file.size)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+};

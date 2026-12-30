@@ -29,6 +29,9 @@ import {
   saveWrapupMapping,
 } from './utils/defaultWrapupMapping';
 import {
+  AllExportFileKey,
+  AllExportPreviewData,
+  AllExportProgressState,
   AppTab,
   ColumnConfig,
   CombinedAutoFixOptions,
@@ -66,6 +69,7 @@ import {
   formatDuration,
   getUniqueExportName,
   normalizeHeaderKey,
+  sanitizeExportBaseName,
   type CustomerMappingPeriodMode,
 } from './utils/formatters';
 
@@ -204,9 +208,20 @@ export default function App() {
   const [parseError, setParseError] = useState<string | null>(null);
 
   const [showSheetPicker, setShowSheetPicker] = useState(false);
-  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportModalFormat, setExportModalFormat] = useState<ExportFormat | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const isExportingRef = useRef(false);
+  isExportingRef.current = isExporting;
   const [exportProgress, setExportProgress] = useState<ParseProgress | null>(null);
+  const [exportError, setExportError] = useState<{
+    message: string;
+    opts: { format: ExportFormat; fileName: string; includeBom: boolean };
+  } | null>(null);
+  const lastExportOptsRef = useRef<{
+    format: ExportFormat;
+    fileName: string;
+    includeBom: boolean;
+  } | null>(null);
 
   // Single-file background error row count & preview state
   const [singleErrorRowCount, setSingleErrorRowCount] = useState(0);
@@ -335,21 +350,34 @@ export default function App() {
   const [isExportingCustomerMapping, setIsExportingCustomerMapping] = useState(false);
   const [customerMappingExportProgress, setCustomerMappingExportProgress] =
     useState<CustomerMappingExportProgressState | null>(null);
+  const [activeAllExportKey, setActiveAllExportKey] = useState<AllExportFileKey | null>(null);
+  const [allExportProgress, setAllExportProgress] = useState<AllExportProgressState | null>(null);
+  const [allExportError, setAllExportError] = useState<string | null>(null);
+  const [activeAllExportPreviewKey, setActiveAllExportPreviewKey] =
+    useState<AllExportFileKey | null>(null);
+  const [isLoadingAllExportPreview, setIsLoadingAllExportPreview] = useState(false);
+  const [allExportPreview, setAllExportPreview] = useState<AllExportPreviewData | null>(null);
   const [orderedCustomerRef, setOrderedCustomerRef] =
     useState<OrderedCustomerRefMeta | null>(null);
   const [isLoadingOrderedCustomer, setIsLoadingOrderedCustomer] = useState(false);
   const [orderedCustomerError, setOrderedCustomerError] = useState<string | null>(null);
 
-  // 3-File Reference Pipeline + Lead_Status Mapping
+  // 5-File Reference Pipeline + Lead_Status Mapping
   const [referenceFiles, setReferenceFiles] = useState<ReferenceFilesMetaMap>({
     ordered: null,
     mainCohort: null,
     allCityCold: null,
+    metabaseDnd: null,
+    kamTagged: null,
+    manualExclude: null,
   });
   const [referenceLoading, setReferenceLoading] = useState<Record<ReferenceFileRole, boolean>>({
     ordered: false,
     mainCohort: false,
     allCityCold: false,
+    metabaseDnd: false,
+    kamTagged: false,
+    manualExclude: false,
   });
   const [referenceProgress, setReferenceProgress] = useState<
     Record<
@@ -367,12 +395,19 @@ export default function App() {
     ordered: null,
     mainCohort: null,
     allCityCold: null,
+    metabaseDnd: null,
+    kamTagged: null,
+    manualExclude: null,
   });
   const [referenceErrors, setReferenceErrors] = useState<Record<ReferenceFileRole, string | null>>({
     ordered: null,
     mainCohort: null,
     allCityCold: null,
+    metabaseDnd: null,
+    kamTagged: null,
+    manualExclude: null,
   });
+  const [leadStatusMappingError, setLeadStatusMappingError] = useState<string | null>(null);
   const [allCityColdFixed, setAllCityColdFixed] = useState<boolean>(true);
   const [extraFolderName, setExtraFolderName] = useState<string | null>(null);
   const [extraFolderPaths, setExtraFolderPaths] = useState<ExtraFolderPathsMap>({});
@@ -588,6 +623,9 @@ export default function App() {
             setSingleFileVersion((v) => v + 1);
             setOrganizerSubTab('filesFolders');
             setLastOrganizerExport(null);
+            setExportError(null);
+            setExportModalFormat(null);
+            lastExportOptsRef.current = null;
             setSingleWrapupData({
               columnName: 'Wrap-up Description',
               totalRows: nextMeta.rowCount,
@@ -781,7 +819,9 @@ export default function App() {
           }
           setIsExporting(false);
           setExportProgress(null);
-          setShowExportModal(false);
+          setExportModalFormat(null);
+          setExportError(null);
+          lastExportOptsRef.current = null;
           if (activeTabRef.current === 'organizer' && metaRef.current) {
             setLastOrganizerExport({
               fileName: msg.fileName,
@@ -1130,6 +1170,54 @@ export default function App() {
           );
           break;
         }
+        case 'ALL_EXPORT_FILES_PROGRESS': {
+          setAllExportProgress({
+            key: msg.key as AllExportFileKey,
+            phase: msg.phase,
+            percent: msg.percent ?? 0,
+            rowsDone: msg.rowsDone,
+            totalRows: msg.totalRows,
+          });
+          break;
+        }
+        case 'ALL_EXPORT_FILES_READY': {
+          if (msg.blob) {
+            triggerDownloadLazy(msg.blob, msg.fileName);
+          }
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
+          setAllExportError(null);
+          showToast(
+            msg.splitSheets > 1
+              ? `Downloaded ${msg.fileName} (${msg.splitSheets} sheets)`
+              : `Downloaded ${msg.fileName} (${(msg.totalRows ?? 0).toLocaleString()} rows)`
+          );
+          break;
+        }
+        case 'ALL_EXPORT_FILES_PREVIEW_READY': {
+          setIsLoadingAllExportPreview(false);
+          setAllExportError(null);
+          setAllExportPreview({
+            key: msg.key as AllExportFileKey,
+            title: msg.title,
+            fileBaseName: msg.fileBaseName,
+            headers: msg.headers,
+            rows: msg.rows,
+            totalRows: msg.totalRows ?? 0,
+            truncated: Boolean(msg.truncated),
+          });
+          setActiveAllExportPreviewKey(msg.key as AllExportFileKey);
+          break;
+        }
+        case 'ALL_EXPORT_FILES_ERROR': {
+          const message = msg.message || 'Could not export file.';
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
+          setIsLoadingAllExportPreview(false);
+          setAllExportError(message);
+          showToast(message);
+          break;
+        }
         case 'REFERENCE_FILE_PROGRESS': {
           const role = msg.role as ReferenceFileRole;
           setReferenceProgress((prev) => ({
@@ -1184,7 +1272,13 @@ export default function App() {
                 ? 'All City Cold'
                 : role === 'mainCohort'
                   ? 'Main Cohort'
-                  : 'Ordered Customer';
+                  : role === 'metabaseDnd'
+                    ? 'Metabase DND List'
+                    : role === 'kamTagged'
+                      ? 'KAM Tagged Customer List'
+                      : role === 'manualExclude'
+                        ? 'Manual Exclude List'
+                        : 'Ordered Customer';
             showToast(
               `Loaded ${label}: ${msg.refMeta.fileName} (${msg.refMeta.uniqueMsisdns.toLocaleString()} MSISDNs)`
             );
@@ -1227,6 +1321,7 @@ export default function App() {
           break;
         }
         case 'LEAD_STATUS_MAPPING_UPDATED': {
+          setLeadStatusMappingError(null);
           if (Array.isArray(msg.uniqueLeadStatuses)) {
             setUniqueLeadStatuses(msg.uniqueLeadStatuses);
           }
@@ -1249,6 +1344,12 @@ export default function App() {
           } else if (msg.stats) {
             setCustomerMappingStale(true);
           }
+          break;
+        }
+        case 'LEAD_STATUS_MAPPING_ERROR': {
+          const message = msg.message || 'Failed to apply lead status mapping.';
+          setLeadStatusMappingError(message);
+          showToast(message);
           break;
         }
         case 'REFERENCE_FILE_ERROR': {
@@ -1278,10 +1379,18 @@ export default function App() {
         }
         case 'ERROR': {
           const message = msg.message || 'Could not process file.';
+          const wasOrganizerExporting =
+            isExportingRef.current &&
+            Boolean(lastExportOptsRef.current) &&
+            activeTabRef.current === 'organizer';
           setIsParsing(false);
           setParseProgress(null);
           setIsExporting(false);
           setExportProgress(null);
+          if (wasOrganizerExporting && lastExportOptsRef.current) {
+            setExportError({ message, opts: lastExportOptsRef.current });
+            lastExportOptsRef.current = null;
+          }
           setIsLoadingPage(false);
           setIsLoadingCombinerPreview(false);
           setCombinePreviewProgress(null);
@@ -1294,10 +1403,27 @@ export default function App() {
           setIsLoadingCustomerMappingPage(false);
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
+          setIsLoadingAllExportPreview(false);
           setIsLoadingOrderedCustomer(false);
           setIsFixingSingleErrors(false);
-          setReferenceLoading({ ordered: false, mainCohort: false, allCityCold: false });
-          setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
+          setReferenceLoading({
+            ordered: false,
+            mainCohort: false,
+            allCityCold: false,
+            metabaseDnd: false,
+            kamTagged: false,
+            manualExclude: false,
+          });
+          setReferenceProgress({
+            ordered: null,
+            mainCohort: null,
+            allCityCold: null,
+            metabaseDnd: null,
+            kamTagged: null,
+            manualExclude: null,
+          });
           setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
           setCombinerWrapupData((prev) => ({ ...prev, isLoading: false, progress: null }));
           combineAllTokenRef.current++;
@@ -1361,10 +1487,18 @@ export default function App() {
         combineAllPreviewWaiterRef.current = null;
         resolve();
       }
+      const wasOrganizerExporting =
+        isExportingRef.current &&
+        Boolean(lastExportOptsRef.current) &&
+        activeTabRef.current === 'organizer';
       setIsParsing(false);
       setParseProgress(null);
       setIsExporting(false);
       setExportProgress(null);
+      if (wasOrganizerExporting && lastExportOptsRef.current) {
+        setExportError({ message, opts: lastExportOptsRef.current });
+        lastExportOptsRef.current = null;
+      }
       setIsLoadingPage(false);
       setIsLoadingCombinerPreview(false);
       setCombinePreviewProgress(null);
@@ -1377,6 +1511,10 @@ export default function App() {
       setIsLoadingCustomerMappingPage(false);
       setIsExportingCustomerMapping(false);
       setCustomerMappingExportProgress(null);
+      setActiveAllExportKey(null);
+      setAllExportProgress(null);
+      setIsLoadingAllExportPreview(false);
+      setAllExportError(message);
       setIsLoadingOrderedCustomer(false);
       setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
       setCombinerWrapupData((prev) => ({ ...prev, isLoading: false, progress: null }));
@@ -1672,8 +1810,10 @@ export default function App() {
     setParseError(null);
     setIsExporting(false);
     setExportProgress(null);
+    setExportError(null);
+    lastExportOptsRef.current = null;
     setShowSheetPicker(false);
-    setShowExportModal(false);
+    setExportModalFormat(null);
     setShowSingleErrorPreviewModal(false);
     singleErrorScanIdRef.current++;
     initialSingleErrorCountRef.current = null;
@@ -1686,6 +1826,7 @@ export default function App() {
     setSingleErrorPreviewRows([]);
     setErrorsOnly(false);
     setSearchQuery('');
+    setStagedCombinerFiles([]);
     showToast('File removed');
   }, [showToast]);
 
@@ -1840,7 +1981,15 @@ export default function App() {
       includeBom: boolean;
     }) => {
       if (!meta) return;
-      const finalFileName = getUniqueExportName(opts.fileName, opts.format);
+      // Close the Rename popup immediately upon confirmation
+      setExportModalFormat(null);
+      setExportError(null);
+
+      const sanitizedBase = sanitizeExportBaseName(opts.fileName || meta.fileName);
+      const sanitizedFileName = `${sanitizedBase}.${opts.format}`;
+      const normalizedOpts = { ...opts, fileName: sanitizedFileName };
+      lastExportOptsRef.current = normalizedOpts;
+      const finalFileName = getUniqueExportName(sanitizedFileName, opts.format);
 
       // 1. Synchronous client-side generation if dataset is available on main thread
       if (
@@ -1848,66 +1997,73 @@ export default function App() {
         sampleRowsRef.current.length >= meta.rowCount &&
         opts.format === 'csv'
       ) {
-        const { buildInstantCsvBlob } = await loadInstantExport();
-        const instantResult = buildInstantCsvBlob(
-          columns,
-          sampleRowsRef.current,
-          opts.includeBom,
-          singleOverrides,
-          singleWrapupMap,
-          globalErrorHandling
-        );
-        triggerDownloadLazy(instantResult.blob, finalFileName);
-        setLastOrganizerExport({
-          fileName: finalFileName,
-          rowCount: instantResult.exportedRows,
-          format: opts.format,
-        });
-        setOrganizerSubTab((prev) => (prev === 'filePreview' ? 'filePreview' : 'filesFolders'));
-        showToast(
-          instantResult.duplicatesRemoved > 0
-            ? `Downloaded ${finalFileName} (${instantResult.duplicatesRemoved.toLocaleString()} duplicates removed)`
-            : `Downloaded ${finalFileName}`
-        );
-        setShowExportModal(false);
+        try {
+          const { buildInstantCsvBlob } = await loadInstantExport();
+          const instantResult = buildInstantCsvBlob(
+            columns,
+            sampleRowsRef.current,
+            opts.includeBom,
+            singleOverrides,
+            singleWrapupMap,
+            globalErrorHandling
+          );
+          triggerDownloadLazy(instantResult.blob, finalFileName);
+          lastExportOptsRef.current = null;
+          setLastOrganizerExport({
+            fileName: finalFileName,
+            rowCount: instantResult.exportedRows,
+            format: opts.format,
+          });
+          setOrganizerSubTab((prev) => (prev === 'filePreview' ? 'filePreview' : 'filesFolders'));
+          showToast(
+            instantResult.duplicatesRemoved > 0
+              ? `Downloaded ${finalFileName} (${instantResult.duplicatesRemoved.toLocaleString()} duplicates removed)`
+              : `Downloaded ${finalFileName}`
+          );
+        } catch (err) {
+          const message =
+            err instanceof Error && err.message ? err.message : 'Failed to export CSV file.';
+          setIsExporting(false);
+          setExportProgress(null);
+          setExportError({ message, opts: normalizedOpts });
+          lastExportOptsRef.current = null;
+          showToast(message);
+        }
         return;
       }
 
-      // 2. High-speed worker streaming export pipeline with live % progress
-      const worker = ensureWorker();
-      setIsExporting(true);
-      setExportProgress({
-        phase: opts.format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…',
-        rowsLoaded: 0,
-        percent: 1,
-      });
+      // 2. High-speed worker streaming export pipeline with single live % progress indicator
+      try {
+        const worker = ensureWorker();
+        setIsExporting(true);
+        setExportProgress({
+          phase: opts.format === 'csv' ? 'Exporting CSV…' : 'Building Excel workbook…',
+          rowsLoaded: 0,
+          percent: 1,
+        });
 
-      worker.postMessage({
-        type: 'EXPORT',
-        columns,
-        globalStrategy: globalErrorHandling,
-        format: opts.format,
-        fileName: finalFileName,
-        includeBom: opts.includeBom,
-        overrides: singleOverrides,
-        fileHandle: undefined,
-        wrapupMap: singleWrapupMap,
-      });
+        worker.postMessage({
+          type: 'EXPORT',
+          columns,
+          globalStrategy: globalErrorHandling,
+          format: opts.format,
+          fileName: finalFileName,
+          includeBom: opts.includeBom,
+          overrides: singleOverrides,
+          fileHandle: undefined,
+          wrapupMap: singleWrapupMap,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message ? err.message : 'Failed to start export.';
+        setIsExporting(false);
+        setExportProgress(null);
+        setExportError({ message, opts: normalizedOpts });
+        lastExportOptsRef.current = null;
+        showToast(message);
+      }
     },
     [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast, ensureWorker]
-  );
-
-  const handleDirectExport = useCallback(
-    (format: ExportFormat) => {
-      if (!meta) return;
-      const base = meta.fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data';
-      void handleExport({
-        format,
-        fileName: `${base}.${format}`,
-        includeBom: true,
-      });
-    },
-    [meta, handleExport]
   );
 
   const handleLoadReferenceFile = useCallback(
@@ -1981,7 +2137,7 @@ export default function App() {
           kind: 'warning',
           folderName: null,
           message: 'No files were returned from the folder selection.',
-          missingRoles: ['mainCohort', 'allCityCold'],
+          missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
           scannedSpreadsheetCount: 0,
         });
         return;
@@ -2012,6 +2168,27 @@ export default function App() {
           updatedPaths.allCityCold = picked.matchedPaths.allCityCold;
         }
       }
+      if (picked.metabaseDnd) {
+        handleLoadReferenceFile('metabaseDnd', picked.metabaseDnd);
+        loadedNames.push(`Metabase DND List: ${picked.metabaseDnd.name}`);
+        if (picked.matchedPaths.metabaseDnd) {
+          updatedPaths.metabaseDnd = picked.matchedPaths.metabaseDnd;
+        }
+      }
+      if (picked.kamTagged) {
+        handleLoadReferenceFile('kamTagged', picked.kamTagged);
+        loadedNames.push(`KAM Tagged Customer List: ${picked.kamTagged.name}`);
+        if (picked.matchedPaths.kamTagged) {
+          updatedPaths.kamTagged = picked.matchedPaths.kamTagged;
+        }
+      }
+      if (picked.manualExclude) {
+        handleLoadReferenceFile('manualExclude', picked.manualExclude);
+        loadedNames.push(`Manual Exclude List: ${picked.manualExclude.name}`);
+        if (picked.matchedPaths.manualExclude) {
+          updatedPaths.manualExclude = picked.matchedPaths.manualExclude;
+        }
+      }
 
       if (Object.keys(updatedPaths).length > 0) {
         setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
@@ -2024,11 +2201,25 @@ export default function App() {
       if (!picked.allCityCold && !keepFixed && !referenceFilesRef.current.allCityCold) {
         missingRoles.push('allCityCold');
       }
+      if (!picked.metabaseDnd && !referenceFilesRef.current.metabaseDnd) {
+        missingRoles.push('metabaseDnd');
+      }
+      if (!picked.kamTagged && !referenceFilesRef.current.kamTagged) {
+        missingRoles.push('kamTagged');
+      }
+      if (!picked.manualExclude && !referenceFilesRef.current.manualExclude) {
+        missingRoles.push('manualExclude');
+      }
 
       const folderPrefix = picked.folderName ? `[${picked.folderName}] ` : '';
-      const missingLabels = missingRoles.map((r) =>
-        r === 'mainCohort' ? 'Main Cohort' : 'All City Cohort'
-      );
+      const roleLabelMap: Record<OrganizerCohortRole, string> = {
+        mainCohort: 'Main Cohort',
+        allCityCold: 'All City Cohort',
+        metabaseDnd: 'Metabase DND List',
+        kamTagged: 'KAM Tagged Customer List',
+        manualExclude: 'Manual Exclude List',
+      };
+      const missingLabels = missingRoles.map((r) => roleLabelMap[r]);
 
       if (loadedNames.length > 0 && missingRoles.length === 0) {
         const message = keepFixed
@@ -2053,7 +2244,7 @@ export default function App() {
         });
         showToast(message);
       } else if (keepFixed) {
-        const message = `${folderPrefix}No matching Main Cohort file found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'} (kept fixed All City Cohort).`;
+        const message = `${folderPrefix}No matching extra required files found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'} (kept fixed All City Cohort).`;
         setExtraFolderStatus({
           kind: 'warning',
           folderName: picked.folderName,
@@ -2066,12 +2257,12 @@ export default function App() {
         const message =
           spreadsheetCount === 0
             ? `${folderPrefix}No .xlsx, .xls, or .csv files found in that selection.`
-            : `${folderPrefix}No Main Cohort or All City Cohort file matched among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}.`;
+            : `${folderPrefix}No matching Extra Required Files found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}.`;
         setExtraFolderStatus({
           kind: 'error',
           folderName: picked.folderName,
           message,
-          missingRoles: ['mainCohort', 'allCityCold'],
+          missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
           scannedSpreadsheetCount: spreadsheetCount,
         });
         showToast(message);
@@ -2082,14 +2273,24 @@ export default function App() {
 
   const handleApplyLeadStatusMapping = useCallback(
     (nextCustomMap: LeadStatusMapping) => {
+      setLeadStatusMappingError(null);
       setCustomLeadStatusMap(nextCustomMap);
       if (workerRef.current) {
-        workerRef.current.postMessage({
-          type: 'SET_LEAD_STATUS_MAPPING',
-          mapping: nextCustomMap,
-        });
+        try {
+          workerRef.current.postMessage({
+            type: 'SET_LEAD_STATUS_MAPPING',
+            mapping: nextCustomMap,
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Failed to apply lead status mapping.';
+          setLeadStatusMappingError(message);
+          showToast(message);
+          throw err;
+        }
       }
-      showToast('Lead_Status mapping applied for this session');
     },
     [showToast]
   );
@@ -2302,7 +2503,7 @@ export default function App() {
       let toStage: Array<{
         file: File;
         relativePath: string;
-        role: 'main' | 'mainCohort' | 'allCityCold';
+        role: StagedImportFile['role'];
       }> = [];
 
       if (opts?.referenceOnly) {
@@ -2326,11 +2527,32 @@ export default function App() {
             role: 'allCityCold',
           });
         }
+        if (picked.metabaseDnd) {
+          toStage.push({
+            file: picked.metabaseDnd,
+            relativePath: pathByFile.get(picked.metabaseDnd) || picked.matchedPaths.metabaseDnd || picked.metabaseDnd.name,
+            role: 'metabaseDnd',
+          });
+        }
+        if (picked.kamTagged) {
+          toStage.push({
+            file: picked.kamTagged,
+            relativePath: pathByFile.get(picked.kamTagged) || picked.matchedPaths.kamTagged || picked.kamTagged.name,
+            role: 'kamTagged',
+          });
+        }
+        if (picked.manualExclude) {
+          toStage.push({
+            file: picked.manualExclude,
+            relativePath: pathByFile.get(picked.manualExclude) || picked.matchedPaths.manualExclude || picked.manualExclude.name,
+            role: 'manualExclude',
+          });
+        }
         if (toStage.length === 0) {
           showToast(
             keepFixed
-              ? 'No new Main Cohort.xlsx found (kept fixed All City Cold.csv).'
-              : 'Could not find Main Cohort.xlsx or All City Cold.csv in that folder.'
+              ? 'No matching extra required files found (kept fixed All City Cold.csv).'
+              : 'Could not find matching Extra Required Files in that folder.'
           );
           return;
         }
@@ -2340,8 +2562,8 @@ export default function App() {
           if (refRole === 'allCityCold') {
             if (keepFixed) continue;
             toStage.push({ ...entry, role: 'allCityCold' });
-          } else if (refRole === 'mainCohort') {
-            toStage.push({ ...entry, role: 'mainCohort' });
+          } else if (refRole && refRole !== 'ordered') {
+            toStage.push({ ...entry, role: refRole });
           } else {
             toStage.push({ ...entry, role: 'main' });
           }
@@ -2414,8 +2636,7 @@ export default function App() {
     const keepFixed =
       allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
 
-    let mainCohortItem: StagedImportFile | null = null;
-    let allCityColdItem: StagedImportFile | null = null;
+    const refItems: Partial<Record<OrganizerCohortRole, StagedImportFile>> = {};
     const regularFiles: File[] = [];
     let detectedFolderName: string | null = null;
     const updatedPaths: ExtraFolderPathsMap = {};
@@ -2425,36 +2646,39 @@ export default function App() {
         const root = item.relativePath.split('/')[0]?.trim();
         if (root) detectedFolderName = root;
       }
-      if (item.role === 'mainCohort') {
-        mainCohortItem = item;
-        updatedPaths.mainCohort = item.relativePath;
-      } else if (item.role === 'allCityCold') {
+      if (item.role === 'allCityCold') {
         if (!keepFixed) {
-          allCityColdItem = item;
+          refItems.allCityCold = item;
           updatedPaths.allCityCold = item.relativePath;
         }
+      } else if (item.role !== 'main') {
+        refItems[item.role] = item;
+        updatedPaths[item.role] = item.relativePath;
       } else {
         regularFiles.push(item.file);
       }
     }
 
     setStagedCombinerFiles([]);
-    if (detectedFolderName && (mainCohortItem || allCityColdItem)) {
+    if (detectedFolderName && Object.keys(refItems).length > 0) {
       setExtraFolderName(detectedFolderName);
     }
     if (Object.keys(updatedPaths).length > 0) {
       setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
     }
-    if (mainCohortItem) {
-      handleLoadReferenceFile('mainCohort', mainCohortItem.file);
-    }
-    if (allCityColdItem) {
-      handleLoadReferenceFile('allCityCold', allCityColdItem.file);
-    }
+    (Object.entries(refItems) as Array<[OrganizerCohortRole, StagedImportFile]>).forEach(
+      ([role, item]) => {
+        if (item) handleLoadReferenceFile(role, item.file);
+      }
+    );
     if (regularFiles.length > 0) {
-      void handleAddCombinerFiles(regularFiles);
+      if (activeTabRef.current === 'organizer') {
+        handleFileSelected(regularFiles[0]);
+      } else {
+        void handleAddCombinerFiles(regularFiles);
+      }
     }
-  }, [handleAddCombinerFiles, handleLoadReferenceFile]);
+  }, [handleAddCombinerFiles, handleFileSelected, handleLoadReferenceFile]);
 
   const handleRemoveCombinerFile = useCallback((id: string) => {
     if (combinerPoolModulePromise) {
@@ -2518,6 +2742,9 @@ export default function App() {
       workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'ordered' });
       workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'mainCohort' });
       workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'allCityCold' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'metabaseDnd' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'kamTagged' });
+      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'manualExclude' });
     }
     setCombinerFiles([]);
     setStagedCombinerFiles([]);
@@ -2528,10 +2755,39 @@ export default function App() {
       fixHourFromUniversal: false,
       fixTypeErrors: 'none',
     });
-    setReferenceFiles({ ordered: null, mainCohort: null, allCityCold: null });
-    setReferenceLoading({ ordered: false, mainCohort: false, allCityCold: false });
-    setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
-    setReferenceErrors({ ordered: null, mainCohort: null, allCityCold: null });
+    setReferenceFiles({
+      ordered: null,
+      mainCohort: null,
+      allCityCold: null,
+      metabaseDnd: null,
+      kamTagged: null,
+      manualExclude: null,
+    });
+    setReferenceLoading({
+      ordered: false,
+      mainCohort: false,
+      allCityCold: false,
+      metabaseDnd: false,
+      kamTagged: false,
+      manualExclude: false,
+    });
+    setReferenceProgress({
+      ordered: null,
+      mainCohort: null,
+      allCityCold: null,
+      metabaseDnd: null,
+      kamTagged: null,
+      manualExclude: null,
+    });
+    setReferenceErrors({
+      ordered: null,
+      mainCohort: null,
+      allCityCold: null,
+      metabaseDnd: null,
+      kamTagged: null,
+      manualExclude: null,
+    });
+    setLeadStatusMappingError(null);
     setOrderedCustomerRef(null);
     setIsLoadingOrderedCustomer(false);
     setOrderedCustomerError(null);
@@ -2596,6 +2852,12 @@ export default function App() {
     setIsLoadingCustomerMappingPage(false);
     setIsExportingCustomerMapping(false);
     setCustomerMappingExportProgress(null);
+    setActiveAllExportKey(null);
+    setAllExportProgress(null);
+    setAllExportError(null);
+    setActiveAllExportPreviewKey(null);
+    setIsLoadingAllExportPreview(false);
+    setAllExportPreview(null);
     showToast('All files removed');
   }, [showToast]);
 
@@ -3850,6 +4112,55 @@ export default function App() {
     [customerMappingStats]
   );
 
+  const handleExportAllFilesItem = useCallback(
+    (key: AllExportFileKey, format: ExportFormat) => {
+      if (combinerFiles.length === 0) return;
+      const worker = ensureWorker();
+      setAllExportError(null);
+      setActiveAllExportKey(key);
+      setAllExportProgress({
+        key,
+        phase: 'Preparing export…',
+        percent: 2,
+      });
+      worker.postMessage({
+        type: 'EXPORT_ALL_FILES_ITEM',
+        key,
+        format,
+        files: combinerFiles.map((f) => ({ id: f.id, file: f.file })),
+        applyRules: combinerApplyRules,
+        overrides: combinerOverrides,
+        wrapupMap: combinerWrapupMap,
+      });
+    },
+    [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, ensureWorker]
+  );
+
+  const handlePreviewAllFilesItem = useCallback(
+    (key: AllExportFileKey) => {
+      if (combinerFiles.length === 0) return;
+      const worker = ensureWorker();
+      setAllExportError(null);
+      setActiveAllExportPreviewKey(key);
+      setIsLoadingAllExportPreview(true);
+      worker.postMessage({
+        type: 'PREVIEW_ALL_FILES_ITEM',
+        key,
+        files: combinerFiles.map((f) => ({ id: f.id, file: f.file })),
+        applyRules: combinerApplyRules,
+        overrides: combinerOverrides,
+        wrapupMap: combinerWrapupMap,
+      });
+    },
+    [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, ensureWorker]
+  );
+
+  const handleCloseAllExportPreview = useCallback(() => {
+    setActiveAllExportPreviewKey(null);
+    setIsLoadingAllExportPreview(false);
+    setAllExportPreview(null);
+  }, []);
+
   const hasWrapupColumn = useMemo(
     () =>
       columns.some((col) => {
@@ -4031,6 +4342,15 @@ export default function App() {
             }
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
+            activeAllExportKey={activeAllExportKey}
+            activeAllExportPreviewKey={activeAllExportPreviewKey}
+            isLoadingAllExportPreview={isLoadingAllExportPreview}
+            allExportPreview={allExportPreview}
+            allExportError={allExportError}
+            onPreviewAllFile={handlePreviewAllFilesItem}
+            onCloseAllExportPreview={handleCloseAllExportPreview}
+            onExportAllFile={handleExportAllFilesItem}
+            onDismissAllExportError={() => setAllExportError(null)}
             orderedCustomerRef={orderedCustomerRef}
             isLoadingOrderedCustomer={isLoadingOrderedCustomer}
             orderedCustomerError={orderedCustomerError}
@@ -4154,9 +4474,13 @@ export default function App() {
               setPage(1);
             }}
             onChangeGlobalErrorHandling={setGlobalErrorHandling}
-            onExportCsv={() => handleDirectExport('csv')}
-            onExportXlsx={() => handleDirectExport('xlsx')}
-            onOpenExportModal={() => setShowExportModal(true)}
+            onExportCsv={() => setExportModalFormat('csv')}
+            onExportXlsx={() => setExportModalFormat('xlsx')}
+            exportError={exportError?.message ?? null}
+            onRetryExport={() => {
+              if (exportError) void handleExport(exportError.opts);
+            }}
+            onDismissExportError={() => setExportError(null)}
             onReset={handleReset}
             referenceFiles={referenceFiles}
             referenceLoading={referenceLoading}
@@ -4169,9 +4493,14 @@ export default function App() {
             onUploadReferenceFile={handleLoadReferenceFile}
             onClearReferenceFile={handleClearReferenceFile}
             onSelectReferenceFolder={handleSelectReferenceFolder}
+            stagedFiles={stagedCombinerFiles}
+            onStageFiles={handleStageCombinerFiles}
+            onUploadStagedFiles={handleUploadStagedFiles}
+            extraFolderPaths={extraFolderPaths}
             uniqueLeadStatusItems={uniqueLeadStatuses}
             customLeadStatusMap={customLeadStatusMap}
             onApplyLeadStatusMapping={handleApplyLeadStatusMapping}
+            leadStatusMappingError={leadStatusMappingError}
             customerMappingStats={
               customerMappingSource === 'organizer' ? customerMappingStats : null
             }
@@ -4210,16 +4539,13 @@ export default function App() {
               />
             )}
 
-            {showExportModal && (
+            {exportModalFormat && (
               <ExportModal
-                isOpen={showExportModal}
-                meta={meta}
-                columns={columns}
-                globalErrorHandling={globalErrorHandling}
-                isExporting={isExporting}
-                exportProgress={exportProgress}
+                isOpen={Boolean(exportModalFormat)}
+                format={exportModalFormat}
+                defaultFileName={meta.fileName}
                 onExport={handleExport}
-                onClose={() => setShowExportModal(false)}
+                onClose={() => setExportModalFormat(null)}
               />
             )}
 
@@ -4250,7 +4576,8 @@ export default function App() {
       {/* Live Export Progress Banner for Organizer, Combiner, and Customer Mapping downloads */}
       {((isExporting && exportProgress) ||
         (isCombining && combineProgress) ||
-        (isExportingCustomerMapping && customerMappingExportProgress)) && (
+        (isExportingCustomerMapping && customerMappingExportProgress) ||
+        Boolean(activeAllExportKey && allExportProgress)) && (
         <div
           role="status"
           aria-live="polite"
@@ -4314,6 +4641,39 @@ export default function App() {
                   {customerMappingExportProgress.totalRows !== undefined
                     ? `${(customerMappingExportProgress.rowsDone ?? 0).toLocaleString()} / ${customerMappingExportProgress.totalRows.toLocaleString()} rows`
                     : 'Customer Mapping export'}
+                </span>
+                <span className="text-[#15803d] font-medium">Preparing download</span>
+              </div>
+            </>
+          ) : activeAllExportKey && allExportProgress ? (
+            <>
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="relative flex h-2.5 w-2.5 shrink-0">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
+                  </span>
+                  <span className="text-xs font-semibold text-[#0f172a] truncate">
+                    {allExportProgress.phase || 'Preparing export…'}
+                  </span>
+                </div>
+                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
+                  {allExportProgress.percent ?? 0}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
+                <div
+                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
+                  style={{
+                    width: `${Math.min(100, Math.max(3, allExportProgress.percent ?? 0))}%`,
+                  }}
+                />
+              </div>
+              <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
+                <span className="font-mono tabular-nums">
+                  {allExportProgress.totalRows !== undefined
+                    ? `${(allExportProgress.rowsDone ?? 0).toLocaleString()} / ${allExportProgress.totalRows.toLocaleString()} rows`
+                    : 'All Export Files'}
                 </span>
                 <span className="text-[#15803d] font-medium">Preparing download</span>
               </div>

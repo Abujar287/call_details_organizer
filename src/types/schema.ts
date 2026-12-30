@@ -388,7 +388,13 @@ export interface OrderedCustomerRefMeta {
   extraHeaders: string[];
   totalRows: number;
   uniqueMsisdns: number;
-  role?: 'ordered' | 'mainCohort' | 'allCityCold';
+  role?:
+    | 'ordered'
+    | 'mainCohort'
+    | 'allCityCold'
+    | 'metabaseDnd'
+    | 'kamTagged'
+    | 'manualExclude';
   detectedColumns?: string[];
   uniqueLeadStatuses?: number;
   orderCountHeader?: string;
@@ -406,6 +412,9 @@ export interface ReferenceFilesMetaMap {
   ordered: OrderedCustomerRefMeta | null;
   mainCohort: OrderedCustomerRefMeta | null;
   allCityCold: OrderedCustomerRefMeta | null;
+  metabaseDnd: OrderedCustomerRefMeta | null;
+  kamTagged: OrderedCustomerRefMeta | null;
+  manualExclude: OrderedCustomerRefMeta | null;
 }
 
 export interface UniqueLeadStatusItem {
@@ -476,7 +485,31 @@ export interface StagedImportFile {
   file: File;
   relativePath: string;
   fileExt: 'xlsx' | 'xls' | 'csv';
-  role: 'main' | 'mainCohort' | 'allCityCold';
+  role: 'main' | 'mainCohort' | 'allCityCold' | 'metabaseDnd' | 'kamTagged' | 'manualExclude';
+}
+
+export type AllExportFileKey =
+  | 'allDnd'
+  | 'dispositionWise'
+  | 'uniqueDisposition'
+  | 'outOfAreaNeverCallAgain';
+
+export interface AllExportProgressState {
+  key: AllExportFileKey;
+  phase: string;
+  percent: number;
+  rowsDone?: number;
+  totalRows?: number;
+}
+
+export interface AllExportPreviewData {
+  key: AllExportFileKey;
+  title: string;
+  fileBaseName: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+  truncated: boolean;
 }
 
 export interface CombinedErrorRow {
