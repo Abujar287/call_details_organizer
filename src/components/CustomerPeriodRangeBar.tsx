@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Calendar, Check, X } from 'lucide-react';
 import {
   computePresetDateRange,
   formatCustomDateRangeHeaderLabel,
   monthRangeToDateRange,
+  parseYmdParts,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 
@@ -17,6 +18,7 @@ export interface CustomerPeriodRangeBarProps {
   periodMode: CustomerMappingPeriodMode;
   dateRangeStart: string;
   dateRangeEnd: string;
+  anchorMinDate?: string | null;
   anchorMaxDate?: string | null;
   recentRangeLabel?: string | null;
   onChangePeriod: (next: CustomerPeriodChangePayload) => void;
@@ -28,7 +30,8 @@ const PERIOD_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { mode: 'none', label: 'Select Period' },
-  { mode: 'lastYear', label: 'Last Year (12 Months)' },
+  { mode: 'lastYear', label: 'Last Year' },
+  { mode: 'thisYear', label: 'This Year' },
   { mode: 'last6Months', label: 'Last 6 Months' },
   { mode: 'last3Months', label: 'Last 3 Months' },
   { mode: 'monthRange', label: 'Month Range' },
@@ -39,22 +42,38 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
   periodMode,
   dateRangeStart,
   dateRangeEnd,
+  anchorMinDate,
   anchorMaxDate,
   recentRangeLabel,
   onChangePeriod,
   onResetPage,
 }) => {
+  const { minYmd, maxYmd, minYm, maxYm } = useMemo(() => {
+    const validMin = parseYmdParts(anchorMinDate) ? anchorMinDate!.trim() : '';
+    const validMax = parseYmdParts(anchorMaxDate) ? anchorMaxDate!.trim() : '';
+    const resolvedMin =
+      validMin && validMax ? (validMin <= validMax ? validMin : validMax) : validMin || validMax;
+    const resolvedMax =
+      validMin && validMax ? (validMin <= validMax ? validMax : validMin) : validMax || validMin;
+    return {
+      minYmd: resolvedMin,
+      maxYmd: resolvedMax,
+      minYm: resolvedMin ? resolvedMin.slice(0, 7) : '',
+      maxYm: resolvedMax ? resolvedMax.slice(0, 7) : '',
+    };
+  }, [anchorMinDate, anchorMaxDate]);
+
   // Local draft state prevents parent re-renders/reloads while typing dates/months
   // or switching into Month Range / Date Range before confirming with Apply.
   const [draftMode, setDraftMode] = useState<CustomerMappingPeriodMode>(periodMode);
   const [draftStartMonth, setDraftStartMonth] = useState<string>(() =>
-    dateRangeStart ? dateRangeStart.slice(0, 7) : ''
+    dateRangeStart ? dateRangeStart.slice(0, 7) : minYm
   );
   const [draftEndMonth, setDraftEndMonth] = useState<string>(() =>
-    dateRangeEnd ? dateRangeEnd.slice(0, 7) : ''
+    dateRangeEnd ? dateRangeEnd.slice(0, 7) : maxYm
   );
-  const [draftStartDate, setDraftStartDate] = useState<string>(dateRangeStart);
-  const [draftEndDate, setDraftEndDate] = useState<string>(dateRangeEnd);
+  const [draftStartDate, setDraftStartDate] = useState<string>(() => dateRangeStart || minYmd);
+  const [draftEndDate, setDraftEndDate] = useState<string>(() => dateRangeEnd || maxYmd);
 
   useEffect(() => {
     setDraftMode(periodMode);
@@ -72,8 +91,10 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
     }
   }, [periodMode, dateRangeStart, dateRangeEnd]);
 
-  const activeRangeLabel =
-    formatCustomDateRangeHeaderLabel(dateRangeStart, dateRangeEnd) || recentRangeLabel || null;
+  const activeRangeLabel = useMemo(
+    () => formatCustomDateRangeHeaderLabel(dateRangeStart, dateRangeEnd) || recentRangeLabel || null,
+    [dateRangeStart, dateRangeEnd, recentRangeLabel]
+  );
 
   const handleDropdownChange = (nextMode: CustomerMappingPeriodMode) => {
     setDraftMode(nextMode);
@@ -92,10 +113,11 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
 
     if (
       nextMode === 'lastYear' ||
+      nextMode === 'thisYear' ||
       nextMode === 'last6Months' ||
       nextMode === 'last3Months'
     ) {
-      const range = computePresetDateRange(nextMode, anchorMaxDate);
+      const range = computePresetDateRange(nextMode, maxYmd || anchorMaxDate);
       setDraftStartDate(range.startDate);
       setDraftEndDate(range.endDate);
       setDraftStartMonth(range.startDate.slice(0, 7));
@@ -116,22 +138,24 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
       return;
     }
 
-    // For monthRange / dateRange, reveal inputs locally without triggering recalculation
-    // until the user clicks Apply.
+    // For monthRange / dateRange, auto-populate detected dataset Min/Max bounds locally
+    // without triggering recalculation until the user clicks Apply.
     if (nextMode === 'monthRange') {
-      if (!draftStartMonth && dateRangeStart.length >= 7) {
-        setDraftStartMonth(dateRangeStart.slice(0, 7));
-      }
-      if (!draftEndMonth && dateRangeEnd.length >= 7) {
-        setDraftEndMonth(dateRangeEnd.slice(0, 7));
-      }
+      setDraftStartMonth(minYm || (dateRangeStart.length >= 7 ? dateRangeStart.slice(0, 7) : ''));
+      setDraftEndMonth(maxYm || (dateRangeEnd.length >= 7 ? dateRangeEnd.slice(0, 7) : ''));
+    } else if (nextMode === 'dateRange') {
+      setDraftStartDate(minYmd || dateRangeStart);
+      setDraftEndDate(maxYmd || dateRangeEnd);
     }
   };
 
-  const resolvedMonthRange =
-    draftMode === 'monthRange'
-      ? monthRangeToDateRange(draftStartMonth, draftEndMonth)
-      : null;
+  const resolvedMonthRange = useMemo(
+    () =>
+      draftMode === 'monthRange'
+        ? monthRangeToDateRange(draftStartMonth, draftEndMonth)
+        : null,
+    [draftMode, draftStartMonth, draftEndMonth]
+  );
 
   const canApplyMonthRange = Boolean(resolvedMonthRange);
   const canApplyDateRange = Boolean(draftStartDate && draftEndDate);
@@ -194,6 +218,21 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
             ))}
           </select>
         </label>
+
+        {minYmd && maxYmd && (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-[11px] font-medium text-[#475569] whitespace-nowrap"
+            title={`Detected dataset range: ${minYmd} to ${maxYmd} (${minYm} to ${maxYm})`}
+          >
+            <span>Min:</span>
+            <strong className="font-mono font-semibold text-[#0f172a]">{minYmd}</strong>
+            <span className="text-[#94a3b8]">({minYm})</span>
+            <span className="text-[#94a3b8]">–</span>
+            <span>Max:</span>
+            <strong className="font-mono font-semibold text-[#0f172a]">{maxYmd}</strong>
+            <span className="text-[#94a3b8]">({maxYm})</span>
+          </span>
+        )}
 
         {draftMode === 'monthRange' && (
           <form
@@ -299,12 +338,12 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
         {activeRangeLabel ? (
           <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-0.5 text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
             <span className="font-mono">
-              {activeRangeLabel}: Dial · Answer · Answer Ratio · Time Period · Category · Final Call Status (Required)
+              {activeRangeLabel}: Dial · Answer · Answer Ratio · Time Period · Category · Final Call Status · Total Talk Time · Average Talk Time (Required)
             </span>
           </span>
         ) : (
           <span className="text-[11px] text-[#64748b] whitespace-nowrap">
-            Select a period to add the 6 Required columns after Final_Lead_Mapping
+            Select a period to add the 8 Required columns after Final_Lead_Mapping
           </span>
         )}
       </div>

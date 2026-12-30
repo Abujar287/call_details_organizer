@@ -78,7 +78,10 @@ import {
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
-import { CustomerMappingRequiredCells } from './CustomerMappingRequiredCells';
+import {
+  CustomerMappingLifetimeTalkCells,
+  CustomerMappingRequiredCells,
+} from './CustomerMappingRequiredCells';
 
 export interface CombineProgressState {
   phase: string;
@@ -712,12 +715,22 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [cmSortDir, setCmSortDir] = useState<'asc' | 'desc'>('asc');
   const [cmLeadSourceFilter, setCmLeadSourceFilter] = useState<LeadSourceFilterKey>('all');
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
-  const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status.csv');
+  const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status New.csv');
+  const cmFileNameEditedRef = useRef(false);
   const [cmIncludeBom, setCmIncludeBom] = useState(true);
 
-  const isInspecting = files.some((f) => f.status === 'queued' || f.status === 'reading');
-  const totalSize = files.reduce((sum, item) => sum + item.file.size, 0);
-  const totalRows = files.reduce((sum, item) => sum + (item.rowCount ?? 0), 0);
+  const { isInspecting, totalSize, totalRows } = useMemo(() => {
+    let inspecting = false;
+    let size = 0;
+    let rows = 0;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.status === 'queued' || f.status === 'reading') inspecting = true;
+      size += f.file.size;
+      rows += f.rowCount ?? 0;
+    }
+    return { isInspecting: inspecting, totalSize: size, totalRows: rows };
+  }, [files]);
   const overrideCount = Object.keys(overrides).length;
 
   const effectiveRefsObj = useMemo<ReferenceFilesMetaMap>(
@@ -972,17 +985,35 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     [files]
   );
 
+  const defaultCmBaseName = useMemo(() => {
+    const rawCombinedBase = (fileName || dynamicExportBase).replace(/\.(xlsx|xls|csv)$/i, '').trim();
+    const combinedBase = sanitizeExportBaseName(
+      rawCombinedBase || dynamicExportBase,
+      dynamicExportBase || 'combined_organized'
+    );
+    return `Shift Wise Customer Status New_${combinedBase}`;
+  }, [fileName, dynamicExportBase]);
+
   useEffect(() => {
     if (files.length === 0) {
       fileNameEditedRef.current = false;
+      cmFileNameEditedRef.current = false;
       setFileName(`combined_organized.${format}`);
+      setCmFileName(`Shift Wise Customer Status New.${cmFormat}`);
       setSelectedErrorFileId('all');
       return;
     }
     if (!fileNameEditedRef.current) {
       setFileName(`${dynamicExportBase}.${format}`);
     }
-  }, [files.length, dynamicExportBase, format]);
+  }, [files.length, dynamicExportBase, format, cmFormat]);
+
+  useEffect(() => {
+    if (files.length === 0) return;
+    if (!cmFileNameEditedRef.current) {
+      setCmFileName(`${defaultCmBaseName}.${cmFormat}`);
+    }
+  }, [files.length, defaultCmBaseName, cmFormat]);
 
   // Auto-rebuild Customer Mapping whenever it becomes stale while viewing Customer Mapping or Combined Summary
   useEffect(() => {
@@ -1103,6 +1134,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     return {
       minDate,
       maxDate,
+      minYmd: Number.isFinite(minTs) ? new Date(minTs).toISOString().slice(0, 10) : null,
       maxYmd: Number.isFinite(maxTs) ? new Date(maxTs).toISOString().slice(0, 10) : null,
     };
   }, [files]);
@@ -1160,7 +1192,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const handleCmFormatChange = (next: ExportFormat) => {
     setCmFormat(next);
     const base =
-      cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Wise Customer Status';
+      cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || defaultCmBaseName;
     setCmFileName(`${base}.${next}`);
   };
 
@@ -2940,6 +2972,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 periodMode={periodMode}
                 dateRangeStart={dateRangeStart}
                 dateRangeEnd={dateRangeEnd}
+                anchorMinDate={customerMappingStats?.recentRangeMinDate ?? overallDateRange.minYmd}
                 anchorMaxDate={customerMappingStats?.recentRangeMaxDate ?? overallDateRange.maxYmd}
                 recentRangeLabel={recentRangeLabel}
                 onChangePeriod={onChangeDateRange}
@@ -3229,6 +3262,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.finalLeadMapping || 'Internal Lead'}
                           </td>
                           {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
+                          <CustomerMappingLifetimeTalkCells row={row} />
                         </tr>
                       );
                     })}
@@ -3702,8 +3736,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 aria-label="Customer mapping output file name"
                 disabled={isExportingCustomerMapping}
                 value={cmFileName}
-                onChange={(e) => setCmFileName(e.target.value)}
-                placeholder={`Shift Wise Customer Status.${cmFormat}`}
+                onChange={(e) => {
+                  cmFileNameEditedRef.current = true;
+                  setCmFileName(e.target.value);
+                }}
+                placeholder={`${defaultCmBaseName}.${cmFormat}`}
                 className="w-56 sm:w-64 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-3 py-1.5 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
               />
 
@@ -3742,7 +3779,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   onClick={() =>
                     onExportCustomerMapping({
                       format: cmFormat,
-                      fileName: cmFileName.trim() || `Shift Wise Customer Status.${cmFormat}`,
+                      fileName: cmFileName.trim() || `${defaultCmBaseName}.${cmFormat}`,
                       includeBom: cmIncludeBom,
                       sortBy: cmSortBy,
                       sortDir: cmSortDir,
@@ -3768,7 +3805,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 onClick={() => {
                   const base =
                     cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() ||
-                    'Shift Wise Customer Status';
+                    defaultCmBaseName;
                   const targetName =
                     cmHasFilter && cmFilterFileSuffix
                       ? `${base}_${cmFilterFileSuffix}.${cmFormat}`

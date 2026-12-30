@@ -38,6 +38,46 @@ export function formatDuration(ms: number): string {
   return `${mins}m ${remSec.toFixed(1).padStart(4, '0')}s`;
 }
 
+export function formatTalkTimeSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0s';
+  if (Number.isInteger(seconds)) return `${seconds.toLocaleString()}s`;
+  return `${seconds.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}s`;
+}
+
+export function parseDurationToSeconds(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const lower = trimmed.toLowerCase();
+  if (lower === '-' || lower === '—' || lower === 'null' || lower === 'n/a' || lower === 'na' || lower === 'none') {
+    return 0;
+  }
+  const direct = Number(trimmed);
+  if (Number.isFinite(direct)) return direct;
+  if (trimmed.includes(',')) {
+    const noComma = Number(trimmed.replace(/,/g, ''));
+    if (Number.isFinite(noComma)) return noComma;
+  }
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':');
+    if (parts.length === 2 || parts.length === 3) {
+      let total = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i].trim();
+        if (!p) return NaN;
+        const n = Number(p);
+        if (!Number.isFinite(n) || n < 0) return NaN;
+        total = total * 60 + n;
+      }
+      return total;
+    }
+  }
+  return NaN;
+}
+
 const exportNameCounts = new Map<string, number>();
 
 export function getUniqueExportName(fileName: string, format: 'csv' | 'xlsx'): string {
@@ -182,15 +222,26 @@ export interface YmdDateParts {
   day: number;   // 1-31
 }
 
+const ymdPartsCache = new Map<string, YmdDateParts | null>();
+
 export function parseYmdParts(ymd?: string | null): YmdDateParts | null {
   if (!ymd) return null;
   const trimmed = ymd.trim();
+  if (!trimmed) return null;
+  const cached = ymdPartsCache.get(trimmed);
+  if (cached !== undefined) return cached;
   const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return null;
+  if (!m) {
+    if (ymdPartsCache.size >= 4096) ymdPartsCache.clear();
+    ymdPartsCache.set(trimmed, null);
+    return null;
+  }
   const year = Number(m[1]);
   const month = Number(m[2]);
   const day = Number(m[3]);
   if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1900 || year > 2100) {
+    if (ymdPartsCache.size >= 4096) ymdPartsCache.clear();
+    ymdPartsCache.set(trimmed, null);
     return null;
   }
   const check = new Date(Date.UTC(year, month - 1, day));
@@ -199,9 +250,14 @@ export function parseYmdParts(ymd?: string | null): YmdDateParts | null {
     check.getUTCMonth() !== month - 1 ||
     check.getUTCDate() !== day
   ) {
+    if (ymdPartsCache.size >= 4096) ymdPartsCache.clear();
+    ymdPartsCache.set(trimmed, null);
     return null;
   }
-  return { year, month, day };
+  const result: YmdDateParts = { year, month, day };
+  if (ymdPartsCache.size >= 4096) ymdPartsCache.clear();
+  ymdPartsCache.set(trimmed, result);
+  return result;
 }
 
 export function parseYmdToUtcBounds(
@@ -233,6 +289,7 @@ export function parseYmdToUtcBounds(
 export type CustomerMappingPeriodMode =
   | 'none'
   | 'lastYear'
+  | 'thisYear'
   | 'last6Months'
   | 'last3Months'
   | 'monthRange'
@@ -277,11 +334,14 @@ export function normalizeAnchorYmd(anchorMaxYmd?: string | null): string {
 }
 
 export function computePresetDateRange(
-  mode: 'lastYear' | 'last6Months' | 'last3Months',
+  mode: 'lastYear' | 'thisYear' | 'last6Months' | 'last3Months',
   anchorMaxYmd?: string | null
 ): { startDate: string; endDate: string } {
   const endDate = normalizeAnchorYmd(anchorMaxYmd);
   const e = parseYmdParts(endDate)!;
+  if (mode === 'thisYear') {
+    return { startDate: `${e.year}-01-01`, endDate };
+  }
   const monthsBack = mode === 'lastYear' ? 11 : mode === 'last6Months' ? 5 : 2;
   const startUtc = new Date(Date.UTC(e.year, e.month - 1 - monthsBack, 1));
   const startDate = `${startUtc.getUTCFullYear()}-${pad2(startUtc.getUTCMonth() + 1)}-01`;

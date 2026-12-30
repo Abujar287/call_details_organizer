@@ -201,6 +201,8 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Disconnected_Call_ratio',
   'Final_DND_Status',
   'Final_Lead_Mapping',
+  'Total Talk Time (Lifetime)',
+  'Average Talk Time (Lifetime)',
 ] as const;
 
 export interface CustomerMappingRow {
@@ -244,6 +246,10 @@ export interface CustomerMappingRow {
   recentTimePeriod?: string;
   recentCategory?: string;
   recentFinalCallStatus?: string;
+  recentTotalTalkTime?: number;
+  recentAvgTalkTime?: number;
+  totalTalkTime?: number;
+  avgTalkTime?: number;
 }
 
 export interface CustomerMappingRecentRangeConfig {
@@ -267,6 +273,10 @@ export type CustomerMappingSortField =
   | 'recentTimePeriod'
   | 'recentCategory'
   | 'recentFinalCallStatus'
+  | 'recentTotalTalkTime'
+  | 'recentAvgTalkTime'
+  | 'totalTalkTime'
+  | 'avgTalkTime'
   | 'lastTalkingDate'
   | 'foundMonthCount'
   | 'category'
@@ -291,6 +301,8 @@ const BASE_CUSTOMER_MAPPING_SORT_FIELDS: Readonly<Record<string, CustomerMapping
   'Lead Conversion Ratio': 'leadConversionRatio',
   Final_DND_Status: 'finalDndStatus',
   Final_Lead_Mapping: 'finalLeadMapping',
+  'Total Talk Time (Lifetime)': 'totalTalkTime',
+  'Average Talk Time (Lifetime)': 'avgTalkTime',
 };
 
 const RECENT_CUSTOMER_MAPPING_SORT_FIELDS: Readonly<Record<string, CustomerMappingSortField>> = {
@@ -300,6 +312,8 @@ const RECENT_CUSTOMER_MAPPING_SORT_FIELDS: Readonly<Record<string, CustomerMappi
   'Time Period Required': 'recentTimePeriod',
   'Category Required': 'recentCategory',
   'Final Call Status Required': 'recentFinalCallStatus',
+  'Total Talk Time Required': 'recentTotalTalkTime',
+  'Average Talk Time Required': 'recentAvgTalkTime',
 };
 
 const RECENT_SORT_FIELD_SET: ReadonlySet<CustomerMappingSortField> = new Set([
@@ -309,6 +323,8 @@ const RECENT_SORT_FIELD_SET: ReadonlySet<CustomerMappingSortField> = new Set([
   'recentTimePeriod',
   'recentCategory',
   'recentFinalCallStatus',
+  'recentTotalTalkTime',
+  'recentAvgTalkTime',
 ]);
 
 const NON_NUMERIC_CUSTOMER_MAPPING_HEADERS: ReadonlySet<string> = new Set([
@@ -358,7 +374,9 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
     'Answer Ratio Required',
     'Time Period Required',
     'Category Required',
-    'Final Call Status Required'
+    'Final Call Status Required',
+    'Total Talk Time Required',
+    'Average Talk Time Required'
   );
   return base;
 }

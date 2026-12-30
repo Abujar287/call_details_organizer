@@ -656,6 +656,8 @@ export async function runPooledCustomerMapping(params: {
       packedBuf?: ArrayBuffer;
       dialDatesBuf?: ArrayBuffer;
       talkingDatesBuf?: ArrayBuffer;
+      totalTalkSecBuf?: ArrayBuffer;
+      recentTotalTalkSecBuf?: ArrayBuffer;
       minObservedDateMs?: number | null;
       maxObservedDateMs?: number | null;
       localDuplicates?: number;
@@ -789,6 +791,8 @@ export async function runPooledCustomerMapping(params: {
           if (res.packedBuf) transferList.push(res.packedBuf);
           if (res.dialDatesBuf) transferList.push(res.dialDatesBuf);
           if (res.talkingDatesBuf) transferList.push(res.talkingDatesBuf);
+          if (res.totalTalkSecBuf) transferList.push(res.totalTalkSecBuf);
+          if (res.recentTotalTalkSecBuf) transferList.push(res.recentTotalTalkSecBuf);
           if (res.uniqueRowHashesBuf) transferList.push(res.uniqueRowHashesBuf);
           primaryWorker.postMessage(
             {
@@ -801,6 +805,8 @@ export async function runPooledCustomerMapping(params: {
               packedBuf: res.packedBuf,
               dialDatesBuf: res.dialDatesBuf,
               talkingDatesBuf: res.talkingDatesBuf,
+              totalTalkSecBuf: res.totalTalkSecBuf,
+              recentTotalTalkSecBuf: res.recentTotalTalkSecBuf,
               minObservedDateMs: res.minObservedDateMs,
               maxObservedDateMs: res.maxObservedDateMs,
               localDuplicates: res.localDuplicates ?? 0,

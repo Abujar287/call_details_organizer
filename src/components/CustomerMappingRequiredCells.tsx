@@ -1,5 +1,6 @@
 import React from 'react';
 import type { CustomerMappingRow } from '../types/schema';
+import { formatTalkTimeSeconds } from '../utils/formatters';
 
 export interface CustomerMappingRequiredCellsProps {
   row: CustomerMappingRow;
@@ -14,6 +15,8 @@ export const CustomerMappingRequiredCells: React.FC<CustomerMappingRequiredCells
   const rTimePeriod = row.recentTimePeriod || '-';
   const rCategory = row.recentCategory || '-';
   const rFinalCallStatus = row.recentFinalCallStatus || '-';
+  const rTotalTalk = row.recentTotalTalkTime ?? 0;
+  const rAvgTalk = row.recentAvgTalkTime ?? 0;
 
   const isUnansweredPeriod =
     rTimePeriod === 'Never answered' ||
@@ -76,6 +79,41 @@ export const CustomerMappingRequiredCells: React.FC<CustomerMappingRequiredCells
         className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 font-medium ${statusColorClass}`}
       >
         {rFinalCallStatus}
+      </td>
+      <td
+        title={`${rTotalTalk}s`}
+        className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a] whitespace-nowrap"
+      >
+        {formatTalkTimeSeconds(rTotalTalk)}
+      </td>
+      <td
+        title={`${rAvgTalk}s`}
+        className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a] whitespace-nowrap"
+      >
+        {formatTalkTimeSeconds(rAvgTalk)}
+      </td>
+    </>
+  );
+};
+
+export const CustomerMappingLifetimeTalkCells: React.FC<CustomerMappingRequiredCellsProps> = ({
+  row,
+}) => {
+  const totalTalk = row.totalTalkTime ?? 0;
+  const avgTalk = row.avgTalkTime ?? 0;
+  return (
+    <>
+      <td
+        title={`${totalTalk}s`}
+        className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#0f172a] whitespace-nowrap"
+      >
+        {formatTalkTimeSeconds(totalTalk)}
+      </td>
+      <td
+        title={`${avgTalk}s`}
+        className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#0f172a] whitespace-nowrap"
+      >
+        {formatTalkTimeSeconds(avgTalk)}
       </td>
     </>
   );

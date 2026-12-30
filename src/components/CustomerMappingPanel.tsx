@@ -29,7 +29,10 @@ import {
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
-import { CustomerMappingRequiredCells } from './CustomerMappingRequiredCells';
+import {
+  CustomerMappingLifetimeTalkCells,
+  CustomerMappingRequiredCells,
+} from './CustomerMappingRequiredCells';
 import type {
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
@@ -56,6 +59,7 @@ export interface CustomerMappingPanelProps {
   periodMode: CustomerMappingPeriodMode;
   dateRangeStart: string;
   dateRangeEnd: string;
+  anchorMinDate?: string | null;
   anchorMaxDate?: string | null;
   onChangeDateRange: (next: {
     mode: CustomerMappingPeriodMode;
@@ -120,6 +124,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   periodMode,
   dateRangeStart,
   dateRangeEnd,
+  anchorMinDate,
   anchorMaxDate,
   onChangeDateRange,
   onRequestCustomerMappingPage,
@@ -386,6 +391,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
         periodMode={periodMode}
         dateRangeStart={dateRangeStart}
         dateRangeEnd={dateRangeEnd}
+        anchorMinDate={anchorMinDate ?? customerMappingStats?.recentRangeMinDate}
         anchorMaxDate={anchorMaxDate ?? customerMappingStats?.recentRangeMaxDate}
         recentRangeLabel={recentRangeLabel}
         onChangePeriod={onChangeDateRange}
@@ -674,6 +680,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       {row.finalLeadMapping || 'Internal Lead'}
                     </td>
                     {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
+                    <CustomerMappingLifetimeTalkCells row={row} />
                   </tr>
                 );
               })}

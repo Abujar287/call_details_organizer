@@ -28,7 +28,7 @@ import {
   type UniqueWrapupItem,
   type WrapupMapping,
 } from '../types/schema';
-import { escapeCsvCell, formatShortDateRangeLabel } from '../utils/formatters';
+import { escapeCsvCell, formatShortDateRangeLabel, parseDurationToSeconds } from '../utils/formatters';
 import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
@@ -349,8 +349,9 @@ function extractTimestampMsFromBytes(
           day = month;
           month = tmp;
         }
-        if (expectedMonthKey) {
-          const expM = Number(expectedMonthKey.slice(5, 7));
+        if (expectedMonthKey && expectedMonthKey.length >= 7) {
+          const expM =
+            (expectedMonthKey.charCodeAt(5) - 48) * 10 + (expectedMonthKey.charCodeAt(6) - 48);
           if (a === expM && b !== expM && b <= 31) {
             month = a;
             day = b;
@@ -5822,6 +5823,8 @@ interface CustomerMappingStore {
   recentS30Plus: Uint32Array;
   recentS45Plus: Uint32Array;
   recentS80Plus: Uint32Array;
+  totalTalkSec: Float64Array;
+  recentTotalTalkSec: Float64Array;
   recentRangeLabel: string | null;
 }
 
@@ -7226,6 +7229,14 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
     recentTimePeriod: computeRecentTimePeriod(store, idx),
     recentCategory: getCachedRecentCategory(store, idx, joined.lifetimeServed, joined.finalLeadMapping),
     recentFinalCallStatus: computeRecentFinalCallStatus(store, idx),
+    recentTotalTalkTime: Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)),
+    recentAvgTalkTime:
+      (store.recentAns[idx] ?? 0) > 0
+        ? Number(((store.recentTotalTalkSec[idx] ?? 0) / store.recentAns[idx]).toFixed(2))
+        : 0,
+    totalTalkTime: Number((store.totalTalkSec[idx] ?? 0).toFixed(2)),
+    avgTalkTime:
+      ans > 0 ? Number(((store.totalTalkSec[idx] ?? 0) / ans).toFixed(2)) : 0,
   };
 }
 
@@ -7282,6 +7293,26 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         const ra = rda > 0 ? (store.recentAns[a] ?? 0) / rda : 0;
         const rb = rdb > 0 ? (store.recentAns[b] ?? 0) / rdb : 0;
         cmp = ra - rb;
+        break;
+      }
+      case 'totalTalkTime':
+        cmp = (store.totalTalkSec[a] ?? 0) - (store.totalTalkSec[b] ?? 0);
+        break;
+      case 'avgTalkTime': {
+        const aa = ansArr[a] > 0 ? (store.totalTalkSec[a] ?? 0) / ansArr[a] : 0;
+        const ab = ansArr[b] > 0 ? (store.totalTalkSec[b] ?? 0) / ansArr[b] : 0;
+        cmp = aa - ab;
+        break;
+      }
+      case 'recentTotalTalkTime':
+        cmp = (store.recentTotalTalkSec[a] ?? 0) - (store.recentTotalTalkSec[b] ?? 0);
+        break;
+      case 'recentAvgTalkTime': {
+        const raa = store.recentAns[a] ?? 0;
+        const rab = store.recentAns[b] ?? 0;
+        const aa = raa > 0 ? (store.recentTotalTalkSec[a] ?? 0) / raa : 0;
+        const ab = rab > 0 ? (store.recentTotalTalkSec[b] ?? 0) / rab : 0;
+        cmp = aa - ab;
         break;
       }
       case 'recentTimePeriod': {
@@ -7527,6 +7558,8 @@ interface MutableCustomerBuckets {
   recentS30Plus: Uint32Array<ArrayBuffer>;
   recentS45Plus: Uint32Array<ArrayBuffer>;
   recentS80Plus: Uint32Array<ArrayBuffer>;
+  totalTalkSec: Float64Array<ArrayBuffer>;
+  recentTotalTalkSec: Float64Array<ArrayBuffer>;
   fileSets: (Set<number> | undefined)[]; // distinct fileIndices where this customer appeared
 }
 
@@ -7573,6 +7606,8 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     recentS30Plus: new Uint32Array(initialCap),
     recentS45Plus: new Uint32Array(initialCap),
     recentS80Plus: new Uint32Array(initialCap),
+    totalTalkSec: new Float64Array(initialCap),
+    recentTotalTalkSec: new Float64Array(initialCap),
     fileSets: [],
   };
 }
@@ -7618,6 +7653,8 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   b.recentS30Plus = growUint32(b.recentS30Plus, nextCap);
   b.recentS45Plus = growUint32(b.recentS45Plus, nextCap);
   b.recentS80Plus = growUint32(b.recentS80Plus, nextCap);
+  b.totalTalkSec = growFloat64(b.totalTalkSec, nextCap);
+  b.recentTotalTalkSec = growFloat64(b.recentTotalTalkSec, nextCap);
 }
 
 function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
@@ -7819,6 +7856,52 @@ function parseTalktimeBytes(bytes: Uint8Array, start: number, end: number): numb
     }
   }
   return digits > 0 ? sign * intPart : NaN;
+}
+
+function parseClockDurationBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
+  if (start >= end) return NaN;
+  let total = 0;
+  let partVal = 0;
+  let partDigits = 0;
+  let colons = 0;
+  let i = start;
+  while (i < end) {
+    const b = bytes[i];
+    if (b >= 48 && b <= 57) {
+      partVal = partVal * 10 + (b - 48);
+      partDigits++;
+      i++;
+    } else if (b === 58) {
+      if (partDigits === 0 || colons >= 2) return NaN;
+      total = total * 60 + partVal;
+      partVal = 0;
+      partDigits = 0;
+      colons++;
+      i++;
+    } else if (b === 46 && colons >= 1) {
+      i++;
+      let frac = 0;
+      let scale = 1;
+      while (i < end) {
+        const fb = bytes[i];
+        if (fb >= 48 && fb <= 57) {
+          frac = frac * 10 + (fb - 48);
+          scale *= 10;
+          i++;
+        } else {
+          return NaN;
+        }
+      }
+      if (partDigits === 0) return NaN;
+      return total * 60 + partVal + frac / scale;
+    } else {
+      return NaN;
+    }
+  }
+  if (colons === 0 || partDigits === 0) return NaN;
+  return total * 60 + partVal;
 }
 
 function isStatusAnsweredBytes(
@@ -8173,6 +8256,8 @@ async function accumulateCustomerMappingSingleFile(params: {
     let periodCol = -1;
     let wrapCol = -1;
     let talkSecCol = -1;
+    let talkSecPluralCol = -1;
+    let durationCol = -1;
 
     fileHeaders.forEach((h, i) => {
       const k = normKey(h);
@@ -8227,6 +8312,21 @@ async function accumulateCustomerMappingSingleFile(params: {
         (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')
       ) {
         talkSecCol = i;
+      } else if (
+        talkSecPluralCol === -1 &&
+        (k === 'talktimeinseconds' || k === 'talktimeseconds')
+      ) {
+        talkSecPluralCol = i;
+      } else if (
+        durationCol === -1 &&
+        (k === 'duration' ||
+          k === 'callduration' ||
+          k === 'durationinsec' ||
+          k === 'durationsec' ||
+          k === 'durationinseconds' ||
+          k === 'durationseconds')
+      ) {
+        durationCol = i;
       }
     });
 
@@ -8293,6 +8393,9 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     }
 
+    const talkTimeCol =
+      talkSecCol >= 0 ? talkSecCol : talkSecPluralCol >= 0 ? talkSecPluralCol : durationCol;
+
     const neededCols = [
       msisdnCol,
       dtCol,
@@ -8303,6 +8406,7 @@ async function accumulateCustomerMappingSingleFile(params: {
       periodCol,
       wrapCol,
       talkSecCol,
+      talkTimeCol,
     ];
     const neededMask = new Uint8Array(fileHeaders.length);
     let maxNeededCol = -1;
@@ -8331,6 +8435,7 @@ async function accumulateCustomerMappingSingleFile(params: {
       periodCol,
       wrapCol,
       talkSecCol,
+      talkTimeCol,
       unifiedToFileCol,
       unifiedColMap,
       fileColCount: fileHeaders.length,
@@ -8459,6 +8564,25 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     }
 
+    // Total Talk Time value (uses Talktime_In_Sec, falling back to Duration if absent)
+    let talkTimeVal = 0;
+    if (idxInfo.talkTimeCol >= 0) {
+      if (applyRules && idxInfo.talkTimeCol === idxInfo.talkSecCol) {
+        if (Number.isFinite(talkSec)) {
+          talkTimeVal = talkSec > 0 ? talkSec : 0;
+        } else {
+          const parsedDur = parseDurationToSeconds(rawRow[idxInfo.talkTimeCol]);
+          talkTimeVal = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 0;
+        }
+      } else {
+        const parsedDur = parseDurationToSeconds(rawRow[idxInfo.talkTimeCol]);
+        talkTimeVal = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 0;
+      }
+    }
+    if (talkTimeVal > 0) {
+      buckets.totalTalkSec[slot] += talkTimeVal;
+    }
+
     // Status
     let isAns = false;
     if (idxInfo.statusCol >= 0) {
@@ -8528,6 +8652,9 @@ async function accumulateCustomerMappingSingleFile(params: {
       if (isAns) {
         buckets.recentAns[slot]++;
       }
+      if (talkTimeVal > 0) {
+        buckets.recentTotalTalkSec[slot] += talkTimeVal;
+      }
       if (talkMapBucket === 0) buckets.recentS30[slot]++;
       else if (talkMapBucket === 1) buckets.recentS30Plus[slot]++;
       else if (talkMapBucket === 2) buckets.recentS45Plus[slot]++;
@@ -8590,6 +8717,7 @@ async function accumulateCustomerMappingSingleFile(params: {
       const periodC = idxInfo.periodCol;
       const wrapC = idxInfo.wrapCol;
       const talkSecC = idxInfo.talkSecCol;
+      const talkTimeC = idxInfo.talkTimeCol;
       const maxCol = rowHashes ? Math.max(idxInfo.maxNeededCol, fileColCount - 1) : idxInfo.maxNeededCol;
       const uColMap = idxInfo.unifiedColMap;
       const uColLen = uColMap.length;
@@ -8741,6 +8869,35 @@ async function accumulateCustomerMappingSingleFile(params: {
           }
         }
 
+        // Total Talk Time value (Talktime_In_Sec with fallback to Duration)
+        let talkTimeVal = 0;
+        if (talkTimeC >= 0) {
+          if (applyRules && talkTimeC === talkSecC) {
+            if (Number.isFinite(talkSec)) {
+              talkTimeVal = talkSec > 0 ? talkSec : 0;
+            } else {
+              const clk = parseClockDurationBytes(bytes, colStarts[talkTimeC], colEnds[talkTimeC]);
+              talkTimeVal = Number.isFinite(clk) && clk > 0 ? clk : 0;
+            }
+          } else {
+            const ttS = colStarts[talkTimeC];
+            const ttE = colEnds[talkTimeC];
+            const fastTt = parseTalktimeBytes(bytes, ttS, ttE);
+            if (fastTt === -1e15) {
+              const parsedDur = parseDurationToSeconds(decodeByteSlice(utf8Decoder, bytes, ttS, ttE));
+              talkTimeVal = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 0;
+            } else if (Number.isNaN(fastTt)) {
+              const clk = parseClockDurationBytes(bytes, ttS, ttE);
+              talkTimeVal = Number.isFinite(clk) && clk > 0 ? clk : 0;
+            } else if (fastTt > 0) {
+              talkTimeVal = fastTt;
+            }
+          }
+        }
+        if (talkTimeVal > 0) {
+          buckets.totalTalkSec[slot] += talkTimeVal;
+        }
+
         // Status
         let isAns = false;
         if (statusC >= 0) {
@@ -8813,6 +8970,9 @@ async function accumulateCustomerMappingSingleFile(params: {
           buckets.recentDial[slot]++;
           if (isAns) {
             buckets.recentAns[slot]++;
+          }
+          if (talkTimeVal > 0) {
+            buckets.recentTotalTalkSec[slot] += talkTimeVal;
           }
           if (talkMapBucket === 0) buckets.recentS30[slot]++;
           else if (talkMapBucket === 1) buckets.recentS30Plus[slot]++;
@@ -9148,6 +9308,8 @@ function finalizeCustomerStoreFromBuckets(
     recentS30Plus?: Uint32Array<ArrayBuffer>;
     recentS45Plus?: Uint32Array<ArrayBuffer>;
     recentS80Plus?: Uint32Array<ArrayBuffer>;
+    totalTalkSec?: Float64Array<ArrayBuffer>;
+    recentTotalTalkSec?: Float64Array<ArrayBuffer>;
     fileSets?: (Set<number> | undefined)[];
     monthBitmask?: Uint32Array<ArrayBuffer>;
   },
@@ -9310,6 +9472,8 @@ function finalizeCustomerStoreFromBuckets(
     recentS30Plus: buckets.recentS30Plus ? buckets.recentS30Plus.subarray(0, count) : new Uint32Array(count),
     recentS45Plus: buckets.recentS45Plus ? buckets.recentS45Plus.subarray(0, count) : new Uint32Array(count),
     recentS80Plus: buckets.recentS80Plus ? buckets.recentS80Plus.subarray(0, count) : new Uint32Array(count),
+    totalTalkSec: buckets.totalTalkSec ? buckets.totalTalkSec.subarray(0, count) : new Float64Array(count),
+    recentTotalTalkSec: buckets.recentTotalTalkSec ? buckets.recentTotalTalkSec.subarray(0, count) : new Float64Array(count),
     recentRangeLabel,
   };
 
@@ -10743,8 +10907,12 @@ async function exportCustomerMapping(
           )
         : '';
       const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
+      const rTotalTalkSec = hasRecentCols ? Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)) : 0;
+      const rAvgTalkSec = hasRecentCols && rAns > 0 ? Number(((store.recentTotalTalkSec[idx] ?? 0) / rAns).toFixed(2)) : 0;
+      const lifetimeTotalTalkSec = Number((store.totalTalkSec[idx] ?? 0).toFixed(2));
+      const lifetimeAvgTalkSec = ans > 0 ? Number(((store.totalTalkSec[idx] ?? 0) / ans).toFixed(2)) : 0;
       const recentCsvTail = hasRecentCols
-        ? `,${rDial},${rAns},${rAnsRatio},${escapeCsvCell(rTimePeriod)},${escapeCsvCell(rCategory)},${escapeCsvCell(rFinalCallStatus)}`
+        ? `,${rDial},${rAns},${rAnsRatio},${escapeCsvCell(rTimePeriod)},${escapeCsvCell(rCategory)},${escapeCsvCell(rFinalCallStatus)},${rTotalTalkSec},${rAvgTalkSec}`
         : '';
 
       const line =
@@ -10778,7 +10946,8 @@ async function exportCustomerMapping(
         discRatio + ',' +
         escapeCsvCell(strTable[dndIdArr[idx]] ?? 'Non DND') + ',' +
         escapeCsvCell(strTable[lmIdArr[idx]] ?? 'Internal Lead') +
-        recentCsvTail;
+        recentCsvTail +
+        `,${lifetimeTotalTalkSec},${lifetimeAvgTalkSec}`;
 
       buf.push(line);
       exportedCount++;
@@ -10919,6 +11088,10 @@ async function exportCustomerMapping(
         )
       : '';
     const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
+    const rTotalTalkSec = hasRecentCols ? Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)) : 0;
+    const rAvgTalkSec = hasRecentCols && rAns > 0 ? Number(((store.recentTotalTalkSec[idx] ?? 0) / rAns).toFixed(2)) : 0;
+    const lifetimeTotalTalkSec = Number((store.totalTalkSec[idx] ?? 0).toFixed(2));
+    const lifetimeAvgTalkSec = ans > 0 ? Number(((store.totalTalkSec[idx] ?? 0) / ans).toFixed(2)) : 0;
     const r = writer.getNextRowNum();
     const rowXml =
       (isShortIntMsisdn
@@ -10967,8 +11140,13 @@ async function exportCustomerMapping(
           FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle) +
           FastXlsxWriter.cellString(33, r, rTimePeriod, textStyle) +
           FastXlsxWriter.cellString(34, r, rCategory, textStyle) +
-          FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle)
-        : '');
+          FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle) +
+          FastXlsxWriter.cellNumber(36, r, rTotalTalkSec, Number.isInteger(rTotalTalkSec) ? intStyle : dec2Style) +
+          FastXlsxWriter.cellNumber(37, r, rAvgTalkSec, Number.isInteger(rAvgTalkSec) ? intStyle : dec2Style) +
+          FastXlsxWriter.cellNumber(38, r, lifetimeTotalTalkSec, Number.isInteger(lifetimeTotalTalkSec) ? intStyle : dec2Style) +
+          FastXlsxWriter.cellNumber(39, r, lifetimeAvgTalkSec, Number.isInteger(lifetimeAvgTalkSec) ? intStyle : dec2Style)
+        : FastXlsxWriter.cellNumber(30, r, lifetimeTotalTalkSec, Number.isInteger(lifetimeTotalTalkSec) ? intStyle : dec2Style) +
+          FastXlsxWriter.cellNumber(31, r, lifetimeAvgTalkSec, Number.isInteger(lifetimeAvgTalkSec) ? intStyle : dec2Style));
 
     writer.appendRawRow(rowXml);
     exportedCount++;
@@ -11520,6 +11698,10 @@ self.onmessage = async (e: MessageEvent) => {
         const overflowStrs = (msg.overflowStrs as string[]) ?? [];
         const dialDates = msg.dialDatesBuf ? new Float64Array(msg.dialDatesBuf as ArrayBuffer) : null;
         const talkingDates = msg.talkingDatesBuf ? new Float64Array(msg.talkingDatesBuf as ArrayBuffer) : null;
+        const chunkTotalTalkSec = msg.totalTalkSecBuf ? new Float64Array(msg.totalTalkSecBuf as ArrayBuffer) : null;
+        const chunkRecentTotalTalkSec = msg.recentTotalTalkSecBuf
+          ? new Float64Array(msg.recentTotalTalkSecBuf as ArrayBuffer)
+          : null;
         let ovPtr = 0;
 
         for (let i = 0; i < chunkCount; i++) {
@@ -11582,6 +11764,12 @@ self.onmessage = async (e: MessageEvent) => {
           b.recentS30Plus[slot] += packed[off + 28];
           b.recentS45Plus[slot] += packed[off + 29];
           b.recentS80Plus[slot] += packed[off + 30];
+          if (chunkTotalTalkSec) {
+            b.totalTalkSec[slot] += chunkTotalTalkSec[i];
+          }
+          if (chunkRecentTotalTalkSec) {
+            b.recentTotalTalkSec[slot] += chunkRecentTotalTalkSec[i];
+          }
         }
         break;
       }
@@ -11624,6 +11812,10 @@ self.onmessage = async (e: MessageEvent) => {
           outOfArea: new Uint32Array(msg.outOfAreaBuf),
           notTargetedCustomer: new Uint32Array(msg.notTargetedCustomerBuf),
           maxDateMs: msg.maxDateMsBuf ? new Float64Array(msg.maxDateMsBuf) : new Float64Array(msg.count),
+          totalTalkSec: msg.totalTalkSecBuf ? new Float64Array(msg.totalTalkSecBuf) : new Float64Array(msg.count),
+          recentTotalTalkSec: msg.recentTotalTalkSecBuf
+            ? new Float64Array(msg.recentTotalTalkSecBuf)
+            : new Float64Array(msg.count),
           monthBitmask: msg.monthBitmaskBuf ? new Uint32Array(msg.monthBitmaskBuf) : new Uint32Array(msg.count),
         });
         break;
@@ -11736,6 +11928,8 @@ self.onmessage = async (e: MessageEvent) => {
           const trimmedMsisdnNums = buckets.msisdnNums.slice(0, c);
           const trimmedDialDates = buckets.maxDialDateMs.slice(0, c);
           const trimmedTalkingDates = buckets.maxTalkingDateMs.slice(0, c);
+          const trimmedTotalTalkSec = buckets.totalTalkSec.slice(0, c);
+          const trimmedRecentTotalTalkSec = buckets.recentTotalTalkSec.slice(0, c);
           const overflowIndices: number[] = [];
           const overflowStrs: string[] = [];
           for (let i = 0; i < c; i++) {
@@ -11787,6 +11981,8 @@ self.onmessage = async (e: MessageEvent) => {
             packed.buffer,
             trimmedDialDates.buffer,
             trimmedTalkingDates.buffer,
+            trimmedTotalTalkSec.buffer,
+            trimmedRecentTotalTalkSec.buffer,
             uniqueRowHashes.buffer,
           ];
 
@@ -11803,6 +11999,8 @@ self.onmessage = async (e: MessageEvent) => {
               packedBuf: packed.buffer,
               dialDatesBuf: trimmedDialDates.buffer,
               talkingDatesBuf: trimmedTalkingDates.buffer,
+              totalTalkSecBuf: trimmedTotalTalkSec.buffer,
+              recentTotalTalkSecBuf: trimmedRecentTotalTalkSec.buffer,
               minObservedDateMs: Number.isFinite(buckets.minObservedDateMs)
                 ? buckets.minObservedDateMs
                 : null,

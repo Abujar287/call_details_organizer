@@ -884,6 +884,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             periodMode={periodMode}
             dateRangeStart={dateRangeStart}
             dateRangeEnd={dateRangeEnd}
+            anchorMinDate={customerMappingStats?.recentRangeMinDate}
             anchorMaxDate={customerMappingStats?.recentRangeMaxDate}
             onChangeDateRange={onChangeDateRange}
             onRequestCustomerMappingPage={onRequestCustomerMappingPage}
