@@ -3,12 +3,14 @@ import Papa from 'papaparse';
 import type * as XLSXTypes from 'xlsx';
 import {
   CUSTOMER_MAPPING_HEADERS,
+  buildCustomerMappingHeaders,
   type ColumnConfig,
   type CombinedAutoFixOptions,
   type CombinedErrorRow,
   type CombinerPreviewCell,
   type CombinerPreviewRow,
   type CustomerMappingLeadSourceCounts,
+  type CustomerMappingRecentRangeConfig,
   type CustomerMappingRow,
   type CustomerMappingSummaryStats,
   type DatasetMeta,
@@ -25,6 +27,7 @@ import {
   type UniqueWrapupItem,
   type WrapupMapping,
 } from '../types/schema';
+import { formatShortDateRangeLabel } from '../utils/formatters';
 import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
@@ -5768,6 +5771,10 @@ interface CustomerMappingStore {
   leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Internal Lead')
   categoryIdArr: Uint32Array; // index into joinedStrTable
   dndIdArr: Uint32Array; // index into joinedStrTable
+  recentDial: Uint32Array;
+  recentAns: Uint32Array;
+  recentRangeLabel: string | null;
+  allowedRefRoles: Set<ReferenceFileRole> | null;
 }
 
 const ORIGIN_LABELS: readonly ('allCityCold' | 'mainCohort' | 'notFound')[] = [
@@ -5833,6 +5840,9 @@ function readCachedJoinedRow(store: CustomerMappingStore, idx: number): {
 let customerMappingCache: CustomerMappingStore | null = null;
 let activeCustomerPageReqId = 0;
 let streamingCustomerBuckets: MutableCustomerBuckets | null = null;
+let pendingRecentRangeConfig: CustomerMappingRecentRangeConfig | null = null;
+let pendingRecentFileIndexSet: Set<number> | null = null;
+let pendingAllowedRefRoles: Set<ReferenceFileRole> | null = null;
 
 interface ReferenceFileLookup {
   role: ReferenceFileRole;
@@ -6249,9 +6259,12 @@ function countUnmatchedLeadStatuses(items: UniqueLeadStatusItem[]): number {
 }
 
 function syncOrderedStatsOnStore(store: CustomerMappingStore) {
-  const ordRef = referenceLookups.ordered;
-  const mcRef = referenceLookups.mainCohort;
-  const accRef = referenceLookups.allCityCold;
+  const allowOrd = !store.allowedRefRoles || store.allowedRefRoles.has('ordered');
+  const allowMc = !store.allowedRefRoles || store.allowedRefRoles.has('mainCohort');
+  const allowAcc = !store.allowedRefRoles || store.allowedRefRoles.has('allCityCold');
+  const ordRef = allowOrd ? referenceLookups.ordered : null;
+  const mcRef = allowMc ? referenceLookups.mainCohort : null;
+  const accRef = allowAcc ? referenceLookups.allCityCold : null;
 
   if (ordRef) {
     store.stats.orderedFileName = ordRef.fileName;
@@ -6683,11 +6696,12 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   };
 
   const getCategoryTierRank = (label: string): number => {
-    if (label.startsWith('Ultra Active')) return 0;
-    if (label.startsWith('High Connected')) return 1;
-    if (label.startsWith('Steady Connected')) return 2;
-    if (label.startsWith('Low Connected')) return 3;
-    if (label.startsWith('Poor Connected')) return 4;
+    if (label.startsWith('Super Ultra Active')) return 0;
+    if (label.startsWith('Ultra Active')) return 1;
+    if (label.startsWith('High Connected')) return 2;
+    if (label.startsWith('Steady Connected')) return 3;
+    if (label.startsWith('Low Connected')) return 4;
+    if (label.startsWith('Poor Connected')) return 5;
     if (label === 'No Answer' || label.startsWith('No Answer')) return 99;
     return 50;
   };
@@ -6905,6 +6919,8 @@ function computeLeadConversionRatio(ans: number, tsOrderVal: number): number | n
 function customerLevelRank(dialed: number, ans: number): number {
   const tier = computeBaseAnswerRatioTier(dialed, ans);
   switch (tier) {
+    case 'Super Ultra Active':
+      return 6;
     case 'Ultra Active':
       return 5;
     case 'High Connected':
@@ -6969,6 +6985,12 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
     finalLeadSourceOrigin: joined.finalLeadSourceOrigin,
     leadStatusRaw: joined.leadStatusRaw,
     leadStatusMatched: joined.leadStatusMatched,
+    recentDial: store.recentDial[idx] ?? 0,
+    recentAns: store.recentAns[idx] ?? 0,
+    recentAnsRatio:
+      (store.recentDial[idx] ?? 0) > 0
+        ? Number(((store.recentAns[idx] ?? 0) / store.recentDial[idx]).toFixed(6))
+        : 0,
   };
 }
 
@@ -7008,6 +7030,20 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
       case 'ansRatio': {
         const ra = dialedArr[a] > 0 ? ansArr[a] / dialedArr[a] : 0;
         const rb = dialedArr[b] > 0 ? ansArr[b] / dialedArr[b] : 0;
+        cmp = ra - rb;
+        break;
+      }
+      case 'recentDial':
+        cmp = (store.recentDial[a] ?? 0) - (store.recentDial[b] ?? 0);
+        break;
+      case 'recentAns':
+        cmp = (store.recentAns[a] ?? 0) - (store.recentAns[b] ?? 0);
+        break;
+      case 'recentAnsRatio': {
+        const rda = store.recentDial[a] ?? 0;
+        const rdb = store.recentDial[b] ?? 0;
+        const ra = rda > 0 ? (store.recentAns[a] ?? 0) / rda : 0;
+        const rb = rdb > 0 ? (store.recentAns[b] ?? 0) / rdb : 0;
         cmp = ra - rb;
         break;
       }
@@ -7184,6 +7220,10 @@ interface MutableCustomerBuckets {
   notTargetedCustomer: Uint32Array<ArrayBuffer>;
   maxDialDateMs: Float64Array<ArrayBuffer>; // -Infinity or latest dial timestamp ms
   maxTalkingDateMs: Float64Array<ArrayBuffer>; // -Infinity or latest talking timestamp ms
+  minObservedDateMs: number;
+  maxObservedDateMs: number;
+  recentDial: Uint32Array<ArrayBuffer>;
+  recentAns: Uint32Array<ArrayBuffer>;
   fileSets: (Set<number> | undefined)[]; // distinct fileIndices where this customer appeared
 }
 
@@ -7215,6 +7255,10 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     notTargetedCustomer: new Uint32Array(initialCap),
     maxDialDateMs: new Float64Array(initialCap).fill(-Infinity),
     maxTalkingDateMs: new Float64Array(initialCap).fill(-Infinity),
+    minObservedDateMs: Infinity,
+    maxObservedDateMs: -Infinity,
+    recentDial: new Uint32Array(initialCap),
+    recentAns: new Uint32Array(initialCap),
     fileSets: [],
   };
 }
@@ -7247,6 +7291,8 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   const nextTalk = new Float64Array(nextCap).fill(-Infinity);
   nextTalk.set(b.maxTalkingDateMs);
   b.maxTalkingDateMs = nextTalk;
+  b.recentDial = growUint32(b.recentDial, nextCap);
+  b.recentAns = growUint32(b.recentAns, nextCap);
 }
 
 function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
@@ -7872,6 +7918,8 @@ async function accumulateCustomerMappingSingleFile(params: {
         if (parsedDtMs > buckets.maxDialDateMs[slot]) {
           buckets.maxDialDateMs[slot] = parsedDtMs;
         }
+        if (parsedDtMs < buckets.minObservedDateMs) buckets.minObservedDateMs = parsedDtMs;
+        if (parsedDtMs > buckets.maxObservedDateMs) buckets.maxObservedDateMs = parsedDtMs;
       }
     }
 
@@ -8091,8 +8139,12 @@ async function accumulateCustomerMappingSingleFile(params: {
           if (hasDt) {
             buckets.dialed[slot]++;
             rowTsMs = extractTimestampMsFromBytes(bytes, dtS, dtE, dtHint, expMonthKey);
-            if (rowTsMs !== null && Number.isFinite(rowTsMs) && rowTsMs > buckets.maxDialDateMs[slot]) {
-              buckets.maxDialDateMs[slot] = rowTsMs;
+            if (rowTsMs !== null && Number.isFinite(rowTsMs)) {
+              if (rowTsMs > buckets.maxDialDateMs[slot]) {
+                buckets.maxDialDateMs[slot] = rowTsMs;
+              }
+              if (rowTsMs < buckets.minObservedDateMs) buckets.minObservedDateMs = rowTsMs;
+              if (rowTsMs > buckets.maxObservedDateMs) buckets.maxObservedDateMs = rowTsMs;
             }
           }
         }
@@ -8488,20 +8540,36 @@ function finalizeCustomerStoreFromBuckets(
     maxDialDateMs?: Float64Array<ArrayBuffer>;
     maxTalkingDateMs?: Float64Array<ArrayBuffer>;
     maxDateMs?: Float64Array<ArrayBuffer>;
+    minObservedDateMs?: number;
+    maxObservedDateMs?: number;
+    recentDial?: Uint32Array<ArrayBuffer>;
+    recentAns?: Uint32Array<ArrayBuffer>;
     fileSets?: (Set<number> | undefined)[];
     monthBitmask?: Uint32Array<ArrayBuffer>;
+  },
+  options?: {
+    recentRangeConfig?: CustomerMappingRecentRangeConfig | null;
+    allowedRefRoles?: Set<ReferenceFileRole> | null;
   }
 ) {
   const count = buckets.count;
   let totalDialed = 0;
   let totalAnswered = 0;
   let dndCount = 0;
+  let recentTotalDialed = 0;
+  let recentTotalAnswered = 0;
 
   const maxDialArr = buckets.maxDialDateMs ?? buckets.maxDateMs ?? new Float64Array(count);
   const maxTalkArr = buckets.maxTalkingDateMs ?? new Float64Array(count);
 
-  let globalMinTs = Infinity;
-  let globalMaxTs = -Infinity;
+  let globalMinTs =
+    buckets.minObservedDateMs !== undefined && Number.isFinite(buckets.minObservedDateMs)
+      ? buckets.minObservedDateMs
+      : Infinity;
+  let globalMaxTs =
+    buckets.maxObservedDateMs !== undefined && Number.isFinite(buckets.maxObservedDateMs)
+      ? buckets.maxObservedDateMs
+      : -Infinity;
   for (let i = 0; i < count; i++) {
     const t = maxDialArr[i];
     if (Number.isFinite(t) && t > 0) {
@@ -8517,6 +8585,28 @@ function finalizeCustomerStoreFromBuckets(
   }
   const neverAnswerThreshold = Math.max(1, Math.floor(totalDays / 7));
 
+  const rc = options?.recentRangeConfig ?? null;
+  const resolvedMinMs =
+    rc?.minDateMs != null && Number.isFinite(rc.minDateMs)
+      ? rc.minDateMs
+      : Number.isFinite(globalMinTs)
+        ? globalMinTs
+        : null;
+  const resolvedMaxMs =
+    rc?.maxDateMs != null && Number.isFinite(rc.maxDateMs)
+      ? rc.maxDateMs
+      : Number.isFinite(globalMaxTs)
+        ? globalMaxTs
+        : null;
+  const recentRangeLabel =
+    rc?.label && rc.label.trim()
+      ? rc.label.trim()
+      : formatShortDateRangeLabel(resolvedMinMs, resolvedMaxMs);
+
+  const hasExplicitRecent = Boolean(rc && rc.fileIndices && rc.fileIndices.length > 0 && buckets.recentDial && buckets.recentAns);
+  const recentDialArr = new Uint32Array(count);
+  const recentAnsArr = new Uint32Array(count);
+
   const sortedIndices = new Int32Array(count);
   const lastTalkingDateArr = new Array<string | undefined>(count);
   const lastTalkingDateMsArr = new Float64Array(count);
@@ -8526,6 +8616,16 @@ function finalizeCustomerStoreFromBuckets(
     sortedIndices[i] = i;
     totalDialed += buckets.dialed[i];
     totalAnswered += buckets.ans[i];
+
+    if (hasExplicitRecent) {
+      recentDialArr[i] = buckets.recentDial![i];
+      recentAnsArr[i] = buckets.recentAns![i];
+    } else if (recentRangeLabel) {
+      recentDialArr[i] = buckets.dialed[i];
+      recentAnsArr[i] = buckets.ans[i];
+    }
+    recentTotalDialed += recentDialArr[i];
+    recentTotalAnswered += recentAnsArr[i];
 
     const talkMs = maxTalkArr[i];
     if (buckets.ans[i] > 0 && Number.isFinite(talkMs) && talkMs > 0) {
@@ -8588,6 +8688,13 @@ function finalizeCustomerStoreFromBuckets(
       totalDialed,
       totalAnswered,
       dndCount,
+      recentRangeLabel,
+      recentRangeFileIds: rc?.fileIds,
+      recentRangeFileNames: rc?.fileNames,
+      recentRangeMinDate: resolvedMinMs !== null ? formatTimestampUtc(resolvedMinMs).slice(0, 10) : null,
+      recentRangeMaxDate: resolvedMaxMs !== null ? formatTimestampUtc(resolvedMaxMs).slice(0, 10) : null,
+      recentTotalDialed,
+      recentTotalAnswered,
     },
     joinedValid: false,
     joinedStrTable: ['', 'Internal Lead', 'Regular Lead', 'External Lead'],
@@ -8599,6 +8706,10 @@ function finalizeCustomerStoreFromBuckets(
     leadMappingIdArr: new Uint32Array(0),
     categoryIdArr: new Uint32Array(0),
     dndIdArr: new Uint32Array(0),
+    recentDial: recentDialArr,
+    recentAns: recentAnsArr,
+    recentRangeLabel,
+    allowedRefRoles: options?.allowedRefRoles ?? null,
   };
 
   syncOrderedStatsOnStore(store);
@@ -8608,7 +8719,7 @@ function finalizeCustomerStoreFromBuckets(
   self.postMessage({
     type: 'CUSTOMER_MAPPING_READY',
     stats: store.stats,
-    headers: [...CUSTOMER_MAPPING_HEADERS],
+    headers: buildCustomerMappingHeaders(recentRangeLabel),
   });
 }
 
@@ -9938,7 +10049,8 @@ async function exportCustomerMapping(
       ? options.expectedTotalRows
       : scanTotal;
 
-  const exportHeaders = [...CUSTOMER_MAPPING_HEADERS];
+  const hasRecentCols = Boolean(store.recentRangeLabel && store.recentRangeLabel.trim());
+  const exportHeaders = buildCustomerMappingHeaders(store.recentRangeLabel);
 
   if (format === 'csv') {
     const encoder = new TextEncoder();
@@ -10007,6 +10119,11 @@ async function exportCustomerMapping(
       const csvTalkDate =
         Number.isFinite(talkMs) && talkMs > 0 ? (talkDateArr[idx] ?? '') : '';
 
+      const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
+      const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
+      const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
+      const recentCsvChunk = hasRecentCols ? `${rDial},${rAns},${rAnsRatio},` : '';
+
       const line =
         escapeCsvCell(msisdn) + ',' +
         dialed + ',' +
@@ -10024,6 +10141,7 @@ async function exportCustomerMapping(
         nightArr[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
         ansRatio + ',' +
+        recentCsvChunk +
         escapeCsvCell(csvTalkDate) + ',' +
         foundMonthArr[idx] + ',' +
         escapeCsvCell(strTable[catIdArr[idx]] ?? 'No Answer') + ',' +
@@ -10165,6 +10283,10 @@ async function exportCustomerMapping(
     const statusDetails = strTable[sdIdArr[idx]] ?? '';
     const finalLeadMapping = strTable[lmIdArr[idx]] ?? 'Internal Lead';
 
+    const colOff = hasRecentCols ? 3 : 0;
+    const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
+    const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
+    const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
     const r = writer.getNextRowNum();
     const rowXml =
       (isShortIntMsisdn
@@ -10185,28 +10307,33 @@ async function exportCustomerMapping(
       FastXlsxWriter.cellNumber(13, r, nightArr[idx], intStyle) +
       FastXlsxWriter.cellString(14, r, computeTimePeriodSummary(store, idx), textStyle) +
       FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle) +
-      (Number.isFinite(talkMs) && talkMs > 0
-        ? FastXlsxWriter.cellNumber(16, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
+      (hasRecentCols
+        ? FastXlsxWriter.cellNumber(16, r, rDial, intStyle) +
+          FastXlsxWriter.cellNumber(17, r, rAns, intStyle) +
+          FastXlsxWriter.cellNumber(18, r, rAnsRatio, pctStyle)
         : '') +
-      FastXlsxWriter.cellNumber(17, r, foundMonthArr[idx], intStyle) +
-      FastXlsxWriter.cellString(18, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
-      FastXlsxWriter.cellString(19, r, computeFinalCallStatus(store, idx), textStyle) +
+      (Number.isFinite(talkMs) && talkMs > 0
+        ? FastXlsxWriter.cellNumber(16 + colOff, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
+        : '') +
+      FastXlsxWriter.cellNumber(17 + colOff, r, foundMonthArr[idx], intStyle) +
+      FastXlsxWriter.cellString(18 + colOff, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
+      FastXlsxWriter.cellString(19 + colOff, r, computeFinalCallStatus(store, idx), textStyle) +
       (!Number.isNaN(ocVal) && Number.isFinite(ocVal)
-        ? FastXlsxWriter.cellNumber(20, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(20 + colOff, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
         : '') +
       (!Number.isNaN(tsVal) && Number.isFinite(tsVal)
-        ? FastXlsxWriter.cellNumber(21, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(21 + colOff, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
         : '') +
       (leadConversionRatio !== null && Number.isFinite(leadConversionRatio)
-        ? FastXlsxWriter.cellNumber(22, r, leadConversionRatio, pctStyle)
+        ? FastXlsxWriter.cellNumber(22 + colOff, r, leadConversionRatio, pctStyle)
         : '') +
-      (statusDetails ? FastXlsxWriter.cellString(23, r, statusDetails, textStyle) : '') +
-      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24, r, notRequiredNow, intStyle) : '') +
-      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25, r, disconnectedCall, intStyle) : '') +
-      FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle) +
-      FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle) +
-      FastXlsxWriter.cellString(28, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
-      (finalLeadMapping ? FastXlsxWriter.cellString(29, r, finalLeadMapping, textStyle) : '');
+      (statusDetails ? FastXlsxWriter.cellString(23 + colOff, r, statusDetails, textStyle) : '') +
+      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24 + colOff, r, notRequiredNow, intStyle) : '') +
+      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25 + colOff, r, disconnectedCall, intStyle) : '') +
+      FastXlsxWriter.cellNumber(26 + colOff, r, notRequiredNowRatio, pctStyle) +
+      FastXlsxWriter.cellNumber(27 + colOff, r, disconnectedCallRatio, pctStyle) +
+      FastXlsxWriter.cellString(28 + colOff, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
+      (finalLeadMapping ? FastXlsxWriter.cellString(29 + colOff, r, finalLeadMapping, textStyle) : '');
 
     writer.appendRawRow(rowXml);
     exportedCount++;
@@ -10545,6 +10672,120 @@ self.onmessage = async (e: MessageEvent) => {
         break;
       }
 
+      case 'FIX_SINGLE_ERRORS': {
+        const { columns, globalStrategy, overrides } = msg as {
+          columns: ColumnConfig[];
+          globalStrategy: ErrorHandlingStrategy;
+          overrides?: RowOverrideMap;
+        };
+        activeSingleErrorScanId++;
+        const timeCtx = buildTimeRuleContext(columns);
+        const totalExpected =
+          csvTotalRows > 0
+            ? csvTotalRows
+            : excelRowCount > 0
+              ? excelRowCount
+              : currentMeta?.rowCount ?? sampleMatrix.length;
+        const maxPreview = 500;
+        const overridesPatch: Array<[number, number, string]> = [];
+        const colFixCounts = new Array<number>(columns.length).fill(0);
+        const colIndexToPos = new Map<number, number>();
+        columns.forEach((c, pos) => {
+          if (c.index >= 0) colIndexToPos.set(c.index, pos);
+        });
+        const remainingPreviewRows: { rowIndex: number; data: string[] }[] = [];
+        let fixedCellsCount = 0;
+        let fixedRowsCount = 0;
+        let remainingErrorRowCount = 0;
+        let rowsScanned = 0;
+        let lastSent = performance.now();
+
+        await forEachSourceRow(
+          (srcRow, rowIndex) => {
+            rowsScanned++;
+            const existingOv = overrides ? overrides[String(rowIndex)] : undefined;
+            if (!checkRowHasErrorFast(srcRow, columns, timeCtx, undefined, existingOv)) {
+              return;
+            }
+            const fixes = computeRowErrorFixes(srcRow, columns, globalStrategy, timeCtx, existingOv);
+            if (fixes.length > 0) {
+              const patchedRow = srcRow.slice();
+              const nextOv = existingOv ? { ...existingOv } : {};
+              let appliedInRow = 0;
+              for (let i = 0; i < fixes.length; i++) {
+                const fx = fixes[i];
+                if ((patchedRow[fx.colIndex] ?? '') !== fx.value) {
+                  patchedRow[fx.colIndex] = fx.value;
+                  nextOv[fx.colIndex] = fx.value;
+                  overridesPatch.push([rowIndex, fx.colIndex, fx.value]);
+                  const colPos = colIndexToPos.get(fx.colIndex);
+                  if (colPos !== undefined) colFixCounts[colPos]++;
+                  fixedCellsCount++;
+                  appliedInRow++;
+                }
+              }
+              if (appliedInRow > 0) fixedRowsCount++;
+              if (checkRowHasErrorFast(patchedRow, columns, timeCtx, undefined, nextOv)) {
+                remainingErrorRowCount++;
+                if (remainingPreviewRows.length < maxPreview) {
+                  remainingPreviewRows.push({ rowIndex, data: patchedRow });
+                }
+              }
+            } else {
+              remainingErrorRowCount++;
+              if (remainingPreviewRows.length < maxPreview) {
+                remainingPreviewRows.push({ rowIndex, data: srcRow.slice() });
+              }
+            }
+
+            if ((rowsScanned & 4095) === 0) {
+              const now = performance.now();
+              if (now - lastSent > 180) {
+                const percent =
+                  totalExpected > 0
+                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
+                    : 50;
+                self.postMessage({
+                  type: 'SINGLE_FIX_PROGRESS',
+                  rowsScanned,
+                  fixedCellsCount,
+                  percent,
+                });
+                lastSent = now;
+              }
+            }
+          },
+          'Fixing errors…',
+          overrides,
+          async () => {
+            await new Promise((r) => setTimeout(r, 0));
+          },
+          undefined,
+          false
+        );
+
+        const columnFixSummaries = columns
+          .map((col, idx) => ({
+            colIndex: col.index,
+            colName: col.name,
+            targetFormatLabel: describeColumnTargetFormat(col),
+            fixedCount: colFixCounts[idx],
+          }))
+          .filter((c) => c.fixedCount > 0);
+
+        self.postMessage({
+          type: 'SINGLE_FIX_DONE',
+          overridesPatch,
+          fixedCellsCount,
+          fixedRowsCount,
+          columnFixSummaries,
+          remainingErrorRowCount,
+          remainingRowsScanned: rowsScanned,
+          remainingPreviewRows,
+        });
+        break;
+      }
+
       case 'EXPORT': {
         try {
           await exportDataset(
@@ -10626,6 +10867,14 @@ self.onmessage = async (e: MessageEvent) => {
       case 'BEGIN_CUSTOMER_MAPPING_MERGE': {
         customerMappingCache = null;
         streamingCustomerBuckets = createMutableCustomerBuckets(262_144);
+        pendingRecentRangeConfig = (msg.recentRangeConfig as CustomerMappingRecentRangeConfig | null | undefined) ?? null;
+        pendingRecentFileIndexSet =
+          pendingRecentRangeConfig && pendingRecentRangeConfig.fileIndices.length > 0
+            ? new Set<number>(pendingRecentRangeConfig.fileIndices)
+            : null;
+        pendingAllowedRefRoles = Array.isArray(msg.allowedRefRoles)
+          ? new Set<ReferenceFileRole>(msg.allowedRefRoles as ReferenceFileRole[])
+          : null;
         break;
       }
 
@@ -10635,6 +10884,13 @@ self.onmessage = async (e: MessageEvent) => {
         const chunkCount = msg.count as number;
         if (chunkCount <= 0) break;
         const fileIdx = typeof msg.fileIndex === 'number' ? msg.fileIndex : -1;
+        const isRecentFile = Boolean(pendingRecentFileIndexSet && fileIdx >= 0 && pendingRecentFileIndexSet.has(fileIdx));
+        if (typeof msg.minObservedDateMs === 'number' && Number.isFinite(msg.minObservedDateMs)) {
+          if (msg.minObservedDateMs < b.minObservedDateMs) b.minObservedDateMs = msg.minObservedDateMs;
+        }
+        if (typeof msg.maxObservedDateMs === 'number' && Number.isFinite(msg.maxObservedDateMs)) {
+          if (msg.maxObservedDateMs > b.maxObservedDateMs) b.maxObservedDateMs = msg.maxObservedDateMs;
+        }
         const mNums = new Float64Array(msg.msisdnNumsBuf as ArrayBuffer);
         const packed = new Uint32Array(msg.packedBuf as ArrayBuffer);
         const overflowIndices = (msg.overflowIndices as number[]) ?? [];
@@ -10674,6 +10930,10 @@ self.onmessage = async (e: MessageEvent) => {
           const off = i * 18;
           b.dialed[slot] += packed[off];
           b.ans[slot] += packed[off + 1];
+          if (isRecentFile) {
+            b.recentDial[slot] += packed[off];
+            b.recentAns[slot] += packed[off + 1];
+          }
           b.s30[slot] += packed[off + 2];
           b.s30Plus[slot] += packed[off + 3];
           b.s45Plus[slot] += packed[off + 4];
@@ -10696,8 +10956,16 @@ self.onmessage = async (e: MessageEvent) => {
 
       case 'FINALIZE_CUSTOMER_MAPPING_STORE': {
         const b = streamingCustomerBuckets ?? createMutableCustomerBuckets(16);
+        const rc = pendingRecentRangeConfig;
+        const allowedRefs = pendingAllowedRefRoles;
         streamingCustomerBuckets = null;
-        finalizeCustomerStoreFromBuckets(b);
+        pendingRecentRangeConfig = null;
+        pendingRecentFileIndexSet = null;
+        pendingAllowedRefRoles = null;
+        finalizeCustomerStoreFromBuckets(b, {
+          recentRangeConfig: rc,
+          allowedRefRoles: allowedRefs,
+        });
         break;
       }
 
@@ -10870,6 +11138,12 @@ self.onmessage = async (e: MessageEvent) => {
               packedBuf: packed.buffer,
               dialDatesBuf: trimmedDialDates.buffer,
               talkingDatesBuf: trimmedTalkingDates.buffer,
+              minObservedDateMs: Number.isFinite(buckets.minObservedDateMs)
+                ? buckets.minObservedDateMs
+                : null,
+              maxObservedDateMs: Number.isFinite(buckets.maxObservedDateMs)
+                ? buckets.maxObservedDateMs
+                : null,
             },
             [trimmedMsisdnNums.buffer, packed.buffer, trimmedDialDates.buffer, trimmedTalkingDates.buffer]
           );

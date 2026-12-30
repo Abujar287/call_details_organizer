@@ -238,6 +238,36 @@ export interface CustomerMappingRow {
   finalLeadSourceOrigin?: 'allCityCold' | 'mainCohort' | 'notFound';
   leadStatusRaw?: string;
   leadStatusMatched?: boolean;
+  recentDial?: number;
+  recentAns?: number;
+  recentAnsRatio?: number;
+}
+
+export interface CustomerMappingRecentRangeConfig {
+  fileIndices: number[];
+  fileIds: string[];
+  fileNames: string[];
+  minDateMs: number | null;
+  maxDateMs: number | null;
+  label: string | null;
+}
+
+export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): string[] {
+  const base: string[] = [...CUSTOMER_MAPPING_HEADERS];
+  if (!recentRangeLabel || !recentRangeLabel.trim()) {
+    return base;
+  }
+  const cleanLabel = recentRangeLabel.trim();
+  const ansRatioIdx = base.indexOf('Ans_Ratio');
+  const insertAt = ansRatioIdx >= 0 ? ansRatioIdx + 1 : base.length;
+  base.splice(
+    insertAt,
+    0,
+    `${cleanLabel} Dial`,
+    `${cleanLabel} Answer`,
+    `${cleanLabel} Answer Ratio`
+  );
+  return base;
 }
 
 export interface OrderedCustomerRefMeta {
@@ -317,6 +347,13 @@ export interface CustomerMappingSummaryStats {
   leadSourceCounts?: CustomerMappingLeadSourceCounts;
   unmatchedLeadStatusCount?: number;
   summary?: CustomerMappingCombinedSummary;
+  recentRangeLabel?: string | null;
+  recentRangeFileIds?: string[];
+  recentRangeFileNames?: string[];
+  recentRangeMinDate?: string | null;
+  recentRangeMaxDate?: string | null;
+  recentTotalDialed?: number;
+  recentTotalAnswered?: number;
 }
 
 export interface StagedImportFile {

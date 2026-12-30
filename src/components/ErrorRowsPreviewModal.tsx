@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronRight, Filter, X } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Filter, Loader2, Wrench, X } from 'lucide-react';
 import {
   ColumnConfig,
   ErrorHandlingStrategy,
@@ -25,6 +25,8 @@ interface ErrorRowsPreviewModalProps {
   globalErrorHandling: ErrorHandlingStrategy;
   wrapupMap?: WrapupMapping;
   onSwitchToErrorsOnly: () => void;
+  isFixing?: boolean;
+  onFixAllErrors?: () => void;
   onClose: () => void;
 }
 
@@ -43,6 +45,8 @@ export const ErrorRowsPreviewModal: React.FC<ErrorRowsPreviewModalProps> = ({
   globalErrorHandling,
   wrapupMap,
   onSwitchToErrorsOnly,
+  isFixing = false,
+  onFixAllErrors,
   onClose,
 }) => {
   const [page, setPage] = useState(1);
@@ -256,6 +260,21 @@ export const ErrorRowsPreviewModal: React.FC<ErrorRowsPreviewModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {totalErrorRows > 0 && onFixAllErrors && (
+              <button
+                type="button"
+                disabled={isFixing || isScanning}
+                onClick={onFixAllErrors}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer disabled:opacity-50"
+              >
+                {isFixing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wrench className="h-3.5 w-3.5" />
+                )}
+                {isFixing ? 'Fixing Errors…' : 'Fix All Errors'}
+              </button>
+            )}
             {totalErrorRows > 0 && (
               <button
                 type="button"

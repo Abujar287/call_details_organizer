@@ -3,6 +3,7 @@ import {
   CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
+  CustomerMappingRecentRangeConfig,
   ErrorColumnSummary,
   ErrorFileSummary,
   ErrorHandlingStrategy,
@@ -12,6 +13,7 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
+import type { ReferenceFileRole } from './leadStatusMapping';
 import {
   buildMergedUnifiedColumns,
   canonicalizeUnifiedHeaders,
@@ -522,6 +524,8 @@ export async function runPooledCustomerMapping(params: {
   overrides?: RowOverrideMap;
   wrapupMap?: WrapupMapping;
   primaryWorker: Worker;
+  recentRangeConfig?: CustomerMappingRecentRangeConfig | null;
+  allowedRefRoles?: ReferenceFileRole[];
   onProgress: (prog: {
     phase: string;
     rowsProcessed: number;
@@ -532,7 +536,17 @@ export async function runPooledCustomerMapping(params: {
   }) => void;
   onError: (message: string) => void;
 }): Promise<void> {
-  const { files, applyRules, overrides, wrapupMap, primaryWorker, onProgress, onError } = params;
+  const {
+    files,
+    applyRules,
+    overrides,
+    wrapupMap,
+    primaryWorker,
+    recentRangeConfig = null,
+    allowedRefRoles,
+    onProgress,
+    onError,
+  } = params;
   if (files.length === 0) return;
 
   const token = beginPoolToken();
@@ -640,7 +654,11 @@ export async function runPooledCustomerMapping(params: {
     workers = getWarmWorkers(poolSize);
 
     // Initialize off-main-thread streaming accumulator on primaryWorker
-    primaryWorker.postMessage({ type: 'BEGIN_CUSTOMER_MAPPING_MERGE' });
+    primaryWorker.postMessage({
+      type: 'BEGIN_CUSTOMER_MAPPING_MERGE',
+      recentRangeConfig,
+      allowedRefRoles,
+    });
 
     const totalTaskBytes = Math.max(1, tasks.reduce((s, t) => s + t.rangeBytes, 0));
     const taskBytesDone = new Float64Array(tasks.length);
@@ -659,6 +677,8 @@ export async function runPooledCustomerMapping(params: {
       packedBuf?: ArrayBuffer;
       dialDatesBuf?: ArrayBuffer;
       talkingDatesBuf?: ArrayBuffer;
+      minObservedDateMs?: number | null;
+      maxObservedDateMs?: number | null;
     }
 
     const pending = new Map<
@@ -791,6 +811,8 @@ export async function runPooledCustomerMapping(params: {
               packedBuf: res.packedBuf,
               dialDatesBuf: res.dialDatesBuf,
               talkingDatesBuf: res.talkingDatesBuf,
+              minObservedDateMs: res.minObservedDateMs,
+              maxObservedDateMs: res.maxObservedDateMs,
             },
             transferList
           );

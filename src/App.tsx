@@ -34,6 +34,7 @@ import {
   CombinedErrorRow,
   CombinerFileItem,
   CombinerPreviewRow,
+  CustomerMappingRecentRangeConfig,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
   DatasetMeta,
@@ -59,8 +60,10 @@ import type {
 import { purgeLegacyStoredData } from './utils/orderedCustomerStorage';
 import type { SingleErrorPreviewRow } from './components/ErrorRowsPreviewModal';
 import {
+  computeDateRangeForSelectedFiles,
   formatBytes,
   formatDuration,
+  getDefaultLastNFileIds,
   getUniqueExportName,
   normalizeHeaderKey,
 } from './utils/formatters';
@@ -213,6 +216,15 @@ export default function App() {
   const [singleErrorPreviewRows, setSingleErrorPreviewRows] = useState<SingleErrorPreviewRow[]>([]);
   const [showSingleErrorPreviewModal, setShowSingleErrorPreviewModal] = useState(false);
   const singleErrorScanIdRef = useRef(0);
+  const [isFixingSingleErrors, setIsFixingSingleErrors] = useState(false);
+  const [singleFixProgress, setSingleFixProgress] = useState<{
+    rowsScanned: number;
+    fixedCellsCount: number;
+    percent: number;
+  } | null>(null);
+  const skipNextSingleScanRef = useRef(false);
+  const pageStateRef = useRef({ page, pageSize, searchQuery, errorsOnly });
+  pageStateRef.current = { page, pageSize, searchQuery, errorsOnly };
 
   // Combined Organized File tab state
   const [combinerFiles, setCombinerFiles] = useState<CombinerFileItem[]>([]);
@@ -352,6 +364,22 @@ export default function App() {
   allCityColdFixedRef.current = allCityColdFixed;
   const referenceFilesRef = useRef(referenceFiles);
   referenceFilesRef.current = referenceFiles;
+
+  // Track which tab uploaded each reference file so Combiner refs never leak into Organizer
+  const [referenceScopes, setReferenceScopes] = useState<
+    Record<ReferenceFileRole, { combiner: boolean; organizer: boolean }>
+  >({
+    ordered: { combiner: false, organizer: false },
+    mainCohort: { combiner: false, organizer: false },
+    allCityCold: { combiner: false, organizer: false },
+  });
+  const referenceScopesRef = useRef(referenceScopes);
+  referenceScopesRef.current = referenceScopes;
+
+  // Selected files for the dynamic 3 date-range summary columns (defaults to last 3 files by date)
+  const [recentRangeFileIds, setRecentRangeFileIds] = useState<string[]>([]);
+  const recentRangeFileIdsRef = useRef(recentRangeFileIds);
+  recentRangeFileIdsRef.current = recentRangeFileIds;
 
   const [uniqueLeadStatuses, setUniqueLeadStatuses] = useState<UniqueLeadStatusItem[]>([]);
   const [customLeadStatusMap, setCustomLeadStatusMap] = useState<LeadStatusMapping>({});
@@ -652,6 +680,79 @@ export default function App() {
             setSingleErrorRowsScanned(msg.rowsScanned ?? 0);
             setSingleErrorScanPct(100);
             setSingleErrorPreviewRows(Array.isArray(msg.previewRows) ? msg.previewRows : []);
+          }
+          break;
+        }
+        case 'SINGLE_FIX_PROGRESS': {
+          setIsFixingSingleErrors(true);
+          setSingleFixProgress({
+            rowsScanned: msg.rowsScanned ?? 0,
+            fixedCellsCount: msg.fixedCellsCount ?? 0,
+            percent: msg.percent ?? 0,
+          });
+          break;
+        }
+        case 'SINGLE_FIX_DONE': {
+          const patch = Array.isArray(msg.overridesPatch)
+            ? (msg.overridesPatch as Array<[number, number, string]>)
+            : [];
+          const nextOverrides: RowOverrideMap = { ...singleOverridesRef.current };
+          for (let i = 0; i < patch.length; i++) {
+            const [rowIndex, colIndex, value] = patch[i];
+            const key = String(rowIndex);
+            nextOverrides[key] = nextOverrides[key]
+              ? { ...nextOverrides[key], [colIndex]: value }
+              : { [colIndex]: value };
+          }
+          singleOverridesRef.current = nextOverrides;
+          skipNextSingleScanRef.current = true;
+          singleErrorScanIdRef.current++;
+          setSingleOverrides(nextOverrides);
+          setIsFixingSingleErrors(false);
+          setSingleFixProgress(null);
+          setIsScanningSingleErrors(false);
+          setHasScannedSingleErrors(true);
+          const remaining = msg.remainingErrorRowCount ?? 0;
+          const fixedCells = msg.fixedCellsCount ?? 0;
+          const fixedRows = msg.fixedRowsCount ?? 0;
+          setSingleErrorRowCount(remaining);
+          setSingleErrorRowsScanned(msg.remainingRowsScanned ?? 0);
+          setSingleErrorScanPct(100);
+          setSingleErrorPreviewRows(
+            Array.isArray(msg.remainingPreviewRows) ? msg.remainingPreviewRows : []
+          );
+          if (customerMappingSourceRef.current === 'organizer') {
+            setCustomerMappingStale(true);
+          }
+          // Refresh active table page immediately with fixed values
+          const ps = pageStateRef.current;
+          const pageReqId = ++pageReqIdRef.current;
+          worker.postMessage({
+            type: 'GET_PAGE',
+            requestId: pageReqId,
+            start: (ps.page - 1) * ps.pageSize,
+            count: ps.pageSize,
+            search: ps.searchQuery,
+            errorsOnly: ps.errorsOnly,
+            columns: columnsRef.current,
+            globalStrategy: globalErrorRef.current,
+            overrides: nextOverrides,
+            wrapupMap: singleWrapupMapRef.current,
+          });
+          if (fixedCells > 0 && remaining === 0) {
+            showToast(
+              `Fixed ${fixedCells.toLocaleString()} cell${fixedCells === 1 ? '' : 's'} across ${fixedRows.toLocaleString()} row${fixedRows === 1 ? '' : 's'} — 0 errors remaining.`
+            );
+          } else if (fixedCells > 0 && remaining > 0) {
+            showToast(
+              `Fixed ${fixedCells.toLocaleString()} cell${fixedCells === 1 ? '' : 's'} across ${fixedRows.toLocaleString()} row${fixedRows === 1 ? '' : 's'} — ${remaining.toLocaleString()} row${remaining === 1 ? '' : 's'} could not be auto-coerced.`
+            );
+          } else if (remaining === 0) {
+            showToast('0 errors remaining — all rows match the current column rules.');
+          } else {
+            showToast(
+              `${remaining.toLocaleString()} error row${remaining === 1 ? '' : 's'} could not be auto-coerced — check Error preview.`
+            );
           }
           break;
         }
@@ -998,7 +1099,7 @@ export default function App() {
           if (Array.isArray(msg.uniqueLeadStatuses)) {
             setUniqueLeadStatuses(msg.uniqueLeadStatuses);
           }
-          if (msg.stats) {
+          if (msg.stats && activeTabRef.current === customerMappingSourceRef.current) {
             setCustomerMappingStats(msg.stats);
             const qState = customerMappingQueryRef.current;
             const reqId = ++customerMappingPageReqIdRef.current;
@@ -1014,6 +1115,8 @@ export default function App() {
               sheetIndex: qState.sheetIndex ?? 0,
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
+          } else if (msg.stats) {
+            setCustomerMappingStale(true);
           }
           if (msg.refMeta) {
             const label =
@@ -1042,7 +1145,7 @@ export default function App() {
           if (Array.isArray(msg.uniqueLeadStatuses)) {
             setUniqueLeadStatuses(msg.uniqueLeadStatuses);
           }
-          if (msg.stats) {
+          if (msg.stats && activeTabRef.current === customerMappingSourceRef.current) {
             setCustomerMappingStats(msg.stats);
             const qState = customerMappingQueryRef.current;
             const reqId = ++customerMappingPageReqIdRef.current;
@@ -1058,6 +1161,8 @@ export default function App() {
               sheetIndex: qState.sheetIndex ?? 0,
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
+          } else if (msg.stats) {
+            setCustomerMappingStale(true);
           }
           break;
         }
@@ -1065,7 +1170,7 @@ export default function App() {
           if (Array.isArray(msg.uniqueLeadStatuses)) {
             setUniqueLeadStatuses(msg.uniqueLeadStatuses);
           }
-          if (msg.stats) {
+          if (msg.stats && activeTabRef.current === customerMappingSourceRef.current) {
             setCustomerMappingStats(msg.stats);
             const qState = customerMappingQueryRef.current;
             const reqId = ++customerMappingPageReqIdRef.current;
@@ -1081,6 +1186,8 @@ export default function App() {
               sheetIndex: qState.sheetIndex ?? 0,
               leadSourceFilter: qState.leadSourceFilter ?? 'all',
             });
+          } else if (msg.stats) {
+            setCustomerMappingStale(true);
           }
           break;
         }
@@ -1358,6 +1465,10 @@ export default function App() {
 
   // Background non-blocking error row count & preview scan for File Data Organizer
   useEffect(() => {
+    if (skipNextSingleScanRef.current) {
+      skipNextSingleScanRef.current = false;
+      return;
+    }
     if (!meta || meta.isCountingRows || columns.length === 0) return;
     const worker = workerRef.current;
     if (!worker) return;
@@ -1461,6 +1572,9 @@ export default function App() {
     setSingleErrorScanPct(0);
     setIsScanningSingleErrors(false);
     setHasScannedSingleErrors(false);
+    setIsFixingSingleErrors(false);
+    setSingleFixProgress(null);
+    skipNextSingleScanRef.current = false;
     setSingleErrorPreviewRows([]);
     setErrorsOnly(false);
     setSearchQuery('');
@@ -1678,6 +1792,12 @@ export default function App() {
   const handleLoadReferenceFile = useCallback(
     (role: ReferenceFileRole, file: File) => {
       const worker = ensureWorker();
+      const scope: 'combiner' | 'organizer' =
+        activeTabRef.current === 'organizer' ? 'organizer' : 'combiner';
+      setReferenceScopes((prev) => ({
+        ...prev,
+        [role]: { ...prev[role], [scope]: true },
+      }));
       setReferenceLoading((prev) => ({ ...prev, [role]: true }));
       setReferenceProgress((prev) => ({
         ...prev,
@@ -1706,6 +1826,14 @@ export default function App() {
   );
 
   const handleClearReferenceFile = useCallback((role: ReferenceFileRole) => {
+    const scope: 'combiner' | 'organizer' =
+      activeTabRef.current === 'organizer' ? 'organizer' : 'combiner';
+    const currentScope = referenceScopesRef.current[role];
+    const otherScopeActive = scope === 'organizer' ? currentScope.combiner : currentScope.organizer;
+    setReferenceScopes((prev) => ({
+      ...prev,
+      [role]: { ...prev[role], [scope]: false },
+    }));
     setReferenceErrors((prev) => ({ ...prev, [role]: null }));
     setExtraFolderPaths((prev) => {
       if (!(role in prev)) return prev;
@@ -1713,6 +1841,13 @@ export default function App() {
       delete next[role];
       return next;
     });
+    if (customerMappingSourceRef.current === scope) {
+      setCustomerMappingStale(true);
+    }
+    if (otherScopeActive) {
+      // Keep the worker lookup loaded for the other tab while detaching from this tab
+      return;
+    }
     if (role === 'ordered') setOrderedCustomerError(null);
     if (!workerRef.current) {
       setReferenceFiles((prev) => ({ ...prev, [role]: null }));
@@ -2971,12 +3106,53 @@ export default function App() {
     setCustomerMappingStale(true);
   }, []);
 
+  // Auto-select the last 3 combiner files by date whenever files change
+  const combinerFilesDateSig = useMemo(
+    () =>
+      combinerFiles
+        .map((f) => `${f.id}:${f.minDate ?? ''}:${f.maxDate ?? ''}:${f.minTimestamp ?? ''}:${f.maxTimestamp ?? ''}`)
+        .join('|'),
+    [combinerFiles]
+  );
+
+  useEffect(() => {
+    if (combinerFiles.length === 0) {
+      setRecentRangeFileIds([]);
+      return;
+    }
+    setRecentRangeFileIds((prev) => {
+      const validIds = new Set(combinerFiles.map((f) => f.id));
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      return getDefaultLastNFileIds(combinerFiles, 3);
+    });
+  }, [combinerFilesDateSig]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-default to last 3 files whenever a new file is added
+  const prevCombinerCountRef = useRef(0);
+  useEffect(() => {
+    if (combinerFiles.length > prevCombinerCountRef.current && combinerFiles.length > 0) {
+      setRecentRangeFileIds(getDefaultLastNFileIds(combinerFiles, 3));
+    }
+    prevCombinerCountRef.current = combinerFiles.length;
+  }, [combinerFiles]);
+
+  const organizerReferenceFiles = useMemo<ReferenceFilesMetaMap>(
+    () => ({
+      ordered: referenceScopes.ordered.organizer ? referenceFiles.ordered : null,
+      mainCohort: referenceScopes.mainCohort.organizer ? referenceFiles.mainCohort : null,
+      allCityCold: referenceScopes.allCityCold.organizer ? referenceFiles.allCityCold : null,
+    }),
+    [referenceFiles, referenceScopes]
+  );
+
   const handleBuildCustomerMappingForFiles = useCallback(
     (
       targetFiles: CombinerFileItem[],
       source: 'combiner' | 'organizer',
       overridesMap: RowOverrideMap,
-      useRules: boolean
+      useRules: boolean,
+      rangeFileIdsOverride?: string[]
     ) => {
       if (targetFiles.length === 0) return;
       const worker = ensureWorker();
@@ -2997,6 +3173,33 @@ export default function App() {
         startedAt,
       });
 
+      const scopes = referenceScopesRef.current;
+      const allowedRefRoles: ReferenceFileRole[] = [];
+      if (scopes.ordered[source]) allowedRefRoles.push('ordered');
+      if (scopes.mainCohort[source]) allowedRefRoles.push('mainCohort');
+      if (scopes.allCityCold[source]) allowedRefRoles.push('allCityCold');
+
+      let recentRangeConfig: CustomerMappingRecentRangeConfig | null = null;
+      if (source === 'combiner' && targetFiles.length > 0) {
+        const chosenIds =
+          rangeFileIdsOverride && rangeFileIdsOverride.length > 0
+            ? rangeFileIdsOverride
+            : recentRangeFileIdsRef.current.length > 0
+              ? recentRangeFileIdsRef.current
+              : getDefaultLastNFileIds(targetFiles, 3);
+        const computed = computeDateRangeForSelectedFiles(targetFiles, chosenIds);
+        if (computed.fileIndices.length > 0) {
+          recentRangeConfig = {
+            fileIndices: computed.fileIndices,
+            fileIds: computed.selectedIds,
+            fileNames: computed.fileNames,
+            minDateMs: computed.minMs,
+            maxDateMs: computed.maxMs,
+            label: computed.label,
+          };
+        }
+      }
+
       void loadCombinerPool().then(({ runPooledCustomerMapping }) => {
         if (workerRef.current !== worker) return;
         return runPooledCustomerMapping({
@@ -3004,6 +3207,8 @@ export default function App() {
           applyRules: useRules,
           overrides: overridesMap,
           wrapupMap: combinerWrapupMap,
+          recentRangeConfig,
+          allowedRefRoles,
           primaryWorker: worker,
           onProgress: (prog) => setCustomerMappingProgress({ ...prog, startedAt }),
           onError: (message) => {
@@ -3026,6 +3231,37 @@ export default function App() {
       combinerApplyRules
     );
   }, [combinerFiles, combinerOverrides, combinerApplyRules, handleBuildCustomerMappingForFiles]);
+
+  const handleRebuildCustomerMappingWithRange = useCallback(
+    (fileIds: string[]) => {
+      setRecentRangeFileIds(fileIds);
+      handleBuildCustomerMappingForFiles(
+        combinerFiles,
+        'combiner',
+        combinerOverrides,
+        combinerApplyRules,
+        fileIds
+      );
+    },
+    [combinerFiles, combinerOverrides, combinerApplyRules, handleBuildCustomerMappingForFiles]
+  );
+
+  const handleFixAllSingleErrors = useCallback(() => {
+    if (!meta || isFixingSingleErrors) return;
+    const worker = ensureWorker();
+    setIsFixingSingleErrors(true);
+    setSingleFixProgress({
+      rowsScanned: 0,
+      fixedCellsCount: 0,
+      percent: 2,
+    });
+    worker.postMessage({
+      type: 'FIX_SINGLE_ERRORS',
+      columns: columnsRef.current,
+      globalStrategy: globalErrorRef.current,
+      overrides: singleOverridesRef.current,
+    });
+  }, [meta, isFixingSingleErrors, ensureWorker]);
 
   const organizerSourceItems = useMemo<CombinerFileItem[]>(() => {
     const file = singleFileRef.current;
@@ -3343,6 +3579,9 @@ export default function App() {
             isExportingCustomerMapping={isExportingCustomerMapping}
             customerMappingExportProgress={customerMappingExportProgress}
             onBuildCustomerMapping={handleBuildCustomerMapping}
+            recentRangeFileIds={recentRangeFileIds}
+            onChangeRecentRangeFileIds={setRecentRangeFileIds}
+            onRebuildCustomerMappingWithRange={handleRebuildCustomerMappingWithRange}
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
             orderedCustomerRef={orderedCustomerRef}
@@ -3432,6 +3671,9 @@ export default function App() {
             singleErrorScanPct={singleErrorScanPct}
             isScanningSingleErrors={isScanningSingleErrors}
             hasScannedSingleErrors={hasScannedSingleErrors}
+            isFixingSingleErrors={isFixingSingleErrors}
+            singleFixProgress={singleFixProgress}
+            onFixAllSingleErrors={handleFixAllSingleErrors}
             isExporting={isExporting}
             lastExportInfo={lastOrganizerExport}
             hasSourceFile={organizerSourceItems.length > 0}
@@ -3471,7 +3713,7 @@ export default function App() {
             onExportXlsx={() => handleDirectExport('xlsx')}
             onOpenExportModal={handleOpenExportModal}
             onReset={handleReset}
-            referenceFiles={referenceFiles}
+            referenceFiles={organizerReferenceFiles}
             referenceLoading={referenceLoading}
             referenceProgress={referenceProgress}
             referenceErrors={referenceErrors}
@@ -3548,6 +3790,8 @@ export default function App() {
                   setErrorsOnly(true);
                   setPage(1);
                 }}
+                isFixing={isFixingSingleErrors}
+                onFixAllErrors={handleFixAllSingleErrors}
                 onClose={() => setShowSingleErrorPreviewModal(false)}
               />
             )}

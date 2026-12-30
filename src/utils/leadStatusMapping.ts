@@ -29,6 +29,7 @@ export function isNullLikeValue(raw: string | number | null | undefined): boolea
 }
 
 export type BaseAnswerRatioTier =
+  | 'Super Ultra Active'
   | 'Ultra Active'
   | 'High Connected'
   | 'Steady Connected'
@@ -66,7 +67,9 @@ export function computeBaseAnswerRatioTier(
   }
   const safeAns = Math.max(0, ans);
   const scaled = safeAns * 100;
-  if (scaled >= 80 * dialed) return 'Ultra Active';
+  if (scaled >= 80 * dialed) {
+    return dialed > 20 ? 'Super Ultra Active' : 'Ultra Active';
+  }
   if (scaled >= 60 * dialed) return 'High Connected';
   if (scaled >= 40 * dialed) return 'Steady Connected';
   if (scaled >= 20 * dialed) return 'Low Connected';

@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  CUSTOMER_MAPPING_HEADERS,
+  buildCustomerMappingHeaders,
   type CustomerMappingRow,
   type CustomerMappingSummaryStats,
   type ExportFormat,
@@ -149,6 +149,11 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
 
   const totalCmPages = Math.max(1, Math.ceil(customerMappingTotalFiltered / cmPageSize));
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
+  const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
+  const tableHeaders = useMemo(
+    () => buildCustomerMappingHeaders(recentRangeLabel),
+    [recentRangeLabel]
+  );
   const cmHasFilter = cmLeadSourceFilter !== 'all' || cmDebouncedSearch.trim() !== '';
   const cmEffectiveExportCount = cmHasFilter ? customerMappingTotalFiltered : cmTotalCustomers;
   const cmSheetCount = customerMappingStats
@@ -263,6 +268,16 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               );
             })}
           </div>
+
+          {recentRangeLabel && (
+            <span
+              title="Dynamic date range for the 3 summary columns after Ans_Ratio"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-1 text-[11px] font-semibold text-[#14532d] whitespace-nowrap"
+            >
+              <span>Range:</span>
+              <span className="font-mono tabular-nums">{recentRangeLabel}</span>
+            </span>
+          )}
         </div>
 
         {/* Matching Row Count & Pagination Controls */}
@@ -415,7 +430,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                 <th className="sticky left-0 z-30 w-14 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-numeric font-semibold text-right">
                   #
                 </th>
-                {CUSTOMER_MAPPING_HEADERS.map((header) => {
+                {tableHeaders.map((header) => {
                   const sortKeyMap: Partial<Record<string, CustomerMappingSortField>> = {
                     MSISDN: 'msisdn',
                     Dialed: 'dialed',
@@ -431,6 +446,11 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     Final_DND_Status: 'finalDndStatus',
                     Final_Lead_Mapping: 'finalLeadMapping',
                   };
+                  if (recentRangeLabel) {
+                    sortKeyMap[`${recentRangeLabel} Dial`] = 'recentDial';
+                    sortKeyMap[`${recentRangeLabel} Answer`] = 'recentAns';
+                    sortKeyMap[`${recentRangeLabel} Answer Ratio`] = 'recentAnsRatio';
+                  }
                   const sortField = sortKeyMap[header];
                   const isStickyMsisdn = header === 'MSISDN';
                   const isNumeric =
@@ -544,6 +564,24 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     >
                       {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                     </td>
+                    {recentRangeLabel && (
+                      <>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
+                          {(row.recentDial ?? 0).toLocaleString()}
+                        </td>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
+                          {(row.recentAns ?? 0).toLocaleString()}
+                        </td>
+                        <td
+                          title={(row.recentAnsRatio ?? 0).toFixed(6)}
+                          className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
+                        >
+                          {(row.recentAnsRatio ?? 0) === 0
+                            ? '0%'
+                            : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
+                        </td>
+                      </>
+                    )}
                     <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                       {row.lastTalkingDate}
                     </td>
@@ -561,17 +599,19 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                           : 'No calls dialed (denominator 0)'
                       }
                       className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[11px] font-semibold whitespace-nowrap ${
-                        row.category.startsWith('Ultra Active')
-                          ? 'bg-[#f0fdf4] text-[#15803d]'
-                          : row.category.startsWith('High Connected')
-                            ? 'bg-[#ecfdf5] text-[#047857]'
-                            : row.category.startsWith('Steady Connected')
-                              ? 'bg-[#f0f9ff] text-[#0369a1]'
-                              : row.category.startsWith('Low Connected')
-                                ? 'bg-[#fffbeb] text-[#b45309]'
-                                : row.category.startsWith('Poor Connected')
-                                  ? 'bg-[#fef2f2] text-[#b91c1c]'
-                                  : 'text-[#94a3b8]'
+                        row.category.startsWith('Super Ultra Active')
+                          ? 'bg-[#dcfce7] text-[#14532d]'
+                          : row.category.startsWith('Ultra Active')
+                            ? 'bg-[#f0fdf4] text-[#15803d]'
+                            : row.category.startsWith('High Connected')
+                              ? 'bg-[#ecfdf5] text-[#047857]'
+                              : row.category.startsWith('Steady Connected')
+                                ? 'bg-[#f0f9ff] text-[#0369a1]'
+                                : row.category.startsWith('Low Connected')
+                                  ? 'bg-[#fffbeb] text-[#b45309]'
+                                  : row.category.startsWith('Poor Connected')
+                                    ? 'bg-[#fef2f2] text-[#b91c1c]'
+                                    : 'text-[#94a3b8]'
                       }`}
                     >
                       <span>{row.category || 'No Answer'}</span>

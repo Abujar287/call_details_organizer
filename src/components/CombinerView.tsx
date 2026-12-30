@@ -32,7 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  CUSTOMER_MAPPING_HEADERS,
+  buildCustomerMappingHeaders,
   ColumnConfig,
   CombinedAutoFixOptions,
   CombinedErrorRow,
@@ -67,8 +67,10 @@ import {
   extractDateOnly,
 } from '../utils/typeEngine';
 import {
+  computeDateRangeForSelectedFiles,
   formatBytes,
   formatDuration,
+  getDefaultLastNFileIds,
   normalizeHeaderKey,
 } from '../utils/formatters';
 
@@ -145,6 +147,9 @@ export type CustomerMappingSortField =
   | 'dialed'
   | 'ans'
   | 'ansRatio'
+  | 'recentDial'
+  | 'recentAns'
+  | 'recentAnsRatio'
   | 'lastTalkingDate'
   | 'foundMonthCount'
   | 'category'
@@ -247,6 +252,9 @@ interface CombinerViewProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
+  recentRangeFileIds?: string[];
+  onChangeRecentRangeFileIds?: (ids: string[]) => void;
+  onRebuildCustomerMappingWithRange?: (fileIds: string[]) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -628,6 +636,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
+  recentRangeFileIds,
+  onChangeRecentRangeFileIds,
+  onRebuildCustomerMappingWithRange,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   orderedCustomerRef = null,
@@ -1263,6 +1274,30 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
+  const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
+  const cmTableHeaders = useMemo(
+    () => buildCustomerMappingHeaders(recentRangeLabel),
+    [recentRangeLabel]
+  );
+  const effectiveRangeFileIds = useMemo(() => {
+    if (recentRangeFileIds && recentRangeFileIds.length > 0) {
+      const valid = new Set(files.map((f) => f.id));
+      const filtered = recentRangeFileIds.filter((id) => valid.has(id));
+      if (filtered.length > 0) return filtered;
+    }
+    return getDefaultLastNFileIds(files, 3);
+  }, [recentRangeFileIds, files]);
+  const selectedRangeSummary = useMemo(
+    () => computeDateRangeForSelectedFiles(files, effectiveRangeFileIds),
+    [files, effectiveRangeFileIds]
+  );
+  const isRangeDirty = useMemo(() => {
+    if (!customerMappingStats) return false;
+    const builtIds = customerMappingStats.recentRangeFileIds ?? [];
+    if (builtIds.length !== effectiveRangeFileIds.length) return true;
+    const setA = new Set(builtIds);
+    return effectiveRangeFileIds.some((id) => !setA.has(id));
+  }, [customerMappingStats, effectiveRangeFileIds]);
   const cmHasFilter =
     cmLeadSourceFilter !== 'all' ||
     cmDebouncedSearch.trim() !== '';
@@ -2911,6 +2946,72 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
+            {files.length > 0 && onChangeRecentRangeFileIds && (
+              <div className="w-full flex flex-wrap items-center justify-between gap-2 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                  <span className="font-semibold text-[#334155] whitespace-nowrap">
+                    Date-Range Columns:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeRecentRangeFileIds(getDefaultLastNFileIds(files, 3))}
+                    className="px-2 py-0.5 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[11px] font-semibold text-[#15803d] cursor-pointer whitespace-nowrap"
+                    title="Auto-select the latest 3 files by date"
+                  >
+                    Last 3
+                  </button>
+                  {files.map((f) => {
+                    const selected = effectiveRangeFileIds.includes(f.id);
+                    const shortName = f.file.name.replace(/\.(xlsx|xls|csv)$/i, '');
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          const exists = effectiveRangeFileIds.includes(f.id);
+                          const next = exists
+                            ? effectiveRangeFileIds.filter((id) => id !== f.id)
+                            : [...effectiveRangeFileIds, f.id];
+                          if (next.length > 0) onChangeRecentRangeFileIds(next);
+                        }}
+                        title={f.file.name}
+                        className={`px-2 py-0.5 rounded border text-[11px] font-medium transition-colors cursor-pointer max-w-[170px] truncate ${
+                          selected
+                            ? 'border-[#15803d] bg-[#dcfce7] text-[#14532d]'
+                            : 'border-[#cbd5e1] bg-white text-[#64748b] hover:bg-[#f1f5f9]'
+                        }`}
+                      >
+                        {shortName}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {(selectedRangeSummary?.label || recentRangeLabel) && (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
+                      {selectedRangeSummary?.label || recentRangeLabel}
+                    </span>
+                  )}
+                  {isRangeDirty && onRebuildCustomerMappingWithRange && (
+                    <button
+                      type="button"
+                      disabled={isBuildingCustomerMapping}
+                      onClick={() => {
+                        setCmPage(1);
+                        onRebuildCustomerMappingWithRange(effectiveRangeFileIds);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[#15803d] hover:bg-[#166534] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Apply Range
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {isBuildingCustomerMapping && customerMappingProgress && (
               <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
@@ -2974,7 +3075,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       <th className="sticky left-0 z-30 w-14 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-numeric font-semibold text-right">
                         #
                       </th>
-                      {CUSTOMER_MAPPING_HEADERS.map((header) => {
+                      {cmTableHeaders.map((header) => {
                         const sortKeyMap: Partial<Record<string, CustomerMappingSortField>> = {
                           MSISDN: 'msisdn',
                           Dialed: 'dialed',
@@ -2990,6 +3091,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           Final_DND_Status: 'finalDndStatus',
                           Final_Lead_Mapping: 'finalLeadMapping',
                         };
+                        if (recentRangeLabel) {
+                          sortKeyMap[`${recentRangeLabel} Dial`] = 'recentDial';
+                          sortKeyMap[`${recentRangeLabel} Answer`] = 'recentAns';
+                          sortKeyMap[`${recentRangeLabel} Answer Ratio`] = 'recentAnsRatio';
+                        }
                         const sortField = sortKeyMap[header];
                         const isStickyMsisdn = header === 'MSISDN';
                         const isNumeric =
@@ -3103,6 +3209,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           >
                             {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                           </td>
+                          {recentRangeLabel && (
+                            <>
+                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
+                                {(row.recentDial ?? 0).toLocaleString()}
+                              </td>
+                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
+                                {(row.recentAns ?? 0).toLocaleString()}
+                              </td>
+                              <td
+                                title={(row.recentAnsRatio ?? 0).toFixed(6)}
+                                className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
+                              >
+                                {(row.recentAnsRatio ?? 0) === 0
+                                  ? '0%'
+                                  : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
+                              </td>
+                            </>
+                          )}
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                             {row.lastTalkingDate}
                           </td>
@@ -3120,17 +3244,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 : 'No calls dialed (denominator 0)'
                             }
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[11px] font-semibold whitespace-nowrap ${
-                              row.category.startsWith('Ultra Active')
-                                ? 'bg-[#f0fdf4] text-[#15803d]'
-                                : row.category.startsWith('High Connected')
-                                  ? 'bg-[#ecfdf5] text-[#047857]'
-                                  : row.category.startsWith('Steady Connected')
-                                    ? 'bg-[#f0f9ff] text-[#0369a1]'
-                                    : row.category.startsWith('Low Connected')
-                                      ? 'bg-[#fffbeb] text-[#b45309]'
-                                      : row.category.startsWith('Poor Connected')
-                                        ? 'bg-[#fef2f2] text-[#b91c1c]'
-                                        : 'text-[#94a3b8]'
+                              row.category.startsWith('Super Ultra Active')
+                                ? 'bg-[#dcfce7] text-[#14532d]'
+                                : row.category.startsWith('Ultra Active')
+                                  ? 'bg-[#f0fdf4] text-[#15803d]'
+                                  : row.category.startsWith('High Connected')
+                                    ? 'bg-[#ecfdf5] text-[#047857]'
+                                    : row.category.startsWith('Steady Connected')
+                                      ? 'bg-[#f0f9ff] text-[#0369a1]'
+                                      : row.category.startsWith('Low Connected')
+                                        ? 'bg-[#fffbeb] text-[#b45309]'
+                                        : row.category.startsWith('Poor Connected')
+                                          ? 'bg-[#fef2f2] text-[#b91c1c]'
+                                          : 'text-[#94a3b8]'
                             }`}
                           >
                             <span>{row.category || 'No Answer'}</span>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronRight, Search, Tag, X } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Loader2, Search, Tag, Wrench, X } from 'lucide-react';
 import {
   CellConversionResult,
   ColumnConfig,
@@ -48,6 +48,11 @@ interface PreviewTableProps {
   onChangeSearch: (q: string) => void;
   onToggleErrorsOnly: () => void;
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;
+  errorRowCount?: number;
+  hasScannedErrors?: boolean;
+  isScanningErrors?: boolean;
+  isFixingErrors?: boolean;
+  onFixAllErrors?: () => void;
 }
 
 interface HoveredErrorTooltip {
@@ -84,6 +89,11 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
   onChangeSearch,
   onToggleErrorsOnly,
   onChangeGlobalErrorHandling,
+  errorRowCount = 0,
+  hasScannedErrors = false,
+  isScanningErrors = false,
+  isFixingErrors = false,
+  onFixAllErrors,
 }) => {
   const [tooltip, setTooltip] = useState<HoveredErrorTooltip | null>(null);
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
@@ -261,6 +271,33 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
               {wrapupMappedCount > 0 && (
                 <span className="font-mono text-[11px]">({wrapupMappedCount})</span>
               )}
+            </button>
+          )}
+
+          {onFixAllErrors && (
+            <button
+              type="button"
+              disabled={isFixingErrors || isScanningErrors}
+              onClick={onFixAllErrors}
+              title={
+                errorRowCount > 0
+                  ? `Automatically coerce and fix ${errorRowCount.toLocaleString()} error row${errorRowCount === 1 ? '' : 's'} using column rules`
+                  : hasScannedErrors
+                    ? 'Re-check and fix any coercible errors using column rules'
+                    : 'Scan and fix errors using column rules'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                errorRowCount > 0
+                  ? 'border-[#15803d] bg-[#15803d] text-white hover:bg-[#166534]'
+                  : 'border-[#cbd5e1] bg-[#f8fafc] text-[#334155] hover:bg-[#f1f5f9]'
+              }`}
+            >
+              {isFixingErrors ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Wrench className="h-3.5 w-3.5" />
+              )}
+              <span>{isFixingErrors ? 'Fixing Errors…' : 'Fix All Errors'}</span>
             </button>
           )}
 

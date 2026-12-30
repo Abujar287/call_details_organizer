@@ -15,6 +15,7 @@ import {
   Trash2,
   Upload,
   Users,
+  Wrench,
 } from 'lucide-react';
 import type {
   ColumnConfig,
@@ -93,6 +94,13 @@ export interface OrganizerWorkspaceProps {
   singleErrorScanPct: number;
   isScanningSingleErrors: boolean;
   hasScannedSingleErrors: boolean;
+  isFixingSingleErrors?: boolean;
+  singleFixProgress?: {
+    rowsScanned: number;
+    fixedCellsCount: number;
+    percent: number;
+  } | null;
+  onFixAllSingleErrors?: () => void;
   isExporting: boolean;
   lastExportInfo: OrganizerExportBannerInfo | null;
   hasSourceFile: boolean;
@@ -229,6 +237,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   singleErrorScanPct,
   isScanningSingleErrors,
   hasScannedSingleErrors,
+  isFixingSingleErrors = false,
+  singleFixProgress = null,
+  onFixAllSingleErrors,
   isExporting,
   lastExportInfo,
   hasSourceFile,
@@ -343,6 +354,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
       onChangeSearch={onChangeSearch}
       onToggleErrorsOnly={onToggleErrorsOnly}
       onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
+      errorRowCount={singleErrorRowCount}
+      hasScannedErrors={hasScannedSingleErrors}
+      isScanningErrors={isScanningSingleErrors}
+      isFixingErrors={isFixingSingleErrors}
+      onFixAllErrors={onFixAllSingleErrors}
     />
   );
 
@@ -414,6 +430,25 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             <Eye className="h-3 w-3" />
             Error preview
           </button>
+          {onFixAllSingleErrors && (
+            <button
+              type="button"
+              disabled={isFixingSingleErrors || isScanningSingleErrors}
+              onClick={onFixAllSingleErrors}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                singleErrorRowCount > 0
+                  ? 'border-[#15803d] bg-[#15803d] text-white hover:bg-[#166534]'
+                  : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+              }`}
+            >
+              {isFixingSingleErrors ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Wrench className="h-3 w-3" />
+              )}
+              {isFixingSingleErrors ? 'Fixing Errors…' : 'Fix All Errors'}
+            </button>
+          )}
           {isFilePreview && (
             <button
               type="button"
@@ -463,6 +498,28 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           </button>
         </div>
       </div>
+
+      {isFixingSingleErrors && singleFixProgress && (
+        <div className="w-full px-5 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#14532d]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+              Fixing errors using configured column rules…
+            </span>
+            <span className="font-numeric tabular-nums text-[#065f46]">
+              {singleFixProgress.rowsScanned.toLocaleString()} rows scanned ·{' '}
+              {singleFixProgress.fixedCellsCount.toLocaleString()} cells fixed ·{' '}
+              <strong>{singleFixProgress.percent}%</strong>
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+            <div
+              className="h-full bg-[#15803d] transition-all duration-150"
+              style={{ width: `${Math.max(4, singleFixProgress.percent)}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {lastExportInfo && (
         <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#bbf7d0] bg-[#ecfdf5] text-xs text-[#065f46] shrink-0">
@@ -1002,6 +1059,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         ) : (
           /* COMBINED SUMMARY TAB */
           <CombinedSummaryPanel
+            variant="organizer"
             fileCount={1}
             totalRows={meta.rowCount}
             totalErrors={singleErrorRowCount}
