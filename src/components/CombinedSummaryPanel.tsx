@@ -89,7 +89,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   const recentDialCount = recentTotalDialed || customerMappingStats?.recentTotalDialed || 0;
   const recentAnsCount = recentTotalAnswered || customerMappingStats?.recentTotalAnswered || 0;
   const recentAnsRatioPct =
-    recentDialCount > 0 ? `${((recentAnsCount / recentDialCount) * 100).toFixed(2)}%` : '0%';
+    recentDialCount > 0 && recentAnsCount > 0
+      ? `${((recentAnsCount / recentDialCount) * 100).toFixed(2)}%`
+      : '';
   const sum = customerMappingStats?.summary;
   const neverCallAgain = sum?.neverCallAgain ?? 0;
   const outOfArea = sum?.outOfArea ?? 0;
@@ -423,9 +425,11 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                         <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
                           Answer Required: {recentAnsCount.toLocaleString()}
                         </span>
-                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums text-[#1d4ed8]">
-                          Answer Ratio Required: {recentAnsRatioPct}
-                        </span>
+                        {recentAnsRatioPct && (
+                          <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums text-[#1d4ed8]">
+                            Answer Ratio Required: {recentAnsRatioPct}
+                          </span>
+                        )}
                       </div>
                     </div>
 

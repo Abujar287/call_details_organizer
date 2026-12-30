@@ -152,8 +152,28 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     setCmPageJumpInput(String(cmPage));
   }, [cmPage]);
 
+  const lastStatsRef = React.useRef<CustomerMappingSummaryStats | null>(null);
+  const lastQueryKeyRef = React.useRef<string>('');
+  const cmQueryKey = `${cmPage}:${cmPageSize}:${cmDebouncedSearch}:${cmSortBy}:${cmSortDir}:${cmLeadSourceFilter}`;
+
   useEffect(() => {
-    if (!customerMappingStats) return;
+    if (lastStatsRef.current !== customerMappingStats) {
+      lastStatsRef.current = customerMappingStats;
+      lastQueryKeyRef.current = '';
+    }
+  }, [customerMappingStats]);
+
+  useEffect(() => {
+    if (!customerMappingStats || isBuildingCustomerMapping) return;
+    if (
+      customerMappingRows.length > 0 &&
+      (lastQueryKeyRef.current === cmQueryKey ||
+        (lastQueryKeyRef.current === '' && !isLoadingCustomerMappingPage))
+    ) {
+      lastQueryKeyRef.current = cmQueryKey;
+      return;
+    }
+    lastQueryKeyRef.current = cmQueryKey;
     onRequestCustomerMappingPage({
       start: (cmPage - 1) * cmPageSize,
       count: cmPageSize,
@@ -164,6 +184,10 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     });
   }, [
     customerMappingStats,
+    isBuildingCustomerMapping,
+    isLoadingCustomerMappingPage,
+    cmQueryKey,
+    customerMappingRows.length,
     cmPage,
     cmPageSize,
     cmDebouncedSearch,
@@ -565,10 +589,12 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       {row.timePeriod}
                     </td>
                     <td
-                      title={row.ansRatio.toFixed(6)}
+                      title={row.dialed > 0 && row.ans > 0 && row.ansRatio > 0 ? row.ansRatio.toFixed(6) : ''}
                       className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right font-semibold text-[#0f172a]"
                     >
-                      {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
+                      {row.dialed > 0 && row.ans > 0 && row.ansRatio > 0
+                        ? `${(row.ansRatio * 100).toFixed(2)}%`
+                        : ''}
                     </td>
                     <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                       {row.lastTalkingDate}
@@ -637,20 +663,28 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       {row.disconnectedCall > 0 ? row.disconnectedCall.toLocaleString() : ''}
                     </td>
                     <td
-                      title={row.notRequiredNowRatio.toFixed(6)}
+                      title={
+                        row.ans > 0 && row.notRequiredNowRatio > 0
+                          ? row.notRequiredNowRatio.toFixed(6)
+                          : ''
+                      }
                       className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                     >
-                      {row.notRequiredNowRatio === 0
-                        ? '0%'
-                        : `${(row.notRequiredNowRatio * 100).toFixed(2)}%`}
+                      {row.ans > 0 && row.notRequiredNowRatio > 0
+                        ? `${(row.notRequiredNowRatio * 100).toFixed(2)}%`
+                        : ''}
                     </td>
                     <td
-                      title={row.disconnectedCallRatio.toFixed(6)}
+                      title={
+                        row.ans > 0 && row.disconnectedCallRatio > 0
+                          ? row.disconnectedCallRatio.toFixed(6)
+                          : ''
+                      }
                       className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                     >
-                      {row.disconnectedCallRatio === 0
-                        ? '0%'
-                        : `${(row.disconnectedCallRatio * 100).toFixed(2)}%`}
+                      {row.ans > 0 && row.disconnectedCallRatio > 0
+                        ? `${(row.disconnectedCallRatio * 100).toFixed(2)}%`
+                        : ''}
                     </td>
                     <td
                       className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap ${

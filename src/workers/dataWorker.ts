@@ -28,7 +28,12 @@ import {
   type UniqueWrapupItem,
   type WrapupMapping,
 } from '../types/schema';
-import { escapeCsvCell, formatShortDateRangeLabel, parseDurationToSeconds } from '../utils/formatters';
+import {
+  escapeCsvCell,
+  formatShortDateRangeLabel,
+  formatTalkTimeSeconds,
+  parseDurationToSeconds,
+} from '../utils/formatters';
 import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
@@ -5324,7 +5329,7 @@ async function getCombinerPreviewPage(params: {
 
           byteOffset += scanEnd;
           const now = performance.now();
-          if (now - lastEmit > 140) {
+          if (now - lastEmit > 85) {
             const pct = 8 + Math.round(((completedPlanBytes + byteOffset) / totalPlanBytes) * 56);
             self.postMessage({
               type: 'COMBINER_PREVIEW_PROGRESS',
@@ -5892,11 +5897,96 @@ let customerMappingCache: CustomerMappingStore | null = null;
 let activeCustomerPageReqId = 0;
 let streamingCustomerBuckets: MutableCustomerBuckets | null = null;
 let pendingRecentRangeConfig: CustomerMappingRecentRangeConfig | null = null;
-let streamingDuplicateState: { seen: Set<bigint>; duplicateRows: number } | null = null;
+interface Hash64Shard {
+  keysHi: Uint32Array;
+  keysLo: Uint32Array;
+  mask: number;
+  size: number;
+  growAt: number;
+}
+
+/**
+ * Zero-BigInt open-addressed 64-bit hash set backed by flat Uint32Array shards.
+ * Avoids V8's 16,777,216-entry Set limit and eliminates boxed BigInt GC overhead
+ * across 50-60 files x ~800K rows (~48M rows).
+ */
+class ShardedHash64Set {
+  private shards: Hash64Shard[];
+  private shardMask: number;
+
+  constructor(shardCount = 16, initialShardCap = 16_384) {
+    this.shardMask = shardCount - 1;
+    this.shards = new Array<Hash64Shard>(shardCount);
+    for (let i = 0; i < shardCount; i++) {
+      this.shards[i] = {
+        keysHi: new Uint32Array(initialShardCap),
+        keysLo: new Uint32Array(initialShardCap),
+        mask: initialShardCap - 1,
+        size: 0,
+        growAt: Math.floor(initialShardCap * 0.68),
+      };
+    }
+  }
+
+  private growShard(s: Hash64Shard): void {
+    const oldHi = s.keysHi;
+    const oldLo = s.keysLo;
+    const oldCap = oldHi.length;
+    const nextCap = oldCap * 2;
+    const nextHi = new Uint32Array(nextCap);
+    const nextLo = new Uint32Array(nextCap);
+    const nextMask = nextCap - 1;
+    for (let i = 0; i < oldCap; i++) {
+      const hi = oldHi[i];
+      const lo = oldLo[i];
+      if (hi === 0 && lo === 0) continue;
+      let idx = (lo ^ Math.imul(hi, 0x9e3779b1)) & nextMask;
+      while (nextHi[idx] !== 0 || nextLo[idx] !== 0) {
+        idx = (idx + 1) & nextMask;
+      }
+      nextHi[idx] = hi;
+      nextLo[idx] = lo;
+    }
+    s.keysHi = nextHi;
+    s.keysLo = nextLo;
+    s.mask = nextMask;
+    s.growAt = Math.floor(nextCap * 0.68);
+  }
+
+  /** Returns true if inserted (new), false if already present (duplicate). */
+  add(rawHi: number, rawLo: number): boolean {
+    const hi = rawHi >>> 0;
+    let lo = rawLo >>> 0;
+    if (hi === 0 && lo === 0) lo = 1;
+    const shardIdx = (hi >>> 24) & this.shardMask;
+    const s = this.shards[shardIdx];
+    const keysHi = s.keysHi;
+    const keysLo = s.keysLo;
+    const mask = s.mask;
+    let idx = (lo ^ Math.imul(hi, 0x9e3779b1)) & mask;
+    while (true) {
+      const curHi = keysHi[idx];
+      const curLo = keysLo[idx];
+      if (curHi === 0 && curLo === 0) {
+        keysHi[idx] = hi;
+        keysLo[idx] = lo;
+        s.size++;
+        if (s.size >= s.growAt) this.growShard(s);
+        return true;
+      }
+      if (curHi === hi && curLo === lo) {
+        return false;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+}
+
+let streamingDuplicateState: { seen: ShardedHash64Set; duplicateRows: number } | null = null;
 
 interface CustomerRowHashCollector {
-  seen: Set<bigint>;
-  uniqueList: bigint[];
+  seen: ShardedHash64Set;
+  uniquePairs: number[];
   duplicates: number;
 }
 
@@ -6499,6 +6589,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   };
 
   const dndStrCache = new Map<string, number>();
+  const dndKindCache = new Map<string, 0 | 1 | 2 | 3>();
   const sdIdCache = new Map<string, number>();
   const catIdCache = new Map<string, number>();
   const internCached = (cache: Map<string, number>, s: string): number => {
@@ -6509,6 +6600,69 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     cache.set(s, id);
     return id;
   };
+
+  // Pre-interned Category tier tables eliminate per-customer options objects & string concatenation
+  const baseTierLabels = [
+    'No Answer',
+    'Ultra Active',
+    'High Connected',
+    'Steady Connected',
+    'Low Connected',
+    'Poor Connected',
+  ] as const;
+  const baseTierIds = [
+    internCached(catIdCache, 'No Answer'),
+    internCached(catIdCache, 'Ultra Active'),
+    internCached(catIdCache, 'High Connected'),
+    internCached(catIdCache, 'Steady Connected'),
+    internCached(catIdCache, 'Low Connected'),
+    internCached(catIdCache, 'Poor Connected'),
+  ];
+  const regularTierIds = [
+    baseTierIds[0],
+    internCached(catIdCache, 'Ultra Active Regular'),
+    internCached(catIdCache, 'High Connected Regular'),
+    internCached(catIdCache, 'Steady Connected Regular'),
+    internCached(catIdCache, 'Low Connected Regular'),
+    internCached(catIdCache, 'Poor Connected Regular'),
+  ];
+  const noDialCatId = internCached(catIdCache, 'No Dial');
+  const leadTierIdsCache = new Map<string, number[]>();
+  const getCategoryIdFast = (
+    dialed: number,
+    ans: number,
+    isRegular: boolean,
+    rawLeadLabel: string
+  ): number => {
+    if (dialed <= 0 || !Number.isFinite(dialed) || !Number.isFinite(ans)) {
+      return baseTierIds[0];
+    }
+    const safeAns = ans > 0 ? ans : 0;
+    const scaled = safeAns * 100;
+    let tierIdx: number;
+    if (scaled >= 80 * dialed) tierIdx = 1;
+    else if (scaled >= 60 * dialed) tierIdx = 2;
+    else if (scaled >= 40 * dialed) tierIdx = 3;
+    else if (scaled >= 20 * dialed) tierIdx = 4;
+    else tierIdx = 5;
+
+    if (isRegular) return regularTierIds[tierIdx];
+    const leadLabel = rawLeadLabel.trim();
+    if (!leadLabel) return baseTierIds[tierIdx];
+    let arr = leadTierIdsCache.get(leadLabel);
+    if (!arr) {
+      arr = [baseTierIds[0], 0, 0, 0, 0, 0];
+      leadTierIdsCache.set(leadLabel, arr);
+    }
+    let id = arr[tierIdx];
+    if (id === 0) {
+      id = internCached(catIdCache, `${baseTierLabels[tierIdx]} ${leadLabel}`);
+      arr[tierIdx] = id;
+    }
+    return id;
+  };
+  const categoryIdMap = new Map<number, number>();
+  const rCategoryIdMap = new Map<number, number>();
 
   for (let i = 0; i < n; i++) {
     let orderCountNum: number | null = null;
@@ -6660,12 +6814,20 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       totalNotRequiredNow += nrnCount;
       notRequiredNowCustomers++;
     }
-    const dndNorm = finalDnd.trim().toLowerCase().replace(/[\s_-]+/g, '_');
-    if (dndNorm === 'never_answer') {
+    let dndKind = dndKindCache.get(finalDnd);
+    if (dndKind === undefined) {
+      const dndNorm = finalDnd.trim().toLowerCase().replace(/[\s_-]+/g, '_');
+      if (dndNorm === 'never_answer') dndKind = 1;
+      else if (dndNorm === 'out_of_area') dndKind = 2;
+      else if (dndNorm === 'never_call_again') dndKind = 3;
+      else dndKind = 0;
+      dndKindCache.set(finalDnd, dndKind);
+    }
+    if (dndKind === 1) {
       neverAnswerCount++;
-    } else if (dndNorm === 'out_of_area') {
+    } else if (dndKind === 2) {
       outOfAreaCount++;
-    } else if (dndNorm === 'never_call_again') {
+    } else if (dndKind === 3) {
       neverCallAgainCount++;
     }
     const fcs = computeFinalCallStatus(store, i);
@@ -6716,12 +6878,11 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       !isZeroServeCold
         ? customerStatusDetails
         : '');
-    const categoryLabel = computeCustomerLevel(dialed, ans, {
-      lifetimeServed: lifetimeServedNum,
-      isZeroServeCold,
-      leadSourceLabel: rawLeadSourceLabel,
-    });
-    catIdArr[i] = internCached(catIdCache, categoryLabel);
+    const isRegularCustomer =
+      isZeroServeCold ||
+      (lifetimeServedNum !== null && Number.isFinite(lifetimeServedNum) && lifetimeServedNum > 0);
+    const categoryId = getCategoryIdFast(dialed, ans, isRegularCustomer, rawLeadSourceLabel);
+    catIdArr[i] = categoryId;
 
     // Breakdown counters (single pass)
     const tpLabel = computeTimePeriodSummary(store, i) || 'Unknown';
@@ -6729,23 +6890,19 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
     ansRatioBuckets[getAnswerRatioBucketIndex(dialed, ans)]++;
 
-    const catKey = categoryLabel || 'No Answer';
-    categoryMap.set(catKey, (categoryMap.get(catKey) ?? 0) + 1);
+    categoryIdMap.set(categoryId, (categoryIdMap.get(categoryId) ?? 0) + 1);
 
     if (hasRecentSummary) {
       const rDials = store.recentDial[i] ?? 0;
       const rAns = store.recentAns[i] ?? 0;
-      const recentCategoryLabel =
-        rDials > 0
-          ? computeCustomerLevel(rDials, rAns, {
-              lifetimeServed: lifetimeServedNum,
-              isZeroServeCold,
-              leadSourceLabel: rawLeadSourceLabel,
-            })
-          : 'No Answer';
-      recentCatIdArr[i] = internCached(catIdCache, recentCategoryLabel);
-
       if (rDials > 0) {
+        const recentCategoryId = getCategoryIdFast(
+          rDials,
+          rAns,
+          isRegularCustomer,
+          rawLeadSourceLabel
+        );
+        recentCatIdArr[i] = recentCategoryId;
         rAnsRatioBuckets[getAnswerRatioBucketIndex(rDials, rAns)]++;
 
         const rTp = computeRecentTimePeriod(store, i);
@@ -6753,9 +6910,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
           rTimePeriodMap.set(rTp, (rTimePeriodMap.get(rTp) ?? 0) + 1);
         }
 
-        if (recentCategoryLabel) {
-          rCategoryMap.set(recentCategoryLabel, (rCategoryMap.get(recentCategoryLabel) ?? 0) + 1);
-        }
+        rCategoryIdMap.set(recentCategoryId, (rCategoryIdMap.get(recentCategoryId) ?? 0) + 1);
 
         const rFcs = computeRecentFinalCallStatus(store, i);
         if (rFcs === '30S') r30s++;
@@ -6763,6 +6918,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         else if (rFcs === '45+ S') r45p++;
         else if (rFcs === '80+ S') r80p++;
         else rNoAns++;
+      } else {
+        recentCatIdArr[i] = noDialCatId;
       }
     }
 
@@ -6780,6 +6937,17 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
     const csKey = customerStatusDetails.trim() || '(Blank)';
     customerStatusMap.set(csKey, (customerStatusMap.get(csKey) ?? 0) + 1);
+  }
+
+  for (const [id, count] of categoryIdMap.entries()) {
+    const label = joinedStrTable[id] || 'No Answer';
+    categoryMap.set(label, (categoryMap.get(label) ?? 0) + count);
+  }
+  for (const [id, count] of rCategoryIdMap.entries()) {
+    const label = joinedStrTable[id];
+    if (label) {
+      rCategoryMap.set(label, (rCategoryMap.get(label) ?? 0) + count);
+    }
   }
 
   const getCategorySubPriority = (label: string): number => {
@@ -7126,7 +7294,7 @@ function computeRecentTimePeriod(store: CustomerMappingStore, idx: number): stri
     store.recentAfternoon[idx] ?? 0,
     store.recentEvening[idx] ?? 0,
     store.recentNight[idx] ?? 0,
-    '-'
+    'No Dial'
   );
 }
 
@@ -7139,7 +7307,7 @@ function computeRecentCategory(
 ): string {
   const dials = store.recentDial[idx] ?? 0;
   const ans = store.recentAns[idx] ?? 0;
-  if (dials === 0) return 'No Answer';
+  if (dials === 0) return 'No Dial';
   return computeCustomerLevel(dials, ans, {
     lifetimeServed,
     isZeroServeCold,
@@ -7153,6 +7321,7 @@ function getCachedRecentCategory(
   lifetimeServed: number | null,
   leadMapping: string
 ): string {
+  if ((store.recentDial[idx] ?? 0) === 0) return 'No Dial';
   const catIdArr = store.recentCategoryIdArr;
   if (catIdArr && catIdArr.length === store.count) {
     const label = store.joinedStrTable[catIdArr[idx]];
@@ -7162,6 +7331,7 @@ function getCachedRecentCategory(
 }
 
 function computeRecentFinalCallStatus(store: CustomerMappingStore, idx: number): string {
+  if ((store.recentDial[idx] ?? 0) === 0) return '';
   return computeFinalCallStatusFromCounts(
     store.recentAns[idx] ?? 0,
     store.recentS30[idx] ?? 0,
@@ -7560,7 +7730,9 @@ interface MutableCustomerBuckets {
   recentS80Plus: Uint32Array<ArrayBuffer>;
   totalTalkSec: Float64Array<ArrayBuffer>;
   recentTotalTalkSec: Float64Array<ArrayBuffer>;
-  fileSets: (Set<number> | undefined)[]; // distinct fileIndices where this customer appeared
+  fileMaskLo: Uint32Array<ArrayBuffer>; // files 0..31 (zero-alloc bitmask)
+  fileMaskHi: Uint32Array<ArrayBuffer>; // files 32..63 (zero-alloc bitmask)
+  fileSets: (Set<number> | undefined)[]; // overflow only for fileIndex >= 64
 }
 
 function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBuckets {
@@ -7608,6 +7780,8 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     recentS80Plus: new Uint32Array(initialCap),
     totalTalkSec: new Float64Array(initialCap),
     recentTotalTalkSec: new Float64Array(initialCap),
+    fileMaskLo: new Uint32Array(initialCap),
+    fileMaskHi: new Uint32Array(initialCap),
     fileSets: [],
   };
 }
@@ -7655,6 +7829,20 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   b.recentS80Plus = growUint32(b.recentS80Plus, nextCap);
   b.totalTalkSec = growFloat64(b.totalTalkSec, nextCap);
   b.recentTotalTalkSec = growFloat64(b.recentTotalTalkSec, nextCap);
+  b.fileMaskLo = growUint32(b.fileMaskLo, nextCap);
+  b.fileMaskHi = growUint32(b.fileMaskHi, nextCap);
+}
+
+function markCustomerFile(b: MutableCustomerBuckets, slot: number, fileIdx: number): void {
+  if (fileIdx < 0) return;
+  if (fileIdx < 32) {
+    b.fileMaskLo[slot] |= 1 << fileIdx;
+  } else if (fileIdx < 64) {
+    b.fileMaskHi[slot] |= 1 << (fileIdx - 32);
+  } else {
+    if (!b.fileSets[slot]) b.fileSets[slot] = new Set<number>();
+    b.fileSets[slot]!.add(fileIdx);
+  }
 }
 
 function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
@@ -8467,12 +8655,12 @@ async function accumulateCustomerMappingSingleFile(params: {
       h2 ^= 0x1f + u;
       h2 = Math.imul(h2, 0x85ebca6b);
     }
-    const h64 = (BigInt(h1 >>> 0) << 32n) | BigInt(h2 >>> 0);
-    if (rowHashes.seen.has(h64)) {
-      rowHashes.duplicates++;
+    const hi = h1 >>> 0;
+    const lo = h2 >>> 0;
+    if (rowHashes.seen.add(hi, lo)) {
+      rowHashes.uniquePairs.push(hi, lo);
     } else {
-      rowHashes.seen.add(h64);
-      rowHashes.uniqueList.push(h64);
+      rowHashes.duplicates++;
     }
   };
 
@@ -8505,8 +8693,7 @@ async function accumulateCustomerMappingSingleFile(params: {
     const slot = ensureStringBucketSlot(buckets, msisdnKey);
 
     if (fileIndex !== undefined && fileIndex >= 0) {
-      if (!buckets.fileSets[slot]) buckets.fileSets[slot] = new Set<number>();
-      buckets.fileSets[slot]!.add(fileIndex);
+      markCustomerFile(buckets, slot, fileIndex);
     }
 
     // Dialed = count of non-empty Universal_Date_time
@@ -8780,12 +8967,12 @@ async function accumulateCustomerMappingSingleFile(params: {
             h2 ^= 0x1f + u;
             h2 = Math.imul(h2, 0x85ebca6b);
           }
-          const h64 = (BigInt(h1 >>> 0) << 32n) | BigInt(h2 >>> 0);
-          if (rowHashes.seen.has(h64)) {
-            rowHashes.duplicates++;
+          const hi = h1 >>> 0;
+          const lo = h2 >>> 0;
+          if (rowHashes.seen.add(hi, lo)) {
+            rowHashes.uniquePairs.push(hi, lo);
           } else {
-            rowHashes.seen.add(h64);
-            rowHashes.uniqueList.push(h64);
+            rowHashes.duplicates++;
           }
         }
         if (msisdnC < 0) return true;
@@ -8805,8 +8992,7 @@ async function accumulateCustomerMappingSingleFile(params: {
         }
 
         if (fileIndex !== undefined && fileIndex >= 0) {
-          if (!buckets.fileSets[slot]) buckets.fileSets[slot] = new Set<number>();
-          buckets.fileSets[slot]!.add(fileIndex);
+          markCustomerFile(buckets, slot, fileIndex);
         }
 
         // Dialed
@@ -9310,6 +9496,8 @@ function finalizeCustomerStoreFromBuckets(
     recentS80Plus?: Uint32Array<ArrayBuffer>;
     totalTalkSec?: Float64Array<ArrayBuffer>;
     recentTotalTalkSec?: Float64Array<ArrayBuffer>;
+    fileMaskLo?: Uint32Array<ArrayBuffer>;
+    fileMaskHi?: Uint32Array<ArrayBuffer>;
     fileSets?: (Set<number> | undefined)[];
     monthBitmask?: Uint32Array<ArrayBuffer>;
   },
@@ -9383,8 +9571,12 @@ function finalizeCustomerStoreFromBuckets(
       lastTalkingDateArr[i] = '—';
     }
 
-    if (buckets.fileSets && buckets.fileSets[i]) {
-      foundMonthCountArr[i] = buckets.fileSets[i]!.size;
+    const fileBitCount =
+      (buckets.fileMaskLo && buckets.fileMaskHi
+        ? countSetBits(buckets.fileMaskLo[i]) + countSetBits(buckets.fileMaskHi[i])
+        : 0) + (buckets.fileSets && buckets.fileSets[i] ? buckets.fileSets[i]!.size : 0);
+    if (fileBitCount > 0) {
+      foundMonthCountArr[i] = fileBitCount;
     } else if (buckets.monthBitmask) {
       const bitmask = buckets.monthBitmask[i];
       const bits = countSetBits(bitmask);
@@ -9517,8 +9709,8 @@ async function buildCustomerMapping(
 
   const buckets = createMutableCustomerBuckets(65_536);
   const rowHashes: CustomerRowHashCollector = {
-    seen: new Set<bigint>(),
-    uniqueList: [],
+    seen: new ShardedHash64Set(1, 65_536),
+    uniquePairs: [],
     duplicates: 0,
   };
   let rowsProcessed = 0;
@@ -10884,9 +11076,9 @@ async function exportCustomerMapping(
       const ans = ansArr[idx];
       const notRequiredNow = notReqArr[idx];
       const disconnectedCall = discArr[idx];
-      const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
-      const notReqRatio = ans > 0 ? Number((notRequiredNow / ans).toFixed(6)) : 0;
-      const discRatio = ans > 0 ? Number((disconnectedCall / ans).toFixed(6)) : 0;
+      const ansRatioCsv = dialed > 0 && ans > 0 ? Number((ans / dialed).toFixed(6)) : '';
+      const notReqRatioCsv = ans > 0 && notRequiredNow > 0 ? Number((notRequiredNow / ans).toFixed(6)) : '';
+      const discRatioCsv = ans > 0 && disconnectedCall > 0 ? Number((disconnectedCall / ans).toFixed(6)) : '';
       const ocVal = ocArr[idx];
       const tsVal = tsArr[idx];
       const leadConvRatio = computeLeadConversionRatio(ans, tsVal);
@@ -10896,23 +11088,28 @@ async function exportCustomerMapping(
 
       const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
       const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
-      const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
-      const rTimePeriod = hasRecentCols ? computeRecentTimePeriod(store, idx) : '';
+      const rIsNoDial = rDial === 0;
+      const rAnsRatioCsv = !rIsNoDial && rAns > 0 ? Number((rAns / rDial).toFixed(6)) : '';
+      const rTimePeriod = hasRecentCols ? (rIsNoDial ? 'No Dial' : computeRecentTimePeriod(store, idx)) : '';
       const rCategory = hasRecentCols
-        ? getCachedRecentCategory(
-            store,
-            idx,
-            Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
-            strTable[lmIdArr[idx]] ?? 'Internal Lead'
-          )
+        ? rIsNoDial
+          ? 'No Dial'
+          : getCachedRecentCategory(
+              store,
+              idx,
+              Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+              strTable[lmIdArr[idx]] ?? 'Internal Lead'
+            )
         : '';
-      const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
-      const rTotalTalkSec = hasRecentCols ? Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)) : 0;
-      const rAvgTalkSec = hasRecentCols && rAns > 0 ? Number(((store.recentTotalTalkSec[idx] ?? 0) / rAns).toFixed(2)) : 0;
-      const lifetimeTotalTalkSec = Number((store.totalTalkSec[idx] ?? 0).toFixed(2));
-      const lifetimeAvgTalkSec = ans > 0 ? Number(((store.totalTalkSec[idx] ?? 0) / ans).toFixed(2)) : 0;
+      const rFinalCallStatus = hasRecentCols && !rIsNoDial ? computeRecentFinalCallStatus(store, idx) : '';
+      const rTotalTalkSec = hasRecentCols && !rIsNoDial ? (store.recentTotalTalkSec[idx] ?? 0) : 0;
+      const rAvgTalkSec = hasRecentCols && !rIsNoDial && rAns > 0 ? rTotalTalkSec / rAns : 0;
+      const lifetimeTotalTalkSec = dialed > 0 ? (store.totalTalkSec[idx] ?? 0) : 0;
+      const lifetimeAvgTalkSec = ans > 0 ? lifetimeTotalTalkSec / ans : 0;
       const recentCsvTail = hasRecentCols
-        ? `,${rDial},${rAns},${rAnsRatio},${escapeCsvCell(rTimePeriod)},${escapeCsvCell(rCategory)},${escapeCsvCell(rFinalCallStatus)},${rTotalTalkSec},${rAvgTalkSec}`
+        ? rIsNoDial
+          ? ',,,,No Dial,No Dial,,,'
+          : `,${rDial},${rAns},${rAnsRatioCsv},${escapeCsvCell(rTimePeriod)},${escapeCsvCell(rCategory)},${escapeCsvCell(rFinalCallStatus)},${escapeCsvCell(formatTalkTimeSeconds(rTotalTalkSec))},${escapeCsvCell(formatTalkTimeSeconds(rAvgTalkSec))}`
         : '';
 
       const line =
@@ -10931,7 +11128,7 @@ async function exportCustomerMapping(
         eveningArr[idx] + ',' +
         nightArr[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
-        ansRatio + ',' +
+        ansRatioCsv + ',' +
         escapeCsvCell(csvTalkDate) + ',' +
         foundMonthArr[idx] + ',' +
         escapeCsvCell(strTable[catIdArr[idx]] ?? 'No Answer') + ',' +
@@ -10942,12 +11139,12 @@ async function exportCustomerMapping(
         escapeCsvCell(strTable[sdIdArr[idx]] ?? '') + ',' +
         (notRequiredNow > 0 ? notRequiredNow : '') + ',' +
         (disconnectedCall > 0 ? disconnectedCall : '') + ',' +
-        notReqRatio + ',' +
-        discRatio + ',' +
+        notReqRatioCsv + ',' +
+        discRatioCsv + ',' +
         escapeCsvCell(strTable[dndIdArr[idx]] ?? 'Non DND') + ',' +
         escapeCsvCell(strTable[lmIdArr[idx]] ?? 'Internal Lead') +
         recentCsvTail +
-        `,${lifetimeTotalTalkSec},${lifetimeAvgTalkSec}`;
+        `,${escapeCsvCell(formatTalkTimeSeconds(lifetimeTotalTalkSec))},${escapeCsvCell(formatTalkTimeSeconds(lifetimeAvgTalkSec))}`;
 
       buf.push(line);
       exportedCount++;
@@ -11016,6 +11213,7 @@ async function exportCustomerMapping(
   const dec2Style = writer.registerStyle('0.00');
   const pctStyle = writer.registerStyle('0.00%');
   const dateStyle = writer.registerStyle('yyyy-mm-dd');
+  const durationStyle = writer.registerStyle('[h]:mm:ss');
   const colWidths = exportHeaders.map((h) => estimateHeaderColWidth(h));
   let sheetIdx = 1;
   const initialSheetName = sheetIndex && sheetIndex >= 1 ? `Sheet${sheetIndex}` : 'Sheet1';
@@ -11077,21 +11275,24 @@ async function exportCustomerMapping(
 
     const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
     const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
-    const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
-    const rTimePeriod = hasRecentCols ? computeRecentTimePeriod(store, idx) : '';
+    const rIsNoDial = rDial === 0;
+    const rAnsRatio = !rIsNoDial && rAns > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
+    const rTimePeriod = hasRecentCols ? (rIsNoDial ? 'No Dial' : computeRecentTimePeriod(store, idx)) : '';
     const rCategory = hasRecentCols
-      ? getCachedRecentCategory(
-          store,
-          idx,
-          Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
-          finalLeadMapping
-        )
+      ? rIsNoDial
+        ? 'No Dial'
+        : getCachedRecentCategory(
+            store,
+            idx,
+            Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+            finalLeadMapping
+          )
       : '';
-    const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
-    const rTotalTalkSec = hasRecentCols ? Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)) : 0;
-    const rAvgTalkSec = hasRecentCols && rAns > 0 ? Number(((store.recentTotalTalkSec[idx] ?? 0) / rAns).toFixed(2)) : 0;
-    const lifetimeTotalTalkSec = Number((store.totalTalkSec[idx] ?? 0).toFixed(2));
-    const lifetimeAvgTalkSec = ans > 0 ? Number(((store.totalTalkSec[idx] ?? 0) / ans).toFixed(2)) : 0;
+    const rFinalCallStatus = hasRecentCols && !rIsNoDial ? computeRecentFinalCallStatus(store, idx) : '';
+    const rTotalTalkSec = hasRecentCols && !rIsNoDial ? (store.recentTotalTalkSec[idx] ?? 0) : 0;
+    const rAvgTalkSec = hasRecentCols && !rIsNoDial && rAns > 0 ? rTotalTalkSec / rAns : 0;
+    const lifetimeTotalTalkSec = dialed > 0 ? (store.totalTalkSec[idx] ?? 0) : 0;
+    const lifetimeAvgTalkSec = ans > 0 ? lifetimeTotalTalkSec / ans : 0;
     const r = writer.getNextRowNum();
     const rowXml =
       (isShortIntMsisdn
@@ -11111,7 +11312,9 @@ async function exportCustomerMapping(
       FastXlsxWriter.cellNumber(12, r, eveningArr[idx], intStyle) +
       FastXlsxWriter.cellNumber(13, r, nightArr[idx], intStyle) +
       FastXlsxWriter.cellString(14, r, computeTimePeriodSummary(store, idx), textStyle) +
-      FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle) +
+      (dialed > 0 && ans > 0 && ansRatio > 0
+        ? FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle)
+        : '') +
       (Number.isFinite(talkMs) && talkMs > 0
         ? FastXlsxWriter.cellNumber(16, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
         : '') +
@@ -11130,23 +11333,44 @@ async function exportCustomerMapping(
       (statusDetails ? FastXlsxWriter.cellString(23, r, statusDetails, textStyle) : '') +
       (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24, r, notRequiredNow, intStyle) : '') +
       (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25, r, disconnectedCall, intStyle) : '') +
-      FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle) +
-      FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle) +
+      (ans > 0 && notRequiredNowRatio > 0
+        ? FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle)
+        : '') +
+      (ans > 0 && disconnectedCallRatio > 0
+        ? FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle)
+        : '') +
       FastXlsxWriter.cellString(28, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
       (finalLeadMapping ? FastXlsxWriter.cellString(29, r, finalLeadMapping, textStyle) : '') +
       (hasRecentCols
-        ? FastXlsxWriter.cellNumber(30, r, rDial, intStyle) +
-          FastXlsxWriter.cellNumber(31, r, rAns, intStyle) +
-          FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle) +
-          FastXlsxWriter.cellString(33, r, rTimePeriod, textStyle) +
-          FastXlsxWriter.cellString(34, r, rCategory, textStyle) +
-          FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle) +
-          FastXlsxWriter.cellNumber(36, r, rTotalTalkSec, Number.isInteger(rTotalTalkSec) ? intStyle : dec2Style) +
-          FastXlsxWriter.cellNumber(37, r, rAvgTalkSec, Number.isInteger(rAvgTalkSec) ? intStyle : dec2Style) +
-          FastXlsxWriter.cellNumber(38, r, lifetimeTotalTalkSec, Number.isInteger(lifetimeTotalTalkSec) ? intStyle : dec2Style) +
-          FastXlsxWriter.cellNumber(39, r, lifetimeAvgTalkSec, Number.isInteger(lifetimeAvgTalkSec) ? intStyle : dec2Style)
-        : FastXlsxWriter.cellNumber(30, r, lifetimeTotalTalkSec, Number.isInteger(lifetimeTotalTalkSec) ? intStyle : dec2Style) +
-          FastXlsxWriter.cellNumber(31, r, lifetimeAvgTalkSec, Number.isInteger(lifetimeAvgTalkSec) ? intStyle : dec2Style));
+        ? (rIsNoDial
+            ? FastXlsxWriter.cellString(33, r, 'No Dial', textStyle) +
+              FastXlsxWriter.cellString(34, r, 'No Dial', textStyle)
+            : FastXlsxWriter.cellNumber(30, r, rDial, intStyle) +
+              FastXlsxWriter.cellNumber(31, r, rAns, intStyle) +
+              (rAns > 0 && rAnsRatio > 0
+                ? FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle)
+                : '') +
+              FastXlsxWriter.cellString(33, r, rTimePeriod, textStyle) +
+              FastXlsxWriter.cellString(34, r, rCategory, textStyle) +
+              (rFinalCallStatus ? FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle) : '') +
+              (Math.round(rTotalTalkSec) > 0
+                ? FastXlsxWriter.cellNumber(36, r, rTotalTalkSec / 86_400, durationStyle)
+                : '') +
+              (rAns > 0 && Math.round(rAvgTalkSec) > 0
+                ? FastXlsxWriter.cellNumber(37, r, rAvgTalkSec / 86_400, durationStyle)
+                : '')) +
+          (Math.round(lifetimeTotalTalkSec) > 0
+            ? FastXlsxWriter.cellNumber(38, r, lifetimeTotalTalkSec / 86_400, durationStyle)
+            : '') +
+          (ans > 0 && Math.round(lifetimeAvgTalkSec) > 0
+            ? FastXlsxWriter.cellNumber(39, r, lifetimeAvgTalkSec / 86_400, durationStyle)
+            : '')
+        : (Math.round(lifetimeTotalTalkSec) > 0
+            ? FastXlsxWriter.cellNumber(30, r, lifetimeTotalTalkSec / 86_400, durationStyle)
+            : '') +
+          (ans > 0 && Math.round(lifetimeAvgTalkSec) > 0
+            ? FastXlsxWriter.cellNumber(31, r, lifetimeAvgTalkSec / 86_400, durationStyle)
+            : ''));
 
     writer.appendRawRow(rowXml);
     exportedCount++;
@@ -11661,7 +11885,7 @@ self.onmessage = async (e: MessageEvent) => {
         customerMappingCache = null;
         streamingCustomerBuckets = createMutableCustomerBuckets(262_144);
         pendingRecentRangeConfig = (msg.recentRangeConfig as CustomerMappingRecentRangeConfig | null | undefined) ?? null;
-        streamingDuplicateState = { seen: new Set<bigint>(), duplicateRows: 0 };
+        streamingDuplicateState = { seen: new ShardedHash64Set(16, 16_384), duplicateRows: 0 };
         break;
       }
 
@@ -11670,13 +11894,10 @@ self.onmessage = async (e: MessageEvent) => {
         if (dupState) {
           dupState.duplicateRows += Number(msg.localDuplicates ?? 0);
           if (msg.uniqueRowHashesBuf) {
-            const hashes = new BigUint64Array(msg.uniqueRowHashesBuf as ArrayBuffer);
-            for (let i = 0; i < hashes.length; i++) {
-              const h = hashes[i];
-              if (dupState.seen.has(h)) {
+            const hashPairs = new Uint32Array(msg.uniqueRowHashesBuf as ArrayBuffer);
+            for (let i = 0; i < hashPairs.length; i += 2) {
+              if (!dupState.seen.add(hashPairs[i], hashPairs[i + 1])) {
                 dupState.duplicateRows++;
-              } else {
-                dupState.seen.add(h);
               }
             }
           }
@@ -11717,8 +11938,7 @@ self.onmessage = async (e: MessageEvent) => {
             slot = ensureStringBucketSlot(b, key);
           }
           if (fileIdx >= 0) {
-            if (!b.fileSets[slot]) b.fileSets[slot] = new Set<number>();
-            b.fileSets[slot]!.add(fileIdx);
+            markCustomerFile(b, slot, fileIdx);
           }
           if (dialDates) {
             const dMs = dialDates[i];
@@ -11890,8 +12110,8 @@ self.onmessage = async (e: MessageEvent) => {
 
           const buckets = createMutableCustomerBuckets(32_768);
           const rowHashes: CustomerRowHashCollector = {
-            seen: new Set<bigint>(),
-            uniqueList: [],
+            seen: new ShardedHash64Set(1, 65_536),
+            uniquePairs: [],
             duplicates: 0,
           };
           const rowsProcessed = await accumulateCustomerMappingSingleFile({
@@ -11975,7 +12195,7 @@ self.onmessage = async (e: MessageEvent) => {
             packed[off + 30] = buckets.recentS80Plus[i];
           }
 
-          const uniqueRowHashes = new BigUint64Array(rowHashes.uniqueList);
+          const uniqueRowHashes = new Uint32Array(rowHashes.uniquePairs);
           const transfers: Transferable[] = [
             trimmedMsisdnNums.buffer,
             packed.buffer,

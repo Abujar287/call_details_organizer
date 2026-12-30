@@ -1,11 +1,11 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Inter", "Hind Siliguri", system-ui, -apple-system, sans-serif;
-  --font-heading: "Inter", "Baloo Da 2", system-ui, -apple-system, sans-serif;
-  --font-ui: "Inter", "Hind Siliguri", system-ui, -apple-system, sans-serif;
-  --font-numeric: "Inter", "Hind Siliguri", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Calibri", "Carlito", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-heading: "Calibri", "Carlito", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-ui: "Calibri", "Carlito", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-numeric: "Calibri", "Carlito", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Calibri", "Carlito", "Segoe UI", system-ui, -apple-system, sans-serif;
 
   --color-canvas: #f6f8fa;
   --color-surface: #ffffff;
@@ -30,6 +30,7 @@
   body,
   #root {
     height: 100%;
+    font-family: var(--font-sans);
   }
 
   body {
@@ -66,8 +67,11 @@
     white-space: nowrap;
   }
 
+  table,
+  table *,
   th,
   td {
+    font-family: var(--font-sans);
     line-height: 1.45;
   }
 
@@ -76,8 +80,7 @@
   kbd,
   samp {
     font-family: var(--font-mono);
-    font-variant-numeric: slashed-zero tabular-nums;
-    font-feature-settings: "zero" 1;
+    font-variant-numeric: tabular-nums;
   }
 
   * {
@@ -120,7 +123,6 @@
 
   .font-mono {
     font-family: var(--font-mono);
-    font-variant-numeric: slashed-zero tabular-nums;
-    font-feature-settings: "zero" 1;
+    font-variant-numeric: tabular-nums;
   }
 }

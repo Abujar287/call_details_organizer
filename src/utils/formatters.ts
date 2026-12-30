@@ -2,9 +2,24 @@ export function normalizeHeaderKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function needsFormulaInjectionGuard(str: string): boolean {
+  if (str.length === 0) return false;
+  const ch = str.charCodeAt(0);
+  if (ch === 61 /* = */ || ch === 64 /* @ */ || ch === 9 /* \t */ || ch === 13 /* \r */) {
+    return true;
+  }
+  if (ch === 43 /* + */ || ch === 45 /* - */) {
+    // Do not corrupt lone '-' placeholder or valid numeric literals like -42.5 / +5
+    if (str.length === 1) return false;
+    return !/^[+-]\d+(?:\.\d+)?$/.test(str);
+  }
+  return false;
+}
+
 export function escapeCsvCell(val: string | null | undefined): string {
   if (val === null || val === undefined) return '';
-  const str = typeof val === 'string' ? val : String(val);
+  const raw = typeof val === 'string' ? val : String(val);
+  const str = needsFormulaInjectionGuard(raw) ? `'${raw}` : raw;
   const len = str.length;
   let needsQuote = false;
   let hasQuote = false;
@@ -39,12 +54,13 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatTalkTimeSeconds(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '0s';
-  if (Number.isInteger(seconds)) return `${seconds.toLocaleString()}s`;
-  return `${seconds.toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}s`;
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const totalSec = Math.round(seconds);
+  if (totalSec <= 0) return '';
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function parseDurationToSeconds(raw: string | null | undefined): number {

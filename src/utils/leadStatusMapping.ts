@@ -220,6 +220,7 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   'DHK Lead (30k Order Amount From Fahim Bhai2)': 'Acquisition',
   'CTG Lead (30k Order Amount From Fahim Bhai2)': 'Acquisition',
   'DHK Lead (30k order amount fahim bha3)': 'Acquisition',
+  'DHK Lead (30k order amount From Fahim Bhai3)': 'Acquisition',
   'CTG Lead (30k Order Amount From Fahim Bhai3)': 'Acquisition',
 
   // Old Customer
@@ -269,6 +270,7 @@ export const AQN_LEAD_SOURCES: readonly string[] = [
   'DHK Lead (30k Order Amount From Fahim Bhai2)',
   'CTG Lead (30k Order Amount From Fahim Bhai2)',
   'DHK Lead (30k order amount fahim bha3)',
+  'DHK Lead (30k order amount From Fahim Bhai3)',
   'CTG Lead (30k Order Amount From Fahim Bhai3)',
 ];
 
@@ -346,6 +348,23 @@ export function getFinalLeadMappingOriginCode(mappedLabel: string): 0 | 1 | 2 | 
  *   4. Remaining unmatched statuses
  *   5. Blank / (Blank)
  */
+const DEFAULT_STATUS_PRIORITY_CACHE = new Map<string, number>();
+const CUSTOM_STATUS_PRIORITY_CACHE = new WeakMap<LeadStatusMapping, Map<string, number>>();
+const CUSTOM_NORM_MAP_CACHE = new WeakMap<LeadStatusMapping, Map<string, LeadStatusGroup>>();
+const MAX_STATUS_PRIORITY_CACHE = 4096;
+
+function getNormalizedCustomMap(customMap: LeadStatusMapping): Map<string, LeadStatusGroup> {
+  let cached = CUSTOM_NORM_MAP_CACHE.get(customMap);
+  if (cached) return cached;
+  cached = new Map<string, LeadStatusGroup>();
+  for (const [k, v] of Object.entries(customMap)) {
+    const nk = normalizeLeadKey(k);
+    if (!cached.has(nk)) cached.set(nk, v);
+  }
+  CUSTOM_NORM_MAP_CACHE.set(customMap, cached);
+  return cached;
+}
+
 export function getCustomerStatusSortPriority(
   raw: string,
   customMap?: LeadStatusMapping
@@ -353,56 +372,70 @@ export function getCustomerStatusSortPriority(
   const trimmed = (raw ?? '').trim();
   if (!trimmed || trimmed === '(Blank)') return 999;
 
+  let cache: Map<string, number>;
+  if (customMap) {
+    let c = CUSTOM_STATUS_PRIORITY_CACHE.get(customMap);
+    if (!c) {
+      c = new Map<string, number>();
+      CUSTOM_STATUS_PRIORITY_CACHE.set(customMap, c);
+    }
+    cache = c;
+  } else {
+    cache = DEFAULT_STATUS_PRIORITY_CACHE;
+  }
+  const hit = cache.get(trimmed);
+  if (hit !== undefined) return hit;
+
   const lower = trimmed
     .toLowerCase()
     .replace(/[_–—-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
+  let priority: number;
+
   // 1. 0 Served cold (plain 0 Served immediately after)
-  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?\s*cold(?:\b|$)/.test(lower)) return 0;
-  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) return 0.5;
-
+  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?\s*cold(?:\b|$)/.test(lower)) priority = 0;
+  else if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 0.5;
   // 2. 1 Served
-  if (/(?:^|\b)(?:one|1)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) return 1;
-
+  else if (/(?:^|\b)(?:one|1)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 1;
   // 3. 2-5 Served
-  if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 2;
-
+  else if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 2;
   // 4. 6-10 Served
-  if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 3;
-
+  else if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 3;
   // 4b. Top buckets: 0-4, 4-25, 25-50, 50-60, 60-70 (ordered before 11-20, 20+)
   // QA Note: Notice overlapping ranges 4-25 and 11-20 for manual QA validation
-  if (/^0(?:\s+to\s+|\s+)4(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.1;
-  if (/^4(?:\s+to\s+|\s+)25(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.2;
-  if (/^25(?:\s+to\s+|\s+)50(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.3;
-  if (/^50(?:\s+to\s+|\s+)60(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.4;
-  if (/^60(?:\s+to\s+|\s+)70(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.5;
-
+  else if (/^0(?:\s+to\s+|\s+)4(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.1;
+  else if (/^4(?:\s+to\s+|\s+)25(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.2;
+  else if (/^25(?:\s+to\s+|\s+)50(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.3;
+  else if (/^50(?:\s+to\s+|\s+)60(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.4;
+  else if (/^60(?:\s+to\s+|\s+)70(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.5;
   // 5. 11-20 / 11-20 Served (also covers 11-12 if present)
-  if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 4;
-
+  else if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 4;
   // 6. 20+ / 20+ Served
-  if (
-    /(?:^|\b)(?:20\s*(?:\+|plus)|21\s*\+|above\s*20|more\s*than\s*20)(?:\s*serv(?:e|ed)?)?(?=\s|$)/.test(
+  else if (
+    /(?:^|\b)(?:20\s*(?:\+|plus)|21\s*\+|above\s*20|more\s*than\s*20)(?:\s+serv(?:e|ed)?)?(?=\s|$)/.test(
       lower
     )
   ) {
-    return 5;
+    priority = 5;
   }
-
   // Lower Status Grouping Order:
   // 2. Create 0 / Created=0 / Create Zero (placed after Old Customer, before Acquisition)
-  if (/^(?:create|created)\s*=?\s*(?:0|zero)$/.test(lower)) return 20;
+  else if (/^(?:create|created)\s*=?\s*(?:0|zero)$/.test(lower)) priority = 20;
+  else {
+    // 1. Old Customer statuses together / 3. Acquisition statuses together
+    const { group } = resolveLeadStatusGroup(trimmed, customMap);
+    if (group === 'Old Customer') priority = 10;
+    else if (group === 'Acquisition') priority = 30;
+    // 4. All remaining unmatched statuses
+    else priority = 40;
+  }
 
-  // 1. Old Customer statuses together / 3. Acquisition statuses together
-  const { group } = resolveLeadStatusGroup(trimmed, customMap);
-  if (group === 'Old Customer') return 10;
-  if (group === 'Acquisition') return 30;
-
-  // 4. All remaining unmatched statuses
-  return 40;
+  if (cache.size < MAX_STATUS_PRIORITY_CACHE) {
+    cache.set(trimmed, priority);
+  }
+  return priority;
 }
 
 const DEFAULT_NORMALIZED_MAP = new Map<string, LeadStatusGroup>();
@@ -437,11 +470,10 @@ export function resolveLeadStatusGroup(
     if (Object.prototype.hasOwnProperty.call(customMap, trimmed)) {
       return { group: customMap[trimmed], source: 'manual' };
     }
-    const norm = normalizeLeadKey(trimmed);
-    for (const [k, v] of Object.entries(customMap)) {
-      if (normalizeLeadKey(k) === norm) {
-        return { group: v, source: 'manual' };
-      }
+    const normMap = getNormalizedCustomMap(customMap);
+    const manualGroup = normMap.get(normalizeLeadKey(trimmed));
+    if (manualGroup !== undefined) {
+      return { group: manualGroup, source: 'manual' };
     }
   }
 

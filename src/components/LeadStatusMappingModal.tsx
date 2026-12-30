@@ -221,7 +221,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                   ? `${items.length.toLocaleString()} unique · ${counts.acq} Acquisition · ${counts.old} Old Customer`
                   : `${Object.keys(DEFAULT_LEAD_STATUS_MAP).length} default auto-match rules active`}
                 {counts.unmatched > 0 && (
-                  <span className="ml-2 font-semibold text-[#b45309]">
+                  <span className="ml-2 font-semibold text-[#dc2626]">
                     · {counts.unmatched} unmatched
                   </span>
                 )}
@@ -243,9 +243,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
 
         {/* Unmatched Warning Strip */}
         {counts.unmatched > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fde68a] bg-[#fffbeb] px-5 py-2 text-xs text-[#92400e] shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-5 py-2 text-xs text-[#991b1b] shrink-0">
             <div className="flex items-center gap-2 font-medium">
-              <AlertTriangle className="h-4 w-4 text-[#d97706] shrink-0" />
+              <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
               <span>
                 {counts.unmatched} unique Lead_Status value{counts.unmatched === 1 ? '' : 's'} did not auto-match. Highlighted rows need manual selection.
               </span>
@@ -253,7 +253,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
             <button
               type="button"
               onClick={() => setFilterMode('unmatched')}
-              className="rounded-md bg-[#d97706] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#b45309] cursor-pointer whitespace-nowrap"
+              className="rounded-md bg-[#dc2626] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#b91c1c] cursor-pointer whitespace-nowrap"
             >
               Show Unmatched ({counts.unmatched})
             </button>
@@ -301,9 +301,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                 onClick={() => setFilterMode('unmatched')}
                 className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
                   filterMode === 'unmatched'
-                    ? 'bg-[#d97706] text-white'
+                    ? 'bg-[#dc2626] text-white'
                     : counts.unmatched > 0
-                      ? 'text-[#b45309] hover:bg-[#fffbeb]'
+                      ? 'text-[#dc2626] hover:bg-[#fef2f2] font-semibold'
                       : 'text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
@@ -453,7 +453,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                       key={item.value}
                       className={
                         isUnmatched
-                          ? 'bg-[#fffbeb] border-l-4 border-l-[#d97706]'
+                          ? 'bg-[#fef2f2] border-l-4 border-l-[#dc2626]'
                           : isChecked
                             ? 'bg-[#f8fafc]'
                             : 'hover:bg-[#f8fafc]'
@@ -479,7 +479,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`font-medium break-words ${
-                              isUnmatched ? 'text-[#92400e] font-semibold' : 'text-[#0f172a]'
+                              isUnmatched ? 'text-[#b91c1c] font-semibold' : 'text-[#0f172a]'
                             }`}
                           >
                             {item.value}
@@ -496,7 +496,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap">
                         {isUnmatched ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#fef3c7] border border-[#fcd34d] px-1.5 py-0.5 text-[10px] font-semibold text-[#92400e]">
+                          <span className="inline-flex items-center gap-1 rounded bg-[#fee2e2] border border-[#fecaca] px-1.5 py-0.5 text-[10px] font-semibold text-[#b91c1c]">
                             <AlertTriangle className="h-2.5 w-2.5" />
                             Unmatched
                           </span>
@@ -552,7 +552,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3 shrink-0">
-          <span className="text-xs font-mono text-[#475569]">
+          <span className={`text-xs font-mono ${counts.unmatched > 0 ? 'font-semibold text-[#dc2626]' : 'text-[#475569]'}`}>
             {counts.unmatched > 0
               ? `${counts.unmatched} unmatched value${counts.unmatched === 1 ? '' : 's'} highlighted`
               : 'All values matched · Saved automatically'}

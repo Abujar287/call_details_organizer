@@ -134,6 +134,15 @@ export interface InspectBatchProgressState {
   startedAt?: number;
 }
 
+export interface CombineAllProgressState {
+  phase: string;
+  percent: number;
+  filesDone?: number;
+  totalFiles?: number;
+  rowsProcessed?: number;
+  startedAt?: number;
+}
+
 export interface CustomerMappingExportProgressState {
   phase: string;
   percent: number;
@@ -168,6 +177,14 @@ interface CombinerViewProps {
   onRemoveStagedFile?: (id: string) => void;
   onClearStagedFiles?: () => void;
   onUploadStagedFiles?: () => void;
+  uploadCompleted?: boolean;
+  isCombiningAll?: boolean;
+  combineAllProgress?: CombineAllProgressState | null;
+  onCombineAllData?: (opts: {
+    previewPageSize: 50 | 100;
+    skipPreview: boolean;
+    configSig: string;
+  }) => void;
   inspectBatchProgress?: InspectBatchProgressState | null;
   onAddFiles: (fileList: FileList | File[]) => void;
   onRemoveFile: (id: string) => void;
@@ -567,6 +584,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onRemoveStagedFile,
   onClearStagedFiles,
   onUploadStagedFiles,
+  uploadCompleted = false,
+  isCombiningAll = false,
+  combineAllProgress = null,
+  onCombineAllData,
   inspectBatchProgress,
   onAddFiles,
   onRemoveFile,
@@ -683,7 +704,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     | 'errors'
   >('files');
   const filePreviewCacheRef = useRef<Map<string, CombinerPreviewState>>(new Map());
+  const combinedPreviewCacheRef = useRef<Map<string, CombinerPreviewState>>(new Map());
   const lastPreviewCacheFilesSigRef = useRef('');
+  const lastCombinedCacheSigRef = useRef('');
+  const lastCombinedBaseSigRef = useRef('');
+  const lastCombinedColsSigRef = useRef('');
+  const lastCmQueryKeyRef = useRef('');
+  const lastCmStatsRef = useRef<CustomerMappingSummaryStats | null>(null);
+  const cmPageCacheRef = useRef<Map<string, { rows: CustomerMappingRow[]; totalFiltered: number }>>(new Map());
+  const [preCombinedSig, setPreCombinedSig] = useState<string>('');
   const [combinedRefreshTick, setCombinedRefreshTick] = useState(0);
   const [isDraggingUpload, setIsDraggingUpload] = useState(false);
   const [draggedFileId, setDraggedFileId] = useState<string | null>(null);
@@ -911,10 +940,85 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     files.length,
   ]);
 
-  // Isolated Combine Preview loader — runs on Combine Preview tab and Refresh ticks only
+  const combinedBaseSig = useMemo(
+    () =>
+      `${readyFilesSig}||${applyRules ? 1 : 0}||${overrideCount}||${overridesVersion}||${wrapupMappedCount}||${globalErrorHandling}||${autoFixSig}||${combinedRefreshTick}`,
+    [
+      readyFilesSig,
+      applyRules,
+      overrideCount,
+      overridesVersion,
+      wrapupMappedCount,
+      globalErrorHandling,
+      autoFixSig,
+      combinedRefreshTick,
+    ]
+  );
+
+  const combinedConfigSig = useMemo(
+    () => `${combinedBaseSig}||${combinerColumnsSig}`,
+    [combinedBaseSig, combinerColumnsSig]
+  );
+
+  // Preserve Combined Preview cache across initial auto-detected column hydration (empty -> defaults)
+  useEffect(() => {
+    const prevBase = lastCombinedBaseSigRef.current;
+    const prevCols = lastCombinedColsSigRef.current;
+    const prevFull = lastCombinedCacheSigRef.current;
+
+    if (prevFull !== combinedConfigSig) {
+      const onlyHydratedDefaultCols =
+        prevBase === combinedBaseSig && prevCols === '' && combinerColumnsSig !== '';
+
+      if (onlyHydratedDefaultCols && combinedPreviewCacheRef.current.size > 0) {
+        const migrated = new Map<string, CombinerPreviewState>();
+        const oldPrefix = `${prevFull}::`;
+        const newPrefix = `${combinedConfigSig}::`;
+        for (const [k, v] of combinedPreviewCacheRef.current.entries()) {
+          migrated.set(k.startsWith(oldPrefix) ? `${newPrefix}${k.slice(oldPrefix.length)}` : k, v);
+        }
+        combinedPreviewCacheRef.current = migrated;
+        if (preCombinedSig === prevFull) {
+          setPreCombinedSig(combinedConfigSig);
+        }
+      } else {
+        combinedPreviewCacheRef.current.clear();
+      }
+
+      lastCombinedBaseSigRef.current = combinedBaseSig;
+      lastCombinedColsSigRef.current = combinerColumnsSig;
+      lastCombinedCacheSigRef.current = combinedConfigSig;
+    }
+  }, [combinedBaseSig, combinerColumnsSig, combinedConfigSig, preCombinedSig]);
+
+  const combinedPreviewCacheKey = useMemo(
+    () => `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}`,
+    [combinedConfigSig, previewPage, previewPageSize, debouncedSearch]
+  );
+
+  // Persist Combined Preview responses in cache so switching tabs never re-combines
+  useEffect(() => {
+    if (previewData.mode === 'combined' && previewData.headers.length > 0) {
+      const k = `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}`;
+      combinedPreviewCacheRef.current.set(k, previewData);
+    }
+  }, [previewData, combinedConfigSig, previewPage, previewPageSize, debouncedSearch]);
+
+  // Isolated Combine Preview loader — skips if already pre-combined or cached
   useEffect(() => {
     if (subTab !== 'combinedPreview') return;
-    if (files.length === 0 || isInspecting) return;
+    if (files.length === 0 || isInspecting || isCombiningAll) return;
+    if (combinedPreviewCacheRef.current.has(combinedPreviewCacheKey)) return;
+    if (
+      previewPage === 1 &&
+      !debouncedSearch &&
+      previewData.mode === 'combined' &&
+      previewData.headers.length > 0 &&
+      lastCombinedBaseSigRef.current === combinedBaseSig
+    ) {
+      combinedPreviewCacheRef.current.set(combinedPreviewCacheKey, previewData);
+      return;
+    }
 
     onRequestPreview({
       mode: 'combined',
@@ -924,24 +1028,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     });
   }, [
     subTab,
-    readyFilesSig,
+    combinedPreviewCacheKey,
+    combinedBaseSig,
     isInspecting,
+    isCombiningAll,
     previewPage,
     previewPageSize,
     debouncedSearch,
-    applyRules,
-    overrideCount,
-    overridesVersion,
-    wrapupMappedCount,
-    combinerColumnsSig,
-    globalErrorHandling,
-    autoFixSig,
-    combinedRefreshTick,
+    previewData,
     onRequestPreview,
     files.length,
   ]);
 
-  // Serve cached File Preview when viewing File Preview so Refresh updates never touch it
+  // Serve cached File Preview / Combined Preview when switching back so tabs open instantaneously
   const activePreviewData = useMemo<CombinerPreviewState>(() => {
     if (subTab === 'filePreview') {
       const cached = filePreviewCacheKey ? filePreviewCacheRef.current.get(filePreviewCacheKey) : undefined;
@@ -960,10 +1059,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         maxDate: null,
       };
     }
+    if (subTab === 'combinedPreview') {
+      const cached = combinedPreviewCacheRef.current.get(combinedPreviewCacheKey);
+      if (cached) return cached;
+    }
     return previewData;
   }, [
     subTab,
     filePreviewCacheKey,
+    combinedPreviewCacheKey,
     previewData,
     activeRefRolePreview,
     activePreviewFile?.id,
@@ -1038,11 +1142,48 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     onBuildCustomerMapping,
   ]);
 
-  // Fetch Customer Mapping page whenever pagination, search, sort, or category/source filter changes
+  // Cache & skip redundant Customer Mapping page fetches on tab switch
+  useEffect(() => {
+    if (lastCmStatsRef.current !== customerMappingStats) {
+      lastCmStatsRef.current = customerMappingStats;
+      cmPageCacheRef.current.clear();
+      lastCmQueryKeyRef.current = '';
+    }
+  }, [customerMappingStats]);
+
+  const cmQueryKey = `${cmPage}:${cmPageSize}:${cmDebouncedSearch}:${cmSortBy}:${cmSortDir}:${cmLeadSourceFilter}`;
+
+  useEffect(() => {
+    if (
+      customerMappingStats &&
+      !customerMappingStale &&
+      !isBuildingCustomerMapping &&
+      !isLoadingCustomerMappingPage &&
+      customerMappingRows.length > 0
+    ) {
+      const cacheKey = lastCmQueryKeyRef.current || cmQueryKey;
+      lastCmQueryKeyRef.current = cacheKey;
+      cmPageCacheRef.current.set(cacheKey, {
+        rows: customerMappingRows,
+        totalFiltered: customerMappingTotalFiltered,
+      });
+    }
+  }, [
+    customerMappingStats,
+    customerMappingStale,
+    isBuildingCustomerMapping,
+    isLoadingCustomerMappingPage,
+    customerMappingRows,
+    customerMappingTotalFiltered,
+    cmQueryKey,
+  ]);
+
   useEffect(() => {
     if (subTab !== 'customerMapping') return;
-    if (!customerMappingStats || customerMappingStale || isBuildingCustomerMapping) return;
+    if (!customerMappingStats || customerMappingStale || isBuildingCustomerMapping || isCombiningAll) return;
+    if (lastCmQueryKeyRef.current === cmQueryKey && customerMappingRows.length > 0) return;
 
+    lastCmQueryKeyRef.current = cmQueryKey;
     onRequestCustomerMappingPage({
       start: (cmPage - 1) * cmPageSize,
       count: cmPageSize,
@@ -1057,6 +1198,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     customerMappingStats,
     customerMappingStale,
     isBuildingCustomerMapping,
+    isCombiningAll,
+    cmQueryKey,
+    customerMappingRows.length,
     cmPage,
     cmPageSize,
     cmDebouncedSearch,
@@ -1297,6 +1441,54 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     setSubTab('errors');
     if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
       onScanErrors();
+    }
+  };
+
+  const isPreCombining =
+    isCombiningAll ||
+    (Boolean(preCombinedSig) &&
+      (isBuildingCustomerMapping || isScanningErrors || isLoadingWrapups || isLoadingPreview));
+
+  const isAllDataCombined =
+    files.length > 0 &&
+    !isPreCombining &&
+    preCombinedSig === combinedConfigSig &&
+    Boolean(customerMappingStats) &&
+    !customerMappingStale &&
+    hasScannedErrors;
+
+  const handleCombineAllData = () => {
+    if (files.length === 0 || isInspecting || isCombining || isPreCombining) return;
+    setPreCombinedSig(combinedConfigSig);
+    const pageOneKey = `${combinedConfigSig}::1:${previewPageSize}:`;
+    const hasCachedPageOne = combinedPreviewCacheRef.current.has(pageOneKey);
+    if (!hasCachedPageOne) {
+      setPreviewPage(1);
+      setPreviewSearch('');
+      setDebouncedSearch('');
+    }
+    if (onCombineAllData) {
+      onCombineAllData({
+        previewPageSize,
+        skipPreview: hasCachedPageOne,
+        configSig: combinedConfigSig,
+      });
+      return;
+    }
+    if (wrapupItems.length === 0 && !isLoadingWrapups && onLoadWrapups) {
+      onLoadWrapups();
+    } else if (!hasScannedErrors && !isScanningErrors) {
+      onScanErrors();
+    } else if ((!customerMappingStats || customerMappingStale) && !isBuildingCustomerMapping) {
+      setCmPage(1);
+      onBuildCustomerMapping();
+    } else if (!hasCachedPageOne) {
+      onRequestPreview({
+        mode: 'combined',
+        start: 0,
+        count: previewPageSize,
+        search: '',
+      });
     }
   };
 
@@ -1575,6 +1767,23 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
+            onClick={() => handleOpenErrorsTab()}
+            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+              subTab === 'errors'
+                ? 'border-[#d97706] text-[#92400e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            <AlertTriangle
+              className={`h-3.5 w-3.5 ${
+                subTab === 'errors' ? 'text-[#d97706]' : hasScannedErrors && totalErrors > 0 ? 'text-[#d97706]' : 'text-[#94a3b8]'
+              }`}
+            />
+            <span>Error Data</span>
+          </button>
+
+          <button
+            type="button"
             disabled={files.length === 0 && !hasAnyExtraPreviewFile}
             onClick={() => {
               if (activeRefRolePreview) {
@@ -1662,23 +1871,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             />
             <span>Combined Summary</span>
           </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenErrorsTab()}
-            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
-              subTab === 'errors'
-                ? 'border-[#d97706] text-[#92400e]'
-                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
-            }`}
-          >
-            <AlertTriangle
-              className={`h-3.5 w-3.5 ${
-                subTab === 'errors' ? 'text-[#d97706]' : hasScannedErrors && totalErrors > 0 ? 'text-[#d97706]' : 'text-[#94a3b8]'
-              }`}
-            />
-            <span>Error Data</span>
-          </button>
         </nav>
       </div>
 
@@ -1733,10 +1925,44 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 <button
                   type="button"
                   disabled={
+                    files.length === 0 ||
+                    isInspecting ||
+                    isCombining ||
+                    isPreCombining ||
+                    isExportingCustomerMapping
+                  }
+                  onClick={handleCombineAllData}
+                  title="Pre-combine and pre-index all uploaded files once so subsequent tabs open instantly"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
+                    isAllDataCombined
+                      ? 'border border-[#86efac] bg-[#f0fdf4] text-[#15803d] hover:bg-[#dcfce7]'
+                      : 'bg-[#0f172a] hover:bg-[#1e293b] text-white'
+                  }`}
+                >
+                  {isPreCombining ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : isAllDataCombined ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Layers className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {isPreCombining
+                      ? `Combining ${Math.round(combineAllProgress?.percent ?? 0)}%`
+                      : isAllDataCombined
+                        ? 'All Data Combined'
+                        : 'Combine All Data'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
                     (stagedFiles.length === 0 && files.length === 0) ||
                     isCombining ||
                     isScanningErrors ||
                     isInspecting ||
+                    isPreCombining ||
                     isExportingCustomerMapping
                   }
                   onClick={() => {
@@ -1752,8 +1978,50 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   <X className="h-3.5 w-3.5" />
                   <span>Cancel</span>
                 </button>
+
+                {uploadCompleted && !isInspecting && !inspectBatchProgress && (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#15803d] whitespace-nowrap shrink-0 pl-1"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Uploaded successfully</span>
+                  </span>
+                )}
               </div>
             </div>
+
+            {isPreCombining && combineAllProgress && (
+              <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-semibold text-[#0f172a] min-w-0">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
+                    <span className="truncate">{combineAllProgress.phase}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-[#334155] shrink-0">
+                    {combineAllProgress.totalFiles !== undefined && combineAllProgress.totalFiles > 0 && (
+                      <span>
+                        Files: {combineAllProgress.filesDone ?? 0}/{combineAllProgress.totalFiles}
+                      </span>
+                    )}
+                    {combineAllProgress.rowsProcessed !== undefined && combineAllProgress.rowsProcessed > 0 && (
+                      <span>{combineAllProgress.rowsProcessed.toLocaleString()} rows</span>
+                    )}
+                    <LiveElapsedTimer startedAt={combineAllProgress.startedAt} />
+                    <span className="font-bold text-[#15803d]">
+                      {Math.min(100, Math.max(0, Math.round(combineAllProgress.percent)))}%
+                    </span>
+                  </div>
+                </div>
+                <div className="h-2 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#15803d] transition-[width] duration-150 ease-out"
+                    style={{ width: `${Math.min(100, Math.max(2, combineAllProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Section 1: Extra File (Main Cohort & All City Cold) */}
             <section className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
@@ -3147,10 +3415,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.timePeriod}
                           </td>
                           <td
-                            title={row.ansRatio.toFixed(6)}
+                            title={
+                              row.dialed > 0 && row.ans > 0 && row.ansRatio > 0
+                                ? row.ansRatio.toFixed(6)
+                                : ''
+                            }
                             className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right font-semibold text-[#0f172a]"
                           >
-                            {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
+                            {row.dialed > 0 && row.ans > 0 && row.ansRatio > 0
+                              ? `${(row.ansRatio * 100).toFixed(2)}%`
+                              : ''}
                           </td>
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                             {row.lastTalkingDate}
@@ -3219,20 +3493,28 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.disconnectedCall > 0 ? row.disconnectedCall.toLocaleString() : ''}
                           </td>
                           <td
-                            title={row.notRequiredNowRatio.toFixed(6)}
+                            title={
+                              row.ans > 0 && row.notRequiredNowRatio > 0
+                                ? row.notRequiredNowRatio.toFixed(6)
+                                : ''
+                            }
                             className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                           >
-                            {row.notRequiredNowRatio === 0
-                              ? '0%'
-                              : `${(row.notRequiredNowRatio * 100).toFixed(2)}%`}
+                            {row.ans > 0 && row.notRequiredNowRatio > 0
+                              ? `${(row.notRequiredNowRatio * 100).toFixed(2)}%`
+                              : ''}
                           </td>
                           <td
-                            title={row.disconnectedCallRatio.toFixed(6)}
+                            title={
+                              row.ans > 0 && row.disconnectedCallRatio > 0
+                                ? row.disconnectedCallRatio.toFixed(6)
+                                : ''
+                            }
                             className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]"
                           >
-                            {row.disconnectedCallRatio === 0
-                              ? '0%'
-                              : `${(row.disconnectedCallRatio * 100).toFixed(2)}%`}
+                            {row.ans > 0 && row.disconnectedCallRatio > 0
+                              ? `${(row.disconnectedCallRatio * 100).toFixed(2)}%`
+                              : ''}
                           </td>
                           <td
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap ${
@@ -3304,28 +3586,40 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   {isScanningErrors ? 'Scanning…' : 'Scan Errors'}
                 </button>
 
-                {onFixAllErrors && (
-                  <button
-                    type="button"
-                    disabled={
-                      files.length === 0 ||
-                      isScanningErrors ||
-                      isFixingErrors ||
-                      isInspecting ||
-                      isCombining
-                    }
-                    onClick={onFixAllErrors}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white disabled:opacity-50 cursor-pointer whitespace-nowrap shadow-xs transition-colors"
-                    title="Automatically fix all detected errors across all affected columns and rows using target column formats"
-                  >
-                    {isFixingErrors ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Wrench className="h-3.5 w-3.5" />
-                    )}
-                    <span>{isFixingErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
-                  </button>
-                )}
+                {onFixAllErrors && (() => {
+                  const canFixErrors =
+                    files.length > 0 &&
+                    hasScannedErrors &&
+                    totalErrors > 0 &&
+                    !isScanningErrors &&
+                    !isFixingErrors &&
+                    !isInspecting &&
+                    !isCombining;
+                  return (
+                    <button
+                      type="button"
+                      disabled={!canFixErrors}
+                      onClick={onFixAllErrors}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors ${
+                        canFixErrors
+                          ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer shadow-xs'
+                          : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed shadow-none'
+                      }`}
+                      title={
+                        hasScannedErrors && totalErrors === 0
+                          ? 'No errors detected to fix'
+                          : 'Automatically fix all detected errors across all affected columns and rows using target column formats'
+                      }
+                    >
+                      {isFixingErrors ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wrench className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isFixingErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
+                    </button>
+                  );
+                })()}
 
                 <div className="flex items-center gap-1 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-0.5 text-xs">
                   {(['all', 'date', 'hour', 'type'] as const).map((fKey) => (

@@ -6,6 +6,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
 import type {
+  CombineAllProgressState,
   CombineProgressState,
   CombinerPreviewState,
   CustomerMappingExportProgressState,
@@ -231,6 +232,22 @@ export default function App() {
   const stagedIdCounterRef = useRef(0);
   const [inspectBatchProgress, setInspectBatchProgress] =
     useState<InspectBatchProgressState | null>(null);
+  const [uploadCompleted, setUploadCompleted] = useState(false);
+  const [isCombiningAll, setIsCombiningAll] = useState(false);
+  const [combineAllProgress, setCombineAllProgress] =
+    useState<CombineAllProgressState | null>(null);
+  const combineAllTokenRef = useRef(0);
+  const combineAllWrapupWaiterRef = useRef<(() => void) | null>(null);
+  const combineAllErrorWaiterRef = useRef<(() => void) | null>(null);
+  const combineAllMappingWaiterRef = useRef<(() => void) | null>(null);
+  const combineAllPreviewWaiterRef = useRef<(() => void) | null>(null);
+  const combineAllPreviewRangeRef = useRef<{
+    basePct: number;
+    spanPct: number;
+    startedAt: number;
+    totalFiles: number;
+    stageLabel: string;
+  } | null>(null);
   const [combinerApplyRules, setCombinerApplyRules] = useState(true);
   const [combinerColumns, setCombinerColumns] = useState<ColumnConfig[]>([]);
   const [combinerSelectedColId, setCombinerSelectedColId] = useState<string | null>(null);
@@ -544,6 +561,11 @@ export default function App() {
             isLoading: false,
             progress: null,
           }));
+          if (scope === 'combiner' && combineAllWrapupWaiterRef.current) {
+            const resolve = combineAllWrapupWaiterRef.current;
+            combineAllWrapupWaiterRef.current = null;
+            resolve();
+          }
           break;
         }
         case 'PARSED': {
@@ -817,10 +839,22 @@ export default function App() {
           break;
         }
         case 'COMBINER_PREVIEW_PROGRESS': {
+          const pct = msg.percent ?? 0;
+          const phase = msg.phase || 'Preparing combined preview…';
           setCombinePreviewProgress({
-            phase: msg.phase || 'Preparing combined preview…',
-            percent: msg.percent ?? 0,
+            phase,
+            percent: pct,
           });
+          const range = combineAllPreviewRangeRef.current;
+          if (range) {
+            const mappedPct = range.basePct + (Math.min(100, Math.max(0, pct)) / 100) * range.spanPct;
+            setCombineAllProgress({
+              phase: `${range.stageLabel} · ${phase}`,
+              percent: Math.min(99, Math.round(mappedPct)),
+              totalFiles: range.totalFiles,
+              startedAt: range.startedAt,
+            });
+          }
           break;
         }
         case 'COMBINER_PREVIEW_DATA': {
@@ -843,19 +877,24 @@ export default function App() {
             });
             setIsLoadingCombinerPreview(false);
             setCombinePreviewProgress(null);
+            if (msg.mode === 'combined' && combineAllPreviewWaiterRef.current) {
+              const resolve = combineAllPreviewWaiterRef.current;
+              combineAllPreviewWaiterRef.current = null;
+              resolve();
+            }
           }
           break;
         }
         case 'ALL_FILES_INSPECTED': {
           setInspectBatchProgress(null);
           if (msg.errorCount > 0) {
-            showToast(
-              `Loaded ${msg.successCount}/${msg.totalFiles} files (${msg.errorCount} failed)`
+            setUploadCompleted(false);
+            setCombineError(
+              `Uploaded ${msg.successCount}/${msg.totalFiles} files (${msg.errorCount} failed)`
             );
           } else {
-            showToast(
-              `Ready: ${msg.totalFiles} ${msg.totalFiles === 1 ? 'file' : 'files'} (${(msg.totalRows ?? 0).toLocaleString()} rows)`
-            );
+            setCombineError(null);
+            setUploadCompleted(true);
           }
           break;
         }
@@ -893,6 +932,11 @@ export default function App() {
           setIsScanningErrors(false);
           setErrorScanProgress(null);
           if (errElapsed !== null) setErrorScanDurationMs(errElapsed);
+          if (combineAllErrorWaiterRef.current) {
+            const resolve = combineAllErrorWaiterRef.current;
+            combineAllErrorWaiterRef.current = null;
+            resolve();
+          }
           break;
         }
         case 'COMBINED_FIX_PROGRESS': {
@@ -1046,6 +1090,11 @@ export default function App() {
             sheetIndex: qState.sheetIndex ?? 0,
             leadSourceFilter: qState.leadSourceFilter ?? 'all',
           });
+          if (combineAllMappingWaiterRef.current) {
+            const resolve = combineAllMappingWaiterRef.current;
+            combineAllMappingWaiterRef.current = null;
+            resolve();
+          }
           break;
         }
         case 'CUSTOMER_MAPPING_PAGE': {
@@ -1251,6 +1300,30 @@ export default function App() {
           setReferenceProgress({ ordered: null, mainCohort: null, allCityCold: null });
           setWrapupModal((prev) => ({ ...prev, isLoading: false, progress: null }));
           setCombinerWrapupData((prev) => ({ ...prev, isLoading: false, progress: null }));
+          combineAllTokenRef.current++;
+          combineAllPreviewRangeRef.current = null;
+          setIsCombiningAll(false);
+          setCombineAllProgress(null);
+          if (combineAllWrapupWaiterRef.current) {
+            const resolve = combineAllWrapupWaiterRef.current;
+            combineAllWrapupWaiterRef.current = null;
+            resolve();
+          }
+          if (combineAllErrorWaiterRef.current) {
+            const resolve = combineAllErrorWaiterRef.current;
+            combineAllErrorWaiterRef.current = null;
+            resolve();
+          }
+          if (combineAllMappingWaiterRef.current) {
+            const resolve = combineAllMappingWaiterRef.current;
+            combineAllMappingWaiterRef.current = null;
+            resolve();
+          }
+          if (combineAllPreviewWaiterRef.current) {
+            const resolve = combineAllPreviewWaiterRef.current;
+            combineAllPreviewWaiterRef.current = null;
+            resolve();
+          }
           if (activeTabRef.current === 'combiner') {
             setCombineError(message);
             setOrderedCustomerError(message);
@@ -1264,6 +1337,30 @@ export default function App() {
     };
 
     const handleWorkerFatalError = (message: string) => {
+      combineAllTokenRef.current++;
+      combineAllPreviewRangeRef.current = null;
+      setIsCombiningAll(false);
+      setCombineAllProgress(null);
+      if (combineAllWrapupWaiterRef.current) {
+        const resolve = combineAllWrapupWaiterRef.current;
+        combineAllWrapupWaiterRef.current = null;
+        resolve();
+      }
+      if (combineAllErrorWaiterRef.current) {
+        const resolve = combineAllErrorWaiterRef.current;
+        combineAllErrorWaiterRef.current = null;
+        resolve();
+      }
+      if (combineAllMappingWaiterRef.current) {
+        const resolve = combineAllMappingWaiterRef.current;
+        combineAllMappingWaiterRef.current = null;
+        resolve();
+      }
+      if (combineAllPreviewWaiterRef.current) {
+        const resolve = combineAllPreviewWaiterRef.current;
+        combineAllPreviewWaiterRef.current = null;
+        resolve();
+      }
       setIsParsing(false);
       setParseProgress(null);
       setIsExporting(false);
@@ -2042,6 +2139,11 @@ export default function App() {
       }
 
       setCombineError(null);
+      setUploadCompleted(false);
+      combineAllTokenRef.current++;
+      combineAllPreviewRangeRef.current = null;
+      setIsCombiningAll(false);
+      setCombineAllProgress(null);
       initialCombinerErrorCountRef.current = null;
       setInitialCombinerErrorCount(null);
       setHasScannedErrors(false);
@@ -2130,13 +2232,13 @@ export default function App() {
                 });
               }
               if (summary.errorCount > 0) {
-                showToast(
-                  `Loaded ${summary.successCount}/${summary.totalFiles} files (${summary.errorCount} failed)`
+                setUploadCompleted(false);
+                setCombineError(
+                  `Uploaded ${summary.successCount}/${summary.totalFiles} files (${summary.errorCount} failed)`
                 );
               } else {
-                showToast(
-                  `Ready: ${summary.totalFiles} ${summary.totalFiles === 1 ? 'file' : 'files'} (${summary.totalRows.toLocaleString()} rows)`
-                );
+                setCombineError(null);
+                setUploadCompleted(true);
               }
             },
             onError: (message) => {
@@ -2358,6 +2460,11 @@ export default function App() {
     if (combinerPoolModulePromise) {
       void combinerPoolModulePromise.then((pool) => pool.clearCombinerPoolCache(id));
     }
+    combineAllTokenRef.current++;
+    combineAllPreviewRangeRef.current = null;
+    setIsCombiningAll(false);
+    setCombineAllProgress(null);
+    setUploadCompleted(false);
     workerRef.current?.postMessage({ type: 'REMOVE_COMBINER_FILE', id });
     setCombinerFiles((prev) => prev.filter((it) => it.id !== id));
     initialCombinerErrorCountRef.current = null;
@@ -2481,6 +2588,11 @@ export default function App() {
     setIsBuildingCustomerMapping(false);
     setCustomerMappingProgress(null);
     setCustomerMappingDurationMs(null);
+    combineAllTokenRef.current++;
+    combineAllPreviewRangeRef.current = null;
+    setIsCombiningAll(false);
+    setCombineAllProgress(null);
+    setUploadCompleted(false);
     setIsLoadingCustomerMappingPage(false);
     setIsExportingCustomerMapping(false);
     setCustomerMappingExportProgress(null);
@@ -3188,6 +3300,394 @@ export default function App() {
     );
   }, [combinerFiles, combinerOverrides, combinerApplyRules, handleBuildCustomerMappingForFiles]);
 
+  const handleCombineAllData = useCallback(
+    async (opts: { previewPageSize: 50 | 100; skipPreview: boolean; configSig: string }) => {
+      if (combinerFiles.length === 0) return;
+      const token = ++combineAllTokenRef.current;
+      const startedAt = Date.now();
+      const totalFiles = combinerFiles.length;
+      const worker = ensureWorker();
+      const customCols = combinerColumnsRef.current;
+      const effectiveAutoFix = combinerAutoFixRef.current;
+
+      const yieldTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      const needWrapups = combinerWrapupData.items.length === 0 && !combinerWrapupData.isLoading;
+      const needErrors = !hasScannedErrors && !isScanningErrors;
+      const needMapping = (!customerMappingStats || customerMappingStale) && !isBuildingCustomerMapping;
+      const needPreview = !opts.skipPreview;
+
+      const stages: Array<{ key: 'wrapups' | 'errors' | 'mapping' | 'preview'; weight: number }> = [];
+      if (needWrapups) stages.push({ key: 'wrapups', weight: 12 });
+      if (needErrors) stages.push({ key: 'errors', weight: 22 });
+      if (needMapping) stages.push({ key: 'mapping', weight: 36 });
+      if (needPreview) stages.push({ key: 'preview', weight: 30 });
+
+      if (stages.length === 0) {
+        setCombineAllProgress(null);
+        setIsCombiningAll(false);
+        return;
+      }
+
+      const totalWeight = stages.reduce((sum, s) => sum + s.weight, 0);
+      const getRange = (key: 'wrapups' | 'errors' | 'mapping' | 'preview') => {
+        let cursor = 0;
+        for (const s of stages) {
+          const span = (s.weight / totalWeight) * 100;
+          if (s.key === key) return { base: cursor, span };
+          cursor += span;
+        }
+        return { base: 0, span: 100 };
+      };
+      const stageCount = stages.length;
+      let stageOrdinal = 0;
+
+      setCombineError(null);
+      setIsCombiningAll(true);
+      setCombineAllProgress({
+        phase: `Starting combine pipeline (${stageCount} ${stageCount === 1 ? 'stage' : 'stages'})…`,
+        percent: 1,
+        filesDone: 0,
+        totalFiles,
+        rowsProcessed: 0,
+        startedAt,
+      });
+
+      try {
+        if (needWrapups) {
+          stageOrdinal++;
+          const stageLabel = `Stage ${stageOrdinal}/${stageCount} · Scanning Wrap-up values`;
+          const { base, span } = getRange('wrapups');
+          setCombineAllProgress({
+            phase: `${stageLabel}…`,
+            percent: Math.round(base),
+            filesDone: 0,
+            totalFiles,
+            rowsProcessed: 0,
+            startedAt,
+          });
+          await yieldTick();
+          if (token !== combineAllTokenRef.current) return;
+
+          setCombinerWrapupData((prev) => ({
+            ...prev,
+            isLoading: true,
+            progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
+          }));
+
+          if (totalFiles > 1) {
+            const { runPooledWrapups } = await loadCombinerPool();
+            if (token !== combineAllTokenRef.current) return;
+            await runPooledWrapups({
+              files: combinerFiles,
+              applyRules: combinerApplyRules,
+              overrides: combinerOverrides,
+              onProgress: (prog) => {
+                if (token !== combineAllTokenRef.current) return;
+                setCombinerWrapupData((prev) =>
+                  prev.isLoading ? { ...prev, progress: prog } : prev
+                );
+                const mapped = base + (Math.min(100, Math.max(0, prog.percent)) / 100) * span;
+                setCombineAllProgress({
+                  phase: `${stageLabel} · ${prog.phase}`,
+                  percent: Math.min(99, Math.round(mapped)),
+                  totalFiles,
+                  rowsProcessed: prog.rowsLoaded,
+                  startedAt,
+                });
+              },
+              onComplete: (res) => {
+                setCombinerWrapupData({
+                  columnName: res.columnName,
+                  totalRows: res.totalRows,
+                  items: res.items,
+                  isLoading: false,
+                  progress: null,
+                });
+              },
+              onError: (message) => {
+                setCombinerWrapupData((prev) => ({ ...prev, isLoading: false, progress: null }));
+                setCombineError(message);
+                showToast(message);
+              },
+            });
+          } else {
+            await new Promise<void>((resolve) => {
+              combineAllWrapupWaiterRef.current = resolve;
+              worker.postMessage({
+                type: 'GET_COMBINED_UNIQUE_WRAPUPS',
+                files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+                applyRules: combinerApplyRules,
+                overrides: combinerOverrides,
+              });
+            });
+          }
+          if (token !== combineAllTokenRef.current) return;
+        }
+
+        if (needErrors) {
+          stageOrdinal++;
+          const stageLabel = `Stage ${stageOrdinal}/${stageCount} · Scanning Error Data`;
+          const { base, span } = getRange('errors');
+          setCombineAllProgress({
+            phase: `${stageLabel}…`,
+            percent: Math.round(base),
+            filesDone: 0,
+            totalFiles,
+            rowsProcessed: 0,
+            startedAt,
+          });
+          await yieldTick();
+          if (token !== combineAllTokenRef.current) return;
+
+          errorScanStartRef.current = performance.now();
+          setErrorScanDurationMs(null);
+          setIsScanningErrors(true);
+          setLastFixSummary(null);
+          setErrorScanProgress({
+            phase: 'Scanning files for errors…',
+            rowsScanned: 0,
+            errorsFound: 0,
+            percent: 2,
+            filesDone: 0,
+            totalFiles,
+            startedAt,
+          });
+
+          if (totalFiles > 1) {
+            const { runPooledScanErrors } = await loadCombinerPool();
+            if (token !== combineAllTokenRef.current) return;
+            await runPooledScanErrors({
+              files: combinerFiles,
+              applyRules: combinerApplyRules,
+              globalStrategy: globalErrorHandling,
+              customColumns: customCols.length > 0 ? customCols : undefined,
+              autoFix: effectiveAutoFix,
+              overrides: combinerOverrides,
+              wrapupMap: combinerWrapupMap,
+              onProgress: (prog) => {
+                if (token !== combineAllTokenRef.current) return;
+                setErrorScanProgress({ ...prog, startedAt });
+                const mapped = base + (Math.min(100, Math.max(0, prog.percent)) / 100) * span;
+                setCombineAllProgress({
+                  phase: `${stageLabel} · ${prog.phase}`,
+                  percent: Math.min(99, Math.round(mapped)),
+                  filesDone: prog.filesDone,
+                  totalFiles: prog.totalFiles ?? totalFiles,
+                  rowsProcessed: prog.rowsScanned,
+                  startedAt,
+                });
+              },
+              onComplete: (res) => {
+                const errElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
+                if (initialCombinerErrorCountRef.current === null) {
+                  initialCombinerErrorCountRef.current = res.totalErrors;
+                  setInitialCombinerErrorCount(res.totalErrors);
+                }
+                setErrorHeaders(res.headers);
+                setErrorColumns(res.columns);
+                setErrorRows(res.errorRows);
+                setTotalErrors(res.totalErrors);
+                setTotalRowsScanned(res.totalRowsScanned);
+                setErrorsCapped(res.capped);
+                setErrorFileSummaries(res.fileErrorSummaries ?? []);
+                setErrorColumnSummaries(res.columnErrorSummaries ?? []);
+                setHasScannedErrors(true);
+                setIsScanningErrors(false);
+                setErrorScanProgress(null);
+                setErrorScanDurationMs(errElapsed);
+              },
+              onError: (message) => {
+                setIsScanningErrors(false);
+                setErrorScanProgress(null);
+                setCombineError(message);
+                showToast(message);
+              },
+            });
+          } else {
+            await new Promise<void>((resolve) => {
+              combineAllErrorWaiterRef.current = resolve;
+              worker.postMessage({
+                type: 'SCAN_COMBINED_ERRORS',
+                files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+                applyRules: combinerApplyRules,
+                globalStrategy: globalErrorHandling,
+                overrides: combinerOverrides,
+                wrapupMap: combinerWrapupMap,
+                customColumns: customCols.length > 0 ? customCols : undefined,
+                autoFix: effectiveAutoFix,
+              });
+            });
+          }
+          if (token !== combineAllTokenRef.current) return;
+        }
+
+        if (needMapping) {
+          stageOrdinal++;
+          const stageLabel = `Stage ${stageOrdinal}/${stageCount} · Building Customer Mapping & Summary`;
+          const { base, span } = getRange('mapping');
+          setCombineAllProgress({
+            phase: `${stageLabel}…`,
+            percent: Math.round(base),
+            filesDone: 0,
+            totalFiles,
+            rowsProcessed: 0,
+            startedAt,
+          });
+          await yieldTick();
+          if (token !== combineAllTokenRef.current) return;
+
+          setCustomerMappingSource('combiner');
+          setCustomerMappingStale(false);
+          customerMappingStartRef.current = performance.now();
+          setCustomerMappingDurationMs(null);
+          setIsBuildingCustomerMapping(true);
+          setCustomerMappingProgress({
+            phase: 'Grouping calls by MSISDN…',
+            rowsProcessed: 0,
+            uniqueCustomers: 0,
+            percent: 2,
+            filesDone: 0,
+            totalFiles,
+            startedAt,
+          });
+
+          const effectiveRange = customerMappingDateRangeRef.current;
+          const recentRangeConfig: CustomerMappingRecentRangeConfig | null = buildCustomRangeConfig(
+            effectiveRange.startDate,
+            effectiveRange.endDate
+          );
+
+          const { runPooledCustomerMapping } = await loadCombinerPool();
+          if (token !== combineAllTokenRef.current || workerRef.current !== worker) return;
+
+          let mappingFailed = false;
+          const mappingReadyPromise = new Promise<void>((resolve) => {
+            combineAllMappingWaiterRef.current = resolve;
+          });
+
+          await runPooledCustomerMapping({
+            files: combinerFiles,
+            applyRules: combinerApplyRules,
+            overrides: combinerOverrides,
+            wrapupMap: combinerWrapupMap,
+            recentRangeConfig,
+            primaryWorker: worker,
+            onProgress: (prog) => {
+              if (token !== combineAllTokenRef.current) return;
+              setCustomerMappingProgress({ ...prog, startedAt });
+              const mapped = base + (Math.min(100, Math.max(0, prog.percent)) / 100) * span;
+              setCombineAllProgress({
+                phase: `${stageLabel} · ${prog.phase}`,
+                percent: Math.min(99, Math.round(mapped)),
+                filesDone: prog.filesDone,
+                totalFiles: prog.totalFiles,
+                rowsProcessed: prog.rowsProcessed,
+                startedAt,
+              });
+            },
+            onError: (message) => {
+              mappingFailed = true;
+              setIsBuildingCustomerMapping(false);
+              setCustomerMappingProgress(null);
+              setCombineError(message);
+              showToast(message);
+              if (combineAllMappingWaiterRef.current) {
+                const resolve = combineAllMappingWaiterRef.current;
+                combineAllMappingWaiterRef.current = null;
+                resolve();
+              }
+            },
+          });
+
+          if (!mappingFailed && token === combineAllTokenRef.current) {
+            await mappingReadyPromise;
+          }
+          if (token !== combineAllTokenRef.current) return;
+        }
+
+        if (needPreview) {
+          stageOrdinal++;
+          const stageLabel = `Stage ${stageOrdinal}/${stageCount} · Indexing Combined Preview`;
+          const { base, span } = getRange('preview');
+          combineAllPreviewRangeRef.current = {
+            basePct: base,
+            spanPct: span,
+            startedAt,
+            totalFiles,
+            stageLabel,
+          };
+          setCombineAllProgress({
+            phase: `${stageLabel}…`,
+            percent: Math.round(base),
+            totalFiles,
+            startedAt,
+          });
+          await yieldTick();
+          if (token !== combineAllTokenRef.current) return;
+
+          const reqId = ++combinerPreviewReqIdRef.current;
+          setIsLoadingCombinerPreview(true);
+          await new Promise<void>((resolve) => {
+            combineAllPreviewWaiterRef.current = resolve;
+            worker.postMessage({
+              type: 'GET_COMBINER_PREVIEW_PAGE',
+              requestId: reqId,
+              mode: 'combined',
+              files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+              start: 0,
+              count: opts.previewPageSize,
+              search: '',
+              applyRules: combinerApplyRules,
+              globalStrategy: globalErrorHandling,
+              overrides: combinerOverrides,
+              wrapupMap: combinerWrapupMap,
+              customColumns: customCols.length > 0 ? customCols : undefined,
+              autoFix: effectiveAutoFix,
+            });
+          });
+          combineAllPreviewRangeRef.current = null;
+          if (token !== combineAllTokenRef.current) return;
+        }
+
+        setCombineAllProgress({
+          phase: 'All data combined and ready',
+          percent: 100,
+          filesDone: totalFiles,
+          totalFiles,
+          startedAt,
+        });
+        await yieldTick();
+      } finally {
+        if (token === combineAllTokenRef.current) {
+          combineAllPreviewRangeRef.current = null;
+          combineAllWrapupWaiterRef.current = null;
+          combineAllErrorWaiterRef.current = null;
+          combineAllMappingWaiterRef.current = null;
+          combineAllPreviewWaiterRef.current = null;
+          setIsCombiningAll(false);
+          setCombineAllProgress(null);
+        }
+      }
+    },
+    [
+      combinerFiles,
+      combinerWrapupData.items.length,
+      combinerWrapupData.isLoading,
+      hasScannedErrors,
+      isScanningErrors,
+      customerMappingStats,
+      customerMappingStale,
+      isBuildingCustomerMapping,
+      combinerApplyRules,
+      combinerOverrides,
+      combinerWrapupMap,
+      globalErrorHandling,
+      ensureWorker,
+      showToast,
+    ]
+  );
+
   const organizerSourceItems = useMemo<CombinerFileItem[]>(() => {
     const file = singleFileRef.current;
     if (!file || !meta) return [];
@@ -3458,6 +3958,10 @@ export default function App() {
             onRemoveStagedFile={handleRemoveStagedFile}
             onClearStagedFiles={handleClearStagedFiles}
             onUploadStagedFiles={handleUploadStagedFiles}
+            uploadCompleted={uploadCompleted}
+            isCombiningAll={isCombiningAll}
+            combineAllProgress={combineAllProgress}
+            onCombineAllData={handleCombineAllData}
             inspectBatchProgress={inspectBatchProgress}
             onAddFiles={handleAddCombinerFiles}
             onRemoveFile={handleRemoveCombinerFile}

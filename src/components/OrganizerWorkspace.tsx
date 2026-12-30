@@ -7,6 +7,7 @@ import {
   Eye,
   FileSpreadsheet,
   FolderOpen,
+  Layers,
   Loader2,
   RotateCcw,
   SlidersHorizontal,
@@ -46,8 +47,10 @@ import type {
 
 export type OrganizerSubTab =
   | 'filesFolders'
+  | 'errorsOnly'
   | 'filePreview'
   | 'mapping'
+  | 'combinedPreview'
   | 'customerMapping'
   | 'combinedSummary';
 
@@ -319,8 +322,15 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
     [referenceFiles]
   );
 
+  const hasSingleErrors = hasScannedSingleErrors && singleErrorRowCount > 0;
+
   const handleOpenSubTab = (tab: OrganizerSubTab) => {
     onChangeSubTab(tab);
+    if (tab === 'errorsOnly' && !errorsOnly) {
+      onToggleErrorsOnly();
+    } else if ((tab === 'filePreview' || tab === 'combinedPreview') && errorsOnly) {
+      onToggleErrorsOnly();
+    }
     if (
       (tab === 'customerMapping' || tab === 'combinedSummary') &&
       hasSourceFile &&
@@ -431,13 +441,26 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             <Eye className="h-3 w-3" />
             Error preview
           </button>
-          {isFilePreview && onFixAllSingleErrors && (
+          {(isFilePreview || activeSubTab === 'errorsOnly') && onFixAllSingleErrors && (
             <button
               type="button"
-              disabled={isFixingSingleErrors || isScanningSingleErrors || meta.isCountingRows}
+              disabled={
+                !hasSingleErrors ||
+                isFixingSingleErrors ||
+                isScanningSingleErrors ||
+                meta.isCountingRows
+              }
               onClick={onFixAllSingleErrors}
-              title="Automatically fix all detected errors across rows using target column formats"
-              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded border border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
+              title={
+                hasSingleErrors
+                  ? 'Automatically fix all detected errors across rows using target column formats'
+                  : 'No errors detected to fix'
+              }
+              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                hasSingleErrors && !isFixingSingleErrors && !isScanningSingleErrors && !meta.isCountingRows
+                  ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer'
+                  : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed'
+              }`}
             >
               {isFixingSingleErrors ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -568,8 +591,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           {(
             [
               { id: 'filesFolders' as OrganizerSubTab, label: 'Files & Folders', icon: FolderOpen },
+              { id: 'errorsOnly' as OrganizerSubTab, label: 'Errors Only', icon: AlertTriangle },
               { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               { id: 'mapping' as OrganizerSubTab, label: 'Mapping', icon: Tag },
+              { id: 'combinedPreview' as OrganizerSubTab, label: 'Combined Preview', icon: Layers },
               {
                 id: 'customerMapping' as OrganizerSubTab,
                 label: 'Customer Mapping Data',
@@ -583,8 +608,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             ] as const
           ).map(({ id, label, icon: Icon }) => {
             const isActive = activeSubTab === id;
+            const isErrTab = id === 'errorsOnly';
             const disabled =
-              (id === 'customerMapping' || id === 'combinedSummary') && !hasSourceFile;
+              (id === 'customerMapping' || id === 'combinedSummary' || id === 'combinedPreview') &&
+              !hasSourceFile;
             return (
               <button
                 key={id}
@@ -593,11 +620,23 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 onClick={() => handleOpenSubTab(id)}
                 className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
                   isActive
-                    ? 'border-[#15803d] text-[#0f172a]'
+                    ? isErrTab
+                      ? 'border-[#d97706] text-[#92400e]'
+                      : 'border-[#15803d] text-[#0f172a]'
                     : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
-                <Icon className={`h-3.5 w-3.5 ${isActive ? 'text-[#15803d]' : 'text-[#94a3b8]'}`} />
+                <Icon
+                  className={`h-3.5 w-3.5 ${
+                    isActive
+                      ? isErrTab
+                        ? 'text-[#d97706]'
+                        : 'text-[#15803d]'
+                      : isErrTab && hasSingleErrors
+                        ? 'text-[#d97706]'
+                        : 'text-[#94a3b8]'
+                  }`}
+                />
                 <span>{label}</span>
               </button>
             );
@@ -834,8 +873,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </div>
             </section>
           </div>
-        ) : activeSubTab === 'filePreview' ? (
-          /* FILE PREVIEW TAB — Mirrors full Files functionality & actions (scoped to File Data Organizer) */
+        ) : activeSubTab === 'errorsOnly' ? (
+          /* ERRORS ONLY TAB — Filtered error view with Fix All Errors */
+          renderFilesSubTab(false)
+        ) : activeSubTab === 'filePreview' || activeSubTab === 'combinedPreview' ? (
+          /* FILE PREVIEW / COMBINED PREVIEW TAB — Mirrors full Files functionality & actions */
           renderFilesSubTab(true)
         ) : activeSubTab === 'mapping' ? (
           /* MAPPING TAB — Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
