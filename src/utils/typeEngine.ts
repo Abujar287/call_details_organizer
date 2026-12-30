@@ -1038,14 +1038,25 @@ export function extractDateOnly(
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
 }
 
+const dateParseCache = new Map<string, number>();
+
 export function parseDateTimeTimestampMs(
   raw: string | undefined | null,
   orderHint: 'DMY' | 'MDY' = 'DMY',
   expectedMonthKey?: string | null
 ): number {
+  if (!raw) return NaN;
+  const key = `${raw}|${orderHint}|${expectedMonthKey ?? ''}`;
+  const cached = dateParseCache.get(key);
+  if (cached !== undefined) return cached;
   const parts = parseDatePartsSmart(raw, orderHint, expectedMonthKey);
-  if (!parts) return NaN;
-  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  if (!parts) {
+    dateParseCache.set(key, NaN);
+    return NaN;
+  }
+  const ms = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  dateParseCache.set(key, ms);
+  return ms;
 }
 
 export function formatTimestampUtc(ms: number): string {

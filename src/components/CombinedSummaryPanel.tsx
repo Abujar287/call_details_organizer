@@ -369,39 +369,58 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {row2.map((card) => renderRowCard(card, 'forest'))}
               </div>
 
-              {/* Period-Scoped Summary Header Block */}
-              {hideConversionSummary && recentRangeLabel && (
-                <div className="rounded-xl border border-[#bbf7d0] bg-[#ecfdf5]/70 p-4 space-y-2 shadow-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#065f46]">
-                      Period-Scoped Metrics ({recentRangeLabel})
-                    </span>
-                    <span className="font-numeric tabular-nums text-xs text-[#166534] font-medium">
-                      Filtered range summary
-                    </span>
+              {/* Period-Scoped Summary Banner & 4 Required Summaries */}
+              {(() => {
+                const rcLabel = recentRangeLabel ?? customerMappingStats?.recentRangeLabel;
+                const rcStartDate = customerMappingStats?.recentRangeStartDate ?? '';
+                const rcEndDate = customerMappingStats?.recentRangeEndDate ?? '';
+                const rSummary = customerMappingStats?.recentSummary;
+                if (!rcLabel) return null;
+                return (
+                  <div className="w-full space-y-4 pt-2">
+                    <div className="rounded-xl border border-[#a7f3d0] bg-[#ecfdf5] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                      <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#065f46]">
+                        <span>Period Summary ({rcLabel}):</span>
+                        <span className="font-numeric tabular-nums text-[#047857]">
+                          {rcStartDate || 'Start'} to {rcEndDate || 'End'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-semibold text-[#047857] bg-white px-3 py-1 rounded-lg border border-[#a7f3d0]">
+                        Computed from Required Columns
+                      </span>
+                    </div>
+
+                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {renderBreakdownTable(
+                        'Time Period Wise Summary (Required)',
+                        'Time Period Required',
+                        rSummary?.timePeriodBreakdown ?? [],
+                        'No period time period data available.'
+                      )}
+                      {renderBreakdownTable(
+                        'Answer Ratio Wise Summary (Required)',
+                        'Answer Ratio Required',
+                        rSummary?.answerRatioBreakdown ?? [],
+                        'No period answer ratio data available.'
+                      )}
+                      {renderBreakdownTable(
+                        'Category Wise Summary (Required)',
+                        'Category Required',
+                        rSummary?.categoryBreakdown ?? [],
+                        'No period category data available.'
+                      )}
+                    </div>
+                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {renderBreakdownTable(
+                        'Final Call Status Wise Summary (Required)',
+                        'Final Call Status Required',
+                        rSummary?.finalCallStatusBreakdown ?? [],
+                        'No period call status data available.'
+                      )}
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
-                      <span className="text-[11px] font-medium text-[#047857]">Dial ({recentRangeLabel})</span>
-                      <span className="mt-1 font-numeric text-xl font-bold text-[#064e3b] tabular-nums">
-                        {recentDialCount.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
-                      <span className="text-[11px] font-medium text-[#047857]">Answer ({recentRangeLabel})</span>
-                      <span className="mt-1 font-numeric text-xl font-bold text-[#064e3b] tabular-nums">
-                        {recentAnsCount.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="rounded-lg border border-[#a7f3d0] bg-white p-3 flex flex-col justify-between">
-                      <span className="text-[11px] font-medium text-[#047857]">Answer Ratio ({recentRangeLabel})</span>
-                      <span className="mt-1 font-numeric text-xl font-bold text-[#1d4ed8] tabular-nums">
-                        {recentAnsRatioPct}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Row 3: DND / Call Outcomes (only separate when Row 2 includes conversion cards) */}
               {!hideConversionSummary && (

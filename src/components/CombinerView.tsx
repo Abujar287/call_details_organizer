@@ -3046,9 +3046,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           Final_Lead_Mapping: 'finalLeadMapping',
                         };
                         if (recentRangeLabel) {
-                          sortKeyMap[`Dial (${recentRangeLabel})`] = 'recentDial';
-                          sortKeyMap[`Answer (${recentRangeLabel})`] = 'recentAns';
-                          sortKeyMap[`Answer Ratio (${recentRangeLabel})`] = 'recentAnsRatio';
+                          sortKeyMap['Dial Required'] = 'recentDial';
+                          sortKeyMap['Answer Required'] = 'recentAns';
+                          sortKeyMap['Answer Ratio Required'] = 'recentAnsRatio';
+                          sortKeyMap['Time Period Required'] = 'recentTimePeriod';
+                          sortKeyMap['Category Required'] = 'recentCategory';
+                          sortKeyMap['Final Call Status Required'] = 'recentFinalCallStatus';
                         }
                         const sortField = sortKeyMap[header];
                         const isStickyMsisdn = header === 'MSISDN';
@@ -3060,7 +3063,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           header !== 'Final Call Status' &&
                           header !== 'Customer_Status_Details' &&
                           header !== 'Final_DND_Status' &&
-                          header !== 'Final_Lead_Mapping';
+                          header !== 'Final_Lead_Mapping' &&
+                          header !== 'Time Period Required' &&
+                          header !== 'Category Required' &&
+                          header !== 'Final Call Status Required';
 
                         return (
                           <th

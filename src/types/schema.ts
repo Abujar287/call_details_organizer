@@ -259,18 +259,17 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
   if (!recentRangeLabel || !recentRangeLabel.trim()) {
     return base;
   }
-  const cleanLabel = recentRangeLabel.trim();
   const leadMapIdx = base.indexOf('Final_Lead_Mapping');
   const insertAt = leadMapIdx >= 0 ? leadMapIdx + 1 : base.length;
   base.splice(
     insertAt,
     0,
-    `Dial (${cleanLabel})`,
-    `Answer (${cleanLabel})`,
-    `Answer Ratio (${cleanLabel})`,
-    `Time Period (${cleanLabel})`,
-    `Category (${cleanLabel})`,
-    `Final Call Status (${cleanLabel})`
+    'Dial Required',
+    'Answer Required',
+    'Answer Ratio Required',
+    'Time Period Required',
+    'Category Required',
+    'Final Call Status Required'
   );
   return base;
 }
@@ -354,6 +353,7 @@ export interface CustomerMappingSummaryStats {
   leadSourceCounts?: CustomerMappingLeadSourceCounts;
   unmatchedLeadStatusCount?: number;
   summary?: CustomerMappingCombinedSummary;
+  recentSummary?: CustomerMappingCombinedSummary;
   recentRangeLabel?: string | null;
   recentRangeStartDate?: string | null;
   recentRangeEndDate?: string | null;

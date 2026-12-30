@@ -6865,6 +6865,71 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     })),
     customerStatusBreakdown: sortCustomerStatus(customerStatusMap),
   };
+
+  if (store.stats.recentRangeLabel && store.recentDial) {
+    const rTimePeriodMap = new Map<string, number>();
+    const rCategoryMap = new Map<string, number>();
+    const rAnsRatioBuckets = new Uint32Array(9);
+    let r30s = 0, r30p = 0, r45p = 0, r80p = 0, rNoAns = 0;
+
+    for (let i = 0; i < n; i++) {
+      const rDials = store.recentDial[i] ?? 0;
+      if (rDials > 0) {
+        const rAns = store.recentAns[i] ?? 0;
+        const rPct = (rAns / rDials) * 100;
+        let bIdx = Math.floor(rPct / 10);
+        if (bIdx > 8) bIdx = 8;
+        if (bIdx < 0) bIdx = 0;
+        rAnsRatioBuckets[bIdx]++;
+
+        const tp = computeRecentTimePeriod(store, i);
+        if (tp && tp !== '-') {
+          rTimePeriodMap.set(tp, (rTimePeriodMap.get(tp) ?? 0) + 1);
+        }
+
+        const cat = computeRecentCategory(store, i, lservArr[i], joinedStrTable[store.leadMappingIdArr[i]] ?? '');
+        if (cat) {
+          rCategoryMap.set(cat, (rCategoryMap.get(cat) ?? 0) + 1);
+        }
+
+        const fcs = computeRecentFinalCallStatus(store, i);
+        if (fcs === '30S') r30s++;
+        else if (fcs === '30+ S') r30p++;
+        else if (fcs === '45+ S') r45p++;
+        else if (fcs === '80+ S') r80p++;
+        else rNoAns++;
+      }
+    }
+
+    store.stats.recentSummary = {
+      neverAnswer: 0,
+      finalCallStatus30s: r30s,
+      finalCallStatus30Plus: r30p,
+      finalCallStatus45Plus: r45p,
+      finalCallStatus80Plus: r80p,
+      finalCallStatusNoAns: rNoAns,
+      totalTsOrder: 0,
+      totalNotRequiredNow: 0,
+      notRequiredNowCustomers: 0,
+      outOfArea: 0,
+      neverCallAgain: 0,
+      timePeriodBreakdown: sortTimePeriod(rTimePeriodMap),
+      answerRatioBreakdown: ansRatioLabels.map((label, idx) => ({
+        label,
+        count: rAnsRatioBuckets[idx],
+      })),
+      categoryBreakdown: sortCategory(rCategoryMap),
+      finalCallStatusBreakdown: [
+        { label: '30S', count: r30s },
+        { label: '30+ S', count: r30p },
+        { label: '45+ S', count: r45p },
+        { label: '80+ S', count: r80p },
+        { label: 'No Ans', count: rNoAns },
+      ],
+    };
+  } else {
+    delete store.stats.recentSummary;
+  }
   const uniques = collectUniqueLeadStatuses();
   store.stats.unmatchedLeadStatusCount = countUnmatchedLeadStatuses(uniques);
 
@@ -8326,13 +8391,6 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     }
 
-    if (inRecentRange) {
-      buckets.recentDial[slot]++;
-      if (isAns) {
-        buckets.recentAns[slot]++;
-      }
-    }
-
     if (isAns && parsedDtMs !== null && Number.isFinite(parsedDtMs)) {
       if (parsedDtMs > buckets.maxTalkingDateMs[slot]) {
         buckets.maxTalkingDateMs[slot] = parsedDtMs;
@@ -8340,18 +8398,24 @@ async function accumulateCustomerMappingSingleFile(params: {
     }
 
     // talktime_mapping (auto-computed from Talktime_In_Sec > 0 when rules enabled)
+    let talkMapBucket = -1; // 0=s30, 1=s30Plus, 2=s45Plus, 3=s80Plus
     if (applyRules && idxInfo.talkSecCol >= 0 && Number.isFinite(talkSec)) {
-      if (talkSec > 80) buckets.s80Plus[slot]++;
-      else if (talkSec > 45) buckets.s45Plus[slot]++;
-      else if (talkSec > 30) buckets.s30Plus[slot]++;
-      else if (talkSec > 0) buckets.s30[slot]++;
+      if (talkSec > 80) talkMapBucket = 3;
+      else if (talkSec > 45) talkMapBucket = 2;
+      else if (talkSec > 30) talkMapBucket = 1;
+      else if (talkSec > 0) talkMapBucket = 0;
     } else if (idxInfo.talkMapCol >= 0) {
       const tm = (rawRow[idxInfo.talkMapCol] ?? '').trim();
-      if (tm === '30S') buckets.s30[slot]++;
-      else if (tm === '30+ S') buckets.s30Plus[slot]++;
-      else if (tm === '45+ S') buckets.s45Plus[slot]++;
-      else if (tm === '80+ S') buckets.s80Plus[slot]++;
+      if (tm === '30S') talkMapBucket = 0;
+      else if (tm === '30+ S') talkMapBucket = 1;
+      else if (tm === '45+ S') talkMapBucket = 2;
+      else if (tm === '80+ S') talkMapBucket = 3;
     }
+
+    if (talkMapBucket === 0) buckets.s30[slot]++;
+    else if (talkMapBucket === 1) buckets.s30Plus[slot]++;
+    else if (talkMapBucket === 2) buckets.s45Plus[slot]++;
+    else if (talkMapBucket === 3) buckets.s80Plus[slot]++;
 
     // Time_Period resolved directly to bucket index 0..6 (zero string allocation!)
     let periodBucket = -1;
@@ -8389,6 +8453,18 @@ async function accumulateCustomerMappingSingleFile(params: {
       periodBucket = periodStringToBucket(rawRow[idxInfo.periodCol] ?? '');
     }
     if (periodBucket >= 0) incrementPeriodBucket(buckets, slot, periodBucket);
+
+    if (inRecentRange) {
+      buckets.recentDial[slot]++;
+      if (isAns) {
+        buckets.recentAns[slot]++;
+      }
+      if (talkMapBucket === 0) buckets.recentS30[slot]++;
+      else if (talkMapBucket === 1) buckets.recentS30Plus[slot]++;
+      else if (talkMapBucket === 2) buckets.recentS45Plus[slot]++;
+      else if (talkMapBucket === 3) buckets.recentS80Plus[slot]++;
+      if (periodBucket >= 0) incrementRecentPeriodBucket(buckets, slot, periodBucket);
+    }
 
     // Wrap-up Description (disposition + DND)
     if (idxInfo.wrapCol >= 0) {
@@ -8605,13 +8681,6 @@ async function accumulateCustomerMappingSingleFile(params: {
           }
         }
 
-        if (inRecentRange) {
-          buckets.recentDial[slot]++;
-          if (isAns) {
-            buckets.recentAns[slot]++;
-          }
-        }
-
         if (isAns && rowTsMs !== null && Number.isFinite(rowTsMs)) {
           if (rowTsMs > buckets.maxTalkingDateMs[slot]) {
             buckets.maxTalkingDateMs[slot] = rowTsMs;
@@ -8619,18 +8688,24 @@ async function accumulateCustomerMappingSingleFile(params: {
         }
 
         // talktime_mapping (auto-computed from Talktime_In_Sec > 0 when rules enabled)
+        let talkMapBucket = -1; // 0=s30, 1=s30Plus, 2=s45Plus, 3=s80Plus
         if (applyRules && talkSecC >= 0 && Number.isFinite(talkSec)) {
-          if (talkSec > 80) buckets.s80Plus[slot]++;
-          else if (talkSec > 45) buckets.s45Plus[slot]++;
-          else if (talkSec > 30) buckets.s30Plus[slot]++;
-          else if (talkSec > 0) buckets.s30[slot]++;
+          if (talkSec > 80) talkMapBucket = 3;
+          else if (talkSec > 45) talkMapBucket = 2;
+          else if (talkSec > 30) talkMapBucket = 1;
+          else if (talkSec > 0) talkMapBucket = 0;
         } else if (talkMapC >= 0) {
           const tm = matchTalktimeMapBytes(bytes, colStarts[talkMapC], colEnds[talkMapC]);
-          if (tm === 0) buckets.s30[slot]++;
-          else if (tm === 1) buckets.s30Plus[slot]++;
-          else if (tm === 2) buckets.s45Plus[slot]++;
-          else if (tm === 3) buckets.s80Plus[slot]++;
+          if (tm === 0) talkMapBucket = 0;
+          else if (tm === 1) talkMapBucket = 1;
+          else if (tm === 2) talkMapBucket = 2;
+          else if (tm === 3) talkMapBucket = 3;
         }
+
+        if (talkMapBucket === 0) buckets.s30[slot]++;
+        else if (talkMapBucket === 1) buckets.s30Plus[slot]++;
+        else if (talkMapBucket === 2) buckets.s45Plus[slot]++;
+        else if (talkMapBucket === 3) buckets.s80Plus[slot]++;
 
         // Time_Period
         let periodBucket = -1;
@@ -8682,6 +8757,18 @@ async function accumulateCustomerMappingSingleFile(params: {
           periodBucket = matchTimePeriodBytes(bytes, colStarts[periodC], colEnds[periodC]);
         }
         if (periodBucket >= 0) incrementPeriodBucket(buckets, slot, periodBucket);
+
+        if (inRecentRange) {
+          buckets.recentDial[slot]++;
+          if (isAns) {
+            buckets.recentAns[slot]++;
+          }
+          if (talkMapBucket === 0) buckets.recentS30[slot]++;
+          else if (talkMapBucket === 1) buckets.recentS30Plus[slot]++;
+          else if (talkMapBucket === 2) buckets.recentS45Plus[slot]++;
+          else if (talkMapBucket === 3) buckets.recentS80Plus[slot]++;
+          if (periodBucket >= 0) incrementRecentPeriodBucket(buckets, slot, periodBucket);
+        }
 
         // Wrap-up Description
         if (wrapC >= 0) {
@@ -8999,6 +9086,17 @@ function finalizeCustomerStoreFromBuckets(
     maxObservedDateMs?: number;
     recentDial?: Uint32Array<ArrayBuffer>;
     recentAns?: Uint32Array<ArrayBuffer>;
+    recentMidnight?: Uint32Array<ArrayBuffer>;
+    recentEarlyMorning?: Uint32Array<ArrayBuffer>;
+    recentMorning?: Uint32Array<ArrayBuffer>;
+    recentNoon?: Uint32Array<ArrayBuffer>;
+    recentAfternoon?: Uint32Array<ArrayBuffer>;
+    recentEvening?: Uint32Array<ArrayBuffer>;
+    recentNight?: Uint32Array<ArrayBuffer>;
+    recentS30?: Uint32Array<ArrayBuffer>;
+    recentS30Plus?: Uint32Array<ArrayBuffer>;
+    recentS45Plus?: Uint32Array<ArrayBuffer>;
+    recentS80Plus?: Uint32Array<ArrayBuffer>;
     fileSets?: (Set<number> | undefined)[];
     monthBitmask?: Uint32Array<ArrayBuffer>;
   },
@@ -9149,6 +9247,17 @@ function finalizeCustomerStoreFromBuckets(
     dndIdArr: new Uint32Array(0),
     recentDial: recentDialArr,
     recentAns: recentAnsArr,
+    recentMidnight: buckets.recentMidnight ? buckets.recentMidnight.subarray(0, count) : new Uint32Array(count),
+    recentEarlyMorning: buckets.recentEarlyMorning ? buckets.recentEarlyMorning.subarray(0, count) : new Uint32Array(count),
+    recentMorning: buckets.recentMorning ? buckets.recentMorning.subarray(0, count) : new Uint32Array(count),
+    recentNoon: buckets.recentNoon ? buckets.recentNoon.subarray(0, count) : new Uint32Array(count),
+    recentAfternoon: buckets.recentAfternoon ? buckets.recentAfternoon.subarray(0, count) : new Uint32Array(count),
+    recentEvening: buckets.recentEvening ? buckets.recentEvening.subarray(0, count) : new Uint32Array(count),
+    recentNight: buckets.recentNight ? buckets.recentNight.subarray(0, count) : new Uint32Array(count),
+    recentS30: buckets.recentS30 ? buckets.recentS30.subarray(0, count) : new Uint32Array(count),
+    recentS30Plus: buckets.recentS30Plus ? buckets.recentS30Plus.subarray(0, count) : new Uint32Array(count),
+    recentS45Plus: buckets.recentS45Plus ? buckets.recentS45Plus.subarray(0, count) : new Uint32Array(count),
+    recentS80Plus: buckets.recentS80Plus ? buckets.recentS80Plus.subarray(0, count) : new Uint32Array(count),
     recentRangeLabel,
   };
 
@@ -11364,7 +11473,7 @@ self.onmessage = async (e: MessageEvent) => {
               b.maxTalkingDateMs[slot] = tMs;
             }
           }
-          const off = i * 20;
+          const off = i * 31;
           b.dialed[slot] += packed[off];
           b.ans[slot] += packed[off + 1];
           b.s30[slot] += packed[off + 2];
@@ -11385,6 +11494,17 @@ self.onmessage = async (e: MessageEvent) => {
           b.notTargetedCustomer[slot] += packed[off + 17];
           b.recentDial[slot] += packed[off + 18];
           b.recentAns[slot] += packed[off + 19];
+          b.recentMidnight[slot] += packed[off + 20];
+          b.recentEarlyMorning[slot] += packed[off + 21];
+          b.recentMorning[slot] += packed[off + 22];
+          b.recentNoon[slot] += packed[off + 23];
+          b.recentAfternoon[slot] += packed[off + 24];
+          b.recentEvening[slot] += packed[off + 25];
+          b.recentNight[slot] += packed[off + 26];
+          b.recentS30[slot] += packed[off + 27];
+          b.recentS30Plus[slot] += packed[off + 28];
+          b.recentS45Plus[slot] += packed[off + 29];
+          b.recentS80Plus[slot] += packed[off + 30];
         }
         break;
       }
@@ -11548,9 +11668,9 @@ self.onmessage = async (e: MessageEvent) => {
             }
           }
 
-          const packed = new Uint32Array(c * 20);
+          const packed = new Uint32Array(c * 31);
           for (let i = 0; i < c; i++) {
-            const off = i * 20;
+            const off = i * 31;
             packed[off] = buckets.dialed[i];
             packed[off + 1] = buckets.ans[i];
             packed[off + 2] = buckets.s30[i];
@@ -11571,6 +11691,17 @@ self.onmessage = async (e: MessageEvent) => {
             packed[off + 17] = buckets.notTargetedCustomer[i];
             packed[off + 18] = buckets.recentDial[i];
             packed[off + 19] = buckets.recentAns[i];
+            packed[off + 20] = buckets.recentMidnight[i];
+            packed[off + 21] = buckets.recentEarlyMorning[i];
+            packed[off + 22] = buckets.recentMorning[i];
+            packed[off + 23] = buckets.recentNoon[i];
+            packed[off + 24] = buckets.recentAfternoon[i];
+            packed[off + 25] = buckets.recentEvening[i];
+            packed[off + 26] = buckets.recentNight[i];
+            packed[off + 27] = buckets.recentS30[i];
+            packed[off + 28] = buckets.recentS30Plus[i];
+            packed[off + 29] = buckets.recentS45Plus[i];
+            packed[off + 30] = buckets.recentS80Plus[i];
           }
 
           const uniqueRowHashes = new BigUint64Array(rowHashes.uniqueList);
