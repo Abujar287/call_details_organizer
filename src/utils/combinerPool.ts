@@ -21,6 +21,7 @@ import {
   formatTimestampUtc,
   normalizeHeaderKey,
 } from './typeEngine';
+import { escapeCsvCell } from './formatters';
 
 export interface CachedCombinerMeta {
   id: string;
@@ -180,25 +181,6 @@ function extractFileOverrides(
     }
   }
   return out;
-}
-
-function escapeCsvCell(val: string): string {
-  const len = val.length;
-  let needsQuote = false;
-  let hasQuote = false;
-  for (let i = 0; i < len; i++) {
-    const ch = val.charCodeAt(i);
-    if (ch === 34) {
-      needsQuote = true;
-      hasQuote = true;
-      break;
-    }
-    if (ch === 44 || ch === 10 || ch === 13) {
-      needsQuote = true;
-    }
-  }
-  if (!needsQuote) return val;
-  return hasQuote ? `"${val.replace(/"/g, '""')}"` : `"${val}"`;
 }
 
 function sampleRowsHaveNewlines(sampleRows?: string[][]): boolean {

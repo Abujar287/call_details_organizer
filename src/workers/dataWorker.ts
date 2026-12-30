@@ -3,6 +3,7 @@ import Papa from 'papaparse';
 import type * as XLSXTypes from 'xlsx';
 import {
   CUSTOMER_MAPPING_HEADERS,
+  CUSTOMER_MAPPING_SHEET_SIZE as CUSTOMER_MAPPING_EXCEL_MAX_ROWS,
   buildCustomerMappingHeaders,
   type ColumnConfig,
   type CombinedAutoFixOptions,
@@ -27,7 +28,7 @@ import {
   type UniqueWrapupItem,
   type WrapupMapping,
 } from '../types/schema';
-import { formatShortDateRangeLabel } from '../utils/formatters';
+import { escapeCsvCell, formatShortDateRangeLabel } from '../utils/formatters';
 import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
@@ -70,7 +71,6 @@ import { FastXlsxWriter, estimateHeaderColWidth } from '../utils/fastXlsx';
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
-const CUSTOMER_MAPPING_EXCEL_MAX_ROWS = 900_000;
 const CSV_INITIAL_SAMPLE_BYTES = 262_144; // 256 KB -> instant UI in < 30ms!
 const CSV_SCAN_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB raw byte scan
 const CSV_CHECKPOINT_INTERVAL = 10_000; // byte-offset checkpoint every 10k valid rows
@@ -1405,25 +1405,6 @@ function loadExcelSheet(
     initialPage,
     needsSheetPicker: isInitialOpen && wb.SheetNames.length > 1,
   };
-}
-
-function escapeCsvCell(val: string): string {
-  const len = val.length;
-  let needsQuote = false;
-  let hasQuote = false;
-  for (let i = 0; i < len; i++) {
-    const ch = val.charCodeAt(i);
-    if (ch === 34) {
-      needsQuote = true;
-      hasQuote = true;
-      break;
-    }
-    if (ch === 44 || ch === 10 || ch === 13) {
-      needsQuote = true;
-    }
-  }
-  if (!needsQuote) return val;
-  return hasQuote ? `"${val.replace(/"/g, '""')}"` : `"${val}"`;
 }
 
 async function forEachSourceRow(
@@ -5826,6 +5807,7 @@ interface CustomerMappingStore {
   leadOriginArr: Uint8Array; // 0=External Lead, 1=Regular Lead, 2=Internal Lead, 3=other
   leadMappingIdArr: Uint32Array; // index into joinedStrTable (1 = 'Internal Lead')
   categoryIdArr: Uint32Array; // index into joinedStrTable
+  recentCategoryIdArr: Uint32Array; // index into joinedStrTable for cached recent category
   dndIdArr: Uint32Array; // index into joinedStrTable
   recentDial: Uint32Array;
   recentAns: Uint32Array;
@@ -6396,6 +6378,16 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     '5.00%+',
   ];
 
+  const hasRecentSummary = Boolean(store.stats.recentRangeLabel && store.recentDial);
+  const rTimePeriodMap = new Map<string, number>();
+  const rCategoryMap = new Map<string, number>();
+  const rAnsRatioBuckets = new Uint32Array(9);
+  let r30s = 0;
+  let r30p = 0;
+  let r45p = 0;
+  let r80p = 0;
+  let rNoAns = 0;
+
   const n = store.count;
   if (store.orderCountArr.length !== n) {
     store.orderCountArr = new Float64Array(n);
@@ -6405,7 +6397,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.leadOriginArr = new Uint8Array(n);
     store.leadMappingIdArr = new Uint32Array(n);
     store.categoryIdArr = new Uint32Array(n);
+    store.recentCategoryIdArr = new Uint32Array(n);
     store.dndIdArr = new Uint32Array(n);
+  } else if (store.recentCategoryIdArr.length !== n) {
+    store.recentCategoryIdArr = new Uint32Array(n);
   }
 
   const joinedStrTable: string[] = ['', 'Internal Lead', 'Regular Lead', 'External Lead'];
@@ -6432,6 +6427,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
   const catIdArr = store.categoryIdArr;
+  const recentCatIdArr = store.recentCategoryIdArr;
   const dndArr = store.dndIdArr;
 
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
@@ -6728,19 +6724,44 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     const tpLabel = computeTimePeriodSummary(store, i) || 'Unknown';
     timePeriodMap.set(tpLabel, (timePeriodMap.get(tpLabel) ?? 0) + 1);
 
-    const ansPct = dialed > 0 ? (ans / dialed) * 100 : 0;
-    if (ansPct <= 20) ansRatioBuckets[0]++;
-    else if (ansPct <= 30) ansRatioBuckets[1]++;
-    else if (ansPct <= 40) ansRatioBuckets[2]++;
-    else if (ansPct <= 50) ansRatioBuckets[3]++;
-    else if (ansPct <= 60) ansRatioBuckets[4]++;
-    else if (ansPct <= 70) ansRatioBuckets[5]++;
-    else if (ansPct <= 80) ansRatioBuckets[6]++;
-    else if (ansPct <= 90) ansRatioBuckets[7]++;
-    else ansRatioBuckets[8]++;
+    ansRatioBuckets[getAnswerRatioBucketIndex(dialed, ans)]++;
 
     const catKey = categoryLabel || 'No Answer';
     categoryMap.set(catKey, (categoryMap.get(catKey) ?? 0) + 1);
+
+    if (hasRecentSummary) {
+      const rDials = store.recentDial[i] ?? 0;
+      const rAns = store.recentAns[i] ?? 0;
+      const recentCategoryLabel =
+        rDials > 0
+          ? computeCustomerLevel(rDials, rAns, {
+              lifetimeServed: lifetimeServedNum,
+              isZeroServeCold,
+              leadSourceLabel: rawLeadSourceLabel,
+            })
+          : 'No Answer';
+      recentCatIdArr[i] = internCached(catIdCache, recentCategoryLabel);
+
+      if (rDials > 0) {
+        rAnsRatioBuckets[getAnswerRatioBucketIndex(rDials, rAns)]++;
+
+        const rTp = computeRecentTimePeriod(store, i);
+        if (rTp && rTp !== '-') {
+          rTimePeriodMap.set(rTp, (rTimePeriodMap.get(rTp) ?? 0) + 1);
+        }
+
+        if (recentCategoryLabel) {
+          rCategoryMap.set(recentCategoryLabel, (rCategoryMap.get(recentCategoryLabel) ?? 0) + 1);
+        }
+
+        const rFcs = computeRecentFinalCallStatus(store, i);
+        if (rFcs === '30S') r30s++;
+        else if (rFcs === '30+ S') r30p++;
+        else if (rFcs === '45+ S') r45p++;
+        else if (rFcs === '80+ S') r80p++;
+        else rNoAns++;
+      }
+    }
 
     const lcr = computeLeadConversionRatio(ans, tsArr[i]);
     if (lcr !== null && Number.isFinite(lcr)) {
@@ -6866,41 +6887,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     customerStatusBreakdown: sortCustomerStatus(customerStatusMap),
   };
 
-  if (store.stats.recentRangeLabel && store.recentDial) {
-    const rTimePeriodMap = new Map<string, number>();
-    const rCategoryMap = new Map<string, number>();
-    const rAnsRatioBuckets = new Uint32Array(9);
-    let r30s = 0, r30p = 0, r45p = 0, r80p = 0, rNoAns = 0;
-
-    for (let i = 0; i < n; i++) {
-      const rDials = store.recentDial[i] ?? 0;
-      if (rDials > 0) {
-        const rAns = store.recentAns[i] ?? 0;
-        const rPct = (rAns / rDials) * 100;
-        let bIdx = Math.floor(rPct / 10);
-        if (bIdx > 8) bIdx = 8;
-        if (bIdx < 0) bIdx = 0;
-        rAnsRatioBuckets[bIdx]++;
-
-        const tp = computeRecentTimePeriod(store, i);
-        if (tp && tp !== '-') {
-          rTimePeriodMap.set(tp, (rTimePeriodMap.get(tp) ?? 0) + 1);
-        }
-
-        const cat = computeRecentCategory(store, i, lservArr[i], joinedStrTable[store.leadMappingIdArr[i]] ?? '');
-        if (cat) {
-          rCategoryMap.set(cat, (rCategoryMap.get(cat) ?? 0) + 1);
-        }
-
-        const fcs = computeRecentFinalCallStatus(store, i);
-        if (fcs === '30S') r30s++;
-        else if (fcs === '30+ S') r30p++;
-        else if (fcs === '45+ S') r45p++;
-        else if (fcs === '80+ S') r80p++;
-        else rNoAns++;
-      }
-    }
-
+  if (hasRecentSummary) {
     store.stats.recentSummary = {
       neverAnswer: 0,
       finalCallStatus30s: r30s,
@@ -6937,6 +6924,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     store.sortBy === 'orderCount' ||
     store.sortBy === 'tsOrder' ||
     store.sortBy === 'category' ||
+    store.sortBy === 'recentCategory' ||
     store.sortBy === 'leadConversionRatio' ||
     store.sortBy === 'finalLeadMapping' ||
     store.sortBy === 'finalDndStatus'
@@ -7005,44 +6993,98 @@ const TIME_PERIOD_SUMMARY_LABELS = [
   'Night (9PM-11PM)',
 ] as const;
 
+function getAnswerRatioBucketIndex(dialed: number, ans: number): number {
+  const ansPct = dialed > 0 ? (ans / dialed) * 100 : 0;
+  if (ansPct <= 20) return 0;
+  if (ansPct <= 30) return 1;
+  if (ansPct <= 40) return 2;
+  if (ansPct <= 50) return 3;
+  if (ansPct <= 60) return 4;
+  if (ansPct <= 70) return 5;
+  if (ansPct <= 80) return 6;
+  if (ansPct <= 90) return 7;
+  return 8;
+}
+
+function computeTimePeriodFromCounts(
+  dialed: number,
+  ans: number,
+  m: number,
+  em: number,
+  mo: number,
+  n: number,
+  af: number,
+  ev: number,
+  ni: number,
+  zeroDialLabel: string
+): string {
+  if (dialed <= 0) return zeroDialLabel;
+  if (ans <= 0) {
+    if (dialed > 15) return 'Never answered';
+    if (dialed === 1) return '1 time dial but not answered';
+    return `${dialed} times dials but not answered`;
+  }
+  let bestIdx = 0;
+  let bestVal = m;
+  if (em > bestVal) { bestVal = em; bestIdx = 1; }
+  if (mo > bestVal) { bestVal = mo; bestIdx = 2; }
+  if (n > bestVal) { bestVal = n; bestIdx = 3; }
+  if (af > bestVal) { bestVal = af; bestIdx = 4; }
+  if (ev > bestVal) { bestVal = ev; bestIdx = 5; }
+  if (ni > bestVal) { bestVal = ni; bestIdx = 6; }
+  return TIME_PERIOD_SUMMARY_LABELS[bestIdx] ?? zeroDialLabel;
+}
+
+function computeFinalCallStatusFromCounts(
+  ans: number,
+  c0: number,
+  c1: number,
+  c2: number,
+  c3: number,
+  opts: { noAnsLabel: string; preferLongest: boolean }
+): string {
+  if (ans <= 0) return opts.noAnsLabel;
+  if (opts.preferLongest) {
+    if (c3 >= c2 && c3 >= c1 && c3 >= c0 && c3 > 0) return '80+ S';
+    if (c2 >= c1 && c2 >= c0 && c2 > 0) return '45+ S';
+    if (c1 >= c0 && c1 > 0) return '30+ S';
+    if (c0 > 0) return '30S';
+    return 'No Ans';
+  }
+  if (c0 >= c1 && c0 >= c2 && c0 >= c3) return '30S';
+  if (c1 >= c2 && c1 >= c3) return '30+ S';
+  if (c2 >= c3) return '45+ S';
+  return '80+ S';
+}
+
 function computeTimePeriodSummary(store: CustomerMappingStore, idx: number): string {
   const rawAns = Number(store.ans[idx]);
   const rawDialed = Number(store.dialed[idx]);
   const ans = Number.isFinite(rawAns) && rawAns > 0 ? Math.trunc(rawAns) : 0;
   const dialed = Number.isFinite(rawDialed) && rawDialed > 0 ? Math.trunc(rawDialed) : 0;
-  if (ans === 0) {
-    if (dialed > 15) return 'Never answered';
-    if (dialed === 1) return '1 time dial but not answered';
-    if (dialed >= 2) return `${dialed} times dials but not answered`;
-    return '';
-  }
-  let bestIdx = 0;
-  let bestVal = store.midnight[idx];
-  const v1 = store.earlyMorning[idx];
-  if (v1 > bestVal) { bestVal = v1; bestIdx = 1; }
-  const v2 = store.morning[idx];
-  if (v2 > bestVal) { bestVal = v2; bestIdx = 2; }
-  const v3 = store.noon[idx];
-  if (v3 > bestVal) { bestVal = v3; bestIdx = 3; }
-  const v4 = store.afternoon[idx];
-  if (v4 > bestVal) { bestVal = v4; bestIdx = 4; }
-  const v5 = store.evening[idx];
-  if (v5 > bestVal) { bestVal = v5; bestIdx = 5; }
-  const v6 = store.night[idx];
-  if (v6 > bestVal) { bestVal = v6; bestIdx = 6; }
-  return TIME_PERIOD_SUMMARY_LABELS[bestIdx];
+  return computeTimePeriodFromCounts(
+    dialed,
+    ans,
+    store.midnight[idx],
+    store.earlyMorning[idx],
+    store.morning[idx],
+    store.noon[idx],
+    store.afternoon[idx],
+    store.evening[idx],
+    store.night[idx],
+    ''
+  );
 }
 
 function computeFinalCallStatus(store: CustomerMappingStore, idx: number): string {
-  if (store.ans[idx] <= 0) return 'No Ans';
-  const c0 = store.s30[idx];
-  const c1 = store.s30Plus[idx];
-  const c2 = store.s45Plus[idx];
-  const c3 = store.s80Plus[idx];
-  if (c0 >= c1 && c0 >= c2 && c0 >= c3) return '30S';
-  if (c1 >= c2 && c1 >= c3) return '30+ S';
-  if (c2 >= c3) return '45+ S';
-  return '80+ S';
+  return computeFinalCallStatusFromCounts(
+    store.ans[idx],
+    store.s30[idx],
+    store.s30Plus[idx],
+    store.s45Plus[idx],
+    store.s80Plus[idx],
+    { noAnsLabel: 'No Ans', preferLongest: false }
+  );
 }
 
 function computeLeadConversionRatio(ans: number, tsOrderVal: number): number | null {
@@ -7071,56 +7113,60 @@ function customerLevelRank(dialed: number, ans: number): number {
 }
 
 function computeRecentTimePeriod(store: CustomerMappingStore, idx: number): string {
-  const dials = store.recentDial[idx] ?? 0;
-  const ans = store.recentAns[idx] ?? 0;
-  if (dials === 0) return '-';
-  if (ans === 0) {
-    if (dials > 15) return 'Never answered';
-    if (dials === 1) return '1 time dial but not answered';
-    return `${dials} times dials but not answered`;
-  }
-  let bestIdx = 0;
-  let bestVal = store.recentMidnight[idx] ?? 0;
-  const vals = [
+  return computeTimePeriodFromCounts(
+    store.recentDial[idx] ?? 0,
+    store.recentAns[idx] ?? 0,
+    store.recentMidnight[idx] ?? 0,
     store.recentEarlyMorning[idx] ?? 0,
     store.recentMorning[idx] ?? 0,
     store.recentNoon[idx] ?? 0,
     store.recentAfternoon[idx] ?? 0,
     store.recentEvening[idx] ?? 0,
     store.recentNight[idx] ?? 0,
-  ];
-  for (let i = 0; i < vals.length; i++) {
-    if (vals[i] > bestVal) {
-      bestVal = vals[i];
-      bestIdx = i + 1;
-    }
-  }
-  return TIME_PERIOD_SUMMARY_LABELS[bestIdx] ?? '-';
+    '-'
+  );
 }
 
-function computeRecentCategory(store: CustomerMappingStore, idx: number, lifetimeServed: number | null, leadMapping: string): string {
+function computeRecentCategory(
+  store: CustomerMappingStore,
+  idx: number,
+  lifetimeServed: number | null,
+  leadMapping: string,
+  isZeroServeCold = false
+): string {
   const dials = store.recentDial[idx] ?? 0;
   const ans = store.recentAns[idx] ?? 0;
   if (dials === 0) return 'No Answer';
   return computeCustomerLevel(dials, ans, {
     lifetimeServed,
-    isZeroServeCold: false,
+    isZeroServeCold,
     leadSourceLabel: leadMapping,
   });
 }
 
+function getCachedRecentCategory(
+  store: CustomerMappingStore,
+  idx: number,
+  lifetimeServed: number | null,
+  leadMapping: string
+): string {
+  const catIdArr = store.recentCategoryIdArr;
+  if (catIdArr && catIdArr.length === store.count) {
+    const label = store.joinedStrTable[catIdArr[idx]];
+    if (label) return label;
+  }
+  return computeRecentCategory(store, idx, lifetimeServed, leadMapping);
+}
+
 function computeRecentFinalCallStatus(store: CustomerMappingStore, idx: number): string {
-  const ans = store.recentAns[idx] ?? 0;
-  if (ans <= 0) return '-';
-  const c0 = store.recentS30[idx] ?? 0;
-  const c1 = store.recentS30Plus[idx] ?? 0;
-  const c2 = store.recentS45Plus[idx] ?? 0;
-  const c3 = store.recentS80Plus[idx] ?? 0;
-  if (c3 >= c2 && c3 >= c1 && c3 >= c0 && c3 > 0) return '80+ S';
-  if (c2 >= c1 && c2 >= c0 && c2 > 0) return '45+ S';
-  if (c1 >= c0 && c1 > 0) return '30+ S';
-  if (c0 > 0) return '30S';
-  return 'No Ans';
+  return computeFinalCallStatusFromCounts(
+    store.recentAns[idx] ?? 0,
+    store.recentS30[idx] ?? 0,
+    store.recentS30Plus[idx] ?? 0,
+    store.recentS45Plus[idx] ?? 0,
+    store.recentS80Plus[idx] ?? 0,
+    { noAnsLabel: '-', preferLongest: true }
+  );
 }
 
 function materializeCustomerRow(store: CustomerMappingStore, idx: number): CustomerMappingRow {
@@ -7178,7 +7224,7 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
         ? Number(((store.recentAns[idx] ?? 0) / store.recentDial[idx]).toFixed(6))
         : 0,
     recentTimePeriod: computeRecentTimePeriod(store, idx),
-    recentCategory: computeRecentCategory(store, idx, joined.lifetimeServed, joined.finalLeadMapping),
+    recentCategory: getCachedRecentCategory(store, idx, joined.lifetimeServed, joined.finalLeadMapping),
     recentFinalCallStatus: computeRecentFinalCallStatus(store, idx),
   };
 }
@@ -7193,7 +7239,8 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
     sortBy === 'finalLeadMapping' ||
     sortBy === 'dndStatus' ||
     sortBy === 'finalDndStatus' ||
-    sortBy === 'category'
+    sortBy === 'category' ||
+    sortBy === 'recentCategory'
       ? buildStringRankById(store.joinedStrTable)
       : null;
 
@@ -7204,6 +7251,7 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
   const origArr = store.leadOriginArr;
   const lmArr = store.leadMappingIdArr;
   const catIdArr = store.categoryIdArr;
+  const recentCatIdArr = store.recentCategoryIdArr;
   const dndArr = store.dndIdArr;
   const talkMsArr = store.lastTalkingDateMsArr;
 
@@ -7234,6 +7282,37 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
         const ra = rda > 0 ? (store.recentAns[a] ?? 0) / rda : 0;
         const rb = rdb > 0 ? (store.recentAns[b] ?? 0) / rdb : 0;
         cmp = ra - rb;
+        break;
+      }
+      case 'recentTimePeriod': {
+        const ta = computeRecentTimePeriod(store, a);
+        const tb = computeRecentTimePeriod(store, b);
+        cmp = ta < tb ? -1 : ta > tb ? 1 : 0;
+        break;
+      }
+      case 'recentCategory': {
+        const rda = store.recentDial[a] ?? 0;
+        const rdb = store.recentDial[b] ?? 0;
+        const raa = store.recentAns[a] ?? 0;
+        const rba = store.recentAns[b] ?? 0;
+        const la = customerLevelRank(rda, raa);
+        const lb = customerLevelRank(rdb, rba);
+        if (la !== lb) {
+          cmp = la - lb;
+        } else {
+          cmp = rankById![recentCatIdArr[a]] - rankById![recentCatIdArr[b]];
+          if (cmp === 0) {
+            const ra = rda > 0 ? raa / rda : -1;
+            const rb = rdb > 0 ? rba / rdb : -1;
+            cmp = ra - rb;
+          }
+        }
+        break;
+      }
+      case 'recentFinalCallStatus': {
+        const sa = computeRecentFinalCallStatus(store, a);
+        const sb = computeRecentFinalCallStatus(store, b);
+        cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
         break;
       }
       case 'lastTalkingDate': {
@@ -7315,6 +7394,10 @@ function sortCustomerStore(store: CustomerMappingStore, sortBy: string, sortDir:
   });
   store.sortBy = sortBy;
   store.sortDir = sortDir;
+}
+
+function utcHourFromMs(ms: number): number {
+  return ((Math.floor(ms / 3_600_000) % 24) + 24) % 24;
 }
 
 function hourToPeriodBucket(hour: number | null): number {
@@ -8417,36 +8500,22 @@ async function accumulateCustomerMappingSingleFile(params: {
     else if (talkMapBucket === 2) buckets.s45Plus[slot]++;
     else if (talkMapBucket === 3) buckets.s80Plus[slot]++;
 
-    // Time_Period resolved directly to bucket index 0..6 (zero string allocation!)
+    // Time_Period resolved directly to bucket index 0..6 (reusing already-parsed timestamp when available)
     let periodBucket = -1;
     if (applyRules) {
-      if (idxInfo.talkSecCol >= 0 && Number.isFinite(talkSec)) {
-        if (talkSec > 0) {
-          const dtH =
-            idxInfo.dtCol >= 0
+      const hasTalkSecCol = idxInfo.talkSecCol >= 0 && Number.isFinite(talkSec);
+      if (hasTalkSecCol ? talkSec > 0 : idxInfo.dtCol >= 0 || idxInfo.hourCol >= 0) {
+        let h: number | null =
+          parsedDtMs !== null && Number.isFinite(parsedDtMs)
+            ? utcHourFromMs(parsedDtMs)
+            : idxInfo.dtCol >= 0
               ? extractHourFromDateTime(rawDt, idxInfo.dtHint, idxInfo.expMonthKey)
               : null;
-          const h =
-            dtH !== null
-              ? dtH
-              : idxInfo.hourCol >= 0
-                ? extractHourSmart(rawRow[idxInfo.hourCol], idxInfo.dtHint, idxInfo.expMonthKey)
-                : null;
-          periodBucket = hourToPeriodBucket(h);
+        if (h === null && idxInfo.hourCol >= 0) {
+          h = extractHourSmart(rawRow[idxInfo.hourCol], idxInfo.dtHint, idxInfo.expMonthKey);
         }
-      } else if (idxInfo.dtCol >= 0 || idxInfo.hourCol >= 0) {
-        const dtH =
-          idxInfo.dtCol >= 0
-            ? extractHourFromDateTime(rawDt, idxInfo.dtHint, idxInfo.expMonthKey)
-            : null;
-        const h =
-          dtH !== null
-            ? dtH
-            : idxInfo.hourCol >= 0
-              ? extractHourSmart(rawRow[idxInfo.hourCol], idxInfo.dtHint, idxInfo.expMonthKey)
-              : null;
         periodBucket = hourToPeriodBucket(h);
-      } else if (idxInfo.periodCol >= 0) {
+      } else if (!hasTalkSecCol && idxInfo.periodCol >= 0) {
         periodBucket = periodStringToBucket(rawRow[idxInfo.periodCol] ?? '');
       }
     } else if (idxInfo.periodCol >= 0) {
@@ -8707,33 +8776,15 @@ async function accumulateCustomerMappingSingleFile(params: {
         else if (talkMapBucket === 2) buckets.s45Plus[slot]++;
         else if (talkMapBucket === 3) buckets.s80Plus[slot]++;
 
-        // Time_Period
+        // Time_Period (reusing already-parsed rowTsMs to skip redundant byte/string scanning)
         let periodBucket = -1;
         if (applyRules) {
-          if (talkSecC >= 0 && Number.isFinite(talkSec)) {
-            if (talkSec > 0) {
-              let h = -1;
-              if (dtC >= 0 && hasDt) {
-                const fastH = extractHourFromDateTimeBytes(bytes, dtS, dtE);
-                if (fastH >= 0) h = fastH;
-                else if (fastH === -2) {
-                  const sDt = decodeByteSlice(utf8Decoder, bytes, dtS, dtE);
-                  h = extractHourFromDateTime(sDt, dtHint, expMonthKey) ?? -1;
-                }
-              }
-              if (h === -1 && hourC >= 0) {
-                const fh = parseHourBytes(bytes, colStarts[hourC], colEnds[hourC]);
-                if (fh >= 0) h = fh;
-                else if (fh === -2) {
-                  const sh = decodeByteSlice(utf8Decoder, bytes, colStarts[hourC], colEnds[hourC]);
-                  h = extractHourSmart(sh, dtHint, expMonthKey) ?? -1;
-                }
-              }
-              periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
-            }
-          } else if (dtC >= 0 || hourC >= 0) {
+          const hasTalkSecVal = talkSecC >= 0 && Number.isFinite(talkSec);
+          if (hasTalkSecVal ? talkSec > 0 : dtC >= 0 || hourC >= 0) {
             let h = -1;
-            if (dtC >= 0 && hasDt) {
+            if (rowTsMs !== null && Number.isFinite(rowTsMs)) {
+              h = utcHourFromMs(rowTsMs);
+            } else if (dtC >= 0 && hasDt) {
               const fastH = extractHourFromDateTimeBytes(bytes, dtS, dtE);
               if (fastH >= 0) h = fastH;
               else if (fastH === -2) {
@@ -8750,7 +8801,7 @@ async function accumulateCustomerMappingSingleFile(params: {
               }
             }
             periodBucket = h >= 0 ? hourToPeriodBucket(h) : -1;
-          } else if (periodC >= 0) {
+          } else if (!hasTalkSecVal && periodC >= 0) {
             periodBucket = matchTimePeriodBytes(bytes, colStarts[periodC], colEnds[periodC]);
           }
         } else if (periodC >= 0) {
@@ -9244,6 +9295,7 @@ function finalizeCustomerStoreFromBuckets(
     leadOriginArr: new Uint8Array(0),
     leadMappingIdArr: new Uint32Array(0),
     categoryIdArr: new Uint32Array(0),
+    recentCategoryIdArr: new Uint32Array(0),
     dndIdArr: new Uint32Array(0),
     recentDial: recentDialArr,
     recentAns: recentAnsArr,
@@ -10681,7 +10733,19 @@ async function exportCustomerMapping(
       const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
       const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
       const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
-      const recentCsvTail = hasRecentCols ? `,${rDial},${rAns},${rAnsRatio}` : '';
+      const rTimePeriod = hasRecentCols ? computeRecentTimePeriod(store, idx) : '';
+      const rCategory = hasRecentCols
+        ? getCachedRecentCategory(
+            store,
+            idx,
+            Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+            strTable[lmIdArr[idx]] ?? 'Internal Lead'
+          )
+        : '';
+      const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
+      const recentCsvTail = hasRecentCols
+        ? `,${rDial},${rAns},${rAnsRatio},${escapeCsvCell(rTimePeriod)},${escapeCsvCell(rCategory)},${escapeCsvCell(rFinalCallStatus)}`
+        : '';
 
       const line =
         escapeCsvCell(msisdn) + ',' +
@@ -10845,6 +10909,16 @@ async function exportCustomerMapping(
     const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
     const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
     const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
+    const rTimePeriod = hasRecentCols ? computeRecentTimePeriod(store, idx) : '';
+    const rCategory = hasRecentCols
+      ? getCachedRecentCategory(
+          store,
+          idx,
+          Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+          finalLeadMapping
+        )
+      : '';
+    const rFinalCallStatus = hasRecentCols ? computeRecentFinalCallStatus(store, idx) : '';
     const r = writer.getNextRowNum();
     const rowXml =
       (isShortIntMsisdn
@@ -10890,7 +10964,10 @@ async function exportCustomerMapping(
       (hasRecentCols
         ? FastXlsxWriter.cellNumber(30, r, rDial, intStyle) +
           FastXlsxWriter.cellNumber(31, r, rAns, intStyle) +
-          FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle)
+          FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle) +
+          FastXlsxWriter.cellString(33, r, rTimePeriod, textStyle) +
+          FastXlsxWriter.cellString(34, r, rCategory, textStyle) +
+          FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle)
         : '');
 
     writer.appendRawRow(rowXml);

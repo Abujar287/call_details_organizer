@@ -3,27 +3,7 @@ import {
   buildTimeRuleContext,
   evaluateRowToDisplayArray,
 } from './typeEngine';
-
-function escapeCsvCell(val: string): string {
-  if (val === null || val === undefined) return '';
-  const str = String(val);
-  const len = str.length;
-  let needsQuote = false;
-  let hasQuote = false;
-  for (let i = 0; i < len; i++) {
-    const ch = str.charCodeAt(i);
-    if (ch === 34) {
-      needsQuote = true;
-      hasQuote = true;
-      break;
-    }
-    if (ch === 44 || ch === 10 || ch === 13) {
-      needsQuote = true;
-    }
-  }
-  if (!needsQuote) return str;
-  return hasQuote ? `"${str.replace(/"/g, '""')}"` : `"${str}"`;
-}
+import { escapeCsvCell } from './formatters';
 
 export interface InstantCsvExportResult {
   blob: Blob;

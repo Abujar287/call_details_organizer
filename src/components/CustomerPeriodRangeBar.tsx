@@ -299,12 +299,12 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
         {activeRangeLabel ? (
           <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-0.5 text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
             <span className="font-mono">
-              Dial ({activeRangeLabel}) · Answer ({activeRangeLabel}) · Answer Ratio ({activeRangeLabel})
+              {activeRangeLabel}: Dial · Answer · Answer Ratio · Time Period · Category · Final Call Status (Required)
             </span>
           </span>
         ) : (
           <span className="text-[11px] text-[#64748b] whitespace-nowrap">
-            Select a period from the dropdown to add Dial, Answer &amp; Answer Ratio columns after Final_Lead_Mapping
+            Select a period to add the 6 Required columns after Final_Lead_Mapping
           </span>
         )}
       </div>

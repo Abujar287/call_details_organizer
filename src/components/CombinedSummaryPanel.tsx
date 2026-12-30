@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BarChart3, Loader2, RefreshCw } from 'lucide-react';
 import type { CustomerMappingSummaryStats } from '../types/schema';
 import {
@@ -130,25 +130,45 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Internal Lead', value: internalLeads.toLocaleString() },
   ];
 
-  const row2: KpiCardItem[] = [
-    { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
-    { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
-    {
-      label: 'Answer Ratio',
-      value: answerRatioPct,
-      valueColor: 'text-[#1d4ed8]',
-      tone: 'forest',
-    },
-    { label: 'Never Call Again / Never Connected', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-    { label: 'Out of Area / Out of Hour / Out of Period', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+  const statusCards: KpiCardItem[] = [
+    { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+    { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
     { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
   ];
 
-  const row3: KpiCardItem[] = [
-    { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },
-    { label: 'Out of Area', value: outOfArea.toLocaleString() },
-    { label: 'Never Answer', value: neverAnswered.toLocaleString() },
-  ];
+  const callMetricCards: KpiCardItem[] = hideConversionSummary
+    ? [
+        { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
+        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
+        {
+          label: 'Answer Ratio',
+          value: answerRatioPct,
+          valueColor: 'text-[#1d4ed8]',
+          tone: 'forest',
+        },
+        ...statusCards,
+      ]
+    : [
+        { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
+        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
+        {
+          label: 'Answer Ratio',
+          value: answerRatioPct,
+          valueColor: 'text-[#1d4ed8]',
+          tone: 'forest',
+        },
+        {
+          label: 'Total Orders',
+          value: totalOrders.toLocaleString(),
+          tone: 'forest',
+        },
+        {
+          label: 'Conversion Ratio',
+          value: conversionRatioPct,
+          valueColor: 'text-[#1d4ed8]',
+          tone: 'forest',
+        },
+      ];
 
   const renderRowCard = (
     card: KpiCardItem,
@@ -197,13 +217,17 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   const categoryRows = categoryBreakdown ?? sum?.categoryBreakdown ?? [];
   const finalCallStatusRows = finalCallStatusBreakdown ?? sum?.finalCallStatusBreakdown ?? [];
   const conversionRatioRows = sum?.conversionRatioBreakdown ?? [];
-  const customerStatusRows = [...(sum?.customerStatusBreakdown ?? [])].sort((a, b) => {
-    const prioDiff =
-      getCustomerStatusSortPriority(a.label, customLeadStatusMap) -
-      getCustomerStatusSortPriority(b.label, customLeadStatusMap);
-    if (prioDiff !== 0) return prioDiff;
-    return b.count - a.count || a.label.localeCompare(b.label);
-  });
+  const customerStatusRows = useMemo(
+    () =>
+      [...(sum?.customerStatusBreakdown ?? [])].sort((a, b) => {
+        const prioDiff =
+          getCustomerStatusSortPriority(a.label, customLeadStatusMap) -
+          getCustomerStatusSortPriority(b.label, customLeadStatusMap);
+        if (prioDiff !== 0) return prioDiff;
+        return b.count - a.count || a.label.localeCompare(b.label);
+      }),
+    [sum?.customerStatusBreakdown, customLeadStatusMap]
+  );
 
   const renderBreakdownTable = (
     title: string,
@@ -358,7 +382,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {row1.map((card) => renderRowCard(card, 'slate'))}
               </div>
 
-              {/* Row 2: Call Performance & DND Outcomes */}
+              {/* Row 2: Call Performance (+ Total Orders & Conversion Ratio for Combined and Organized File only) */}
               <div
                 className={`grid gap-4 ${
                   hideConversionSummary
@@ -366,10 +390,17 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                     : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'
                 }`}
               >
-                {row2.map((card) => renderRowCard(card, 'forest'))}
+                {callMetricCards.map((card) => renderRowCard(card, 'forest'))}
               </div>
 
-              {/* Period-Scoped Summary Banner & 4 Required Summaries */}
+              {/* Status Outcomes Row (Combined and Organized File only — rendered ONCE above Period Summary, no duplicate below) */}
+              {!hideConversionSummary && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  {statusCards.map((card) => renderRowCard(card, 'deepRed'))}
+                </div>
+              )}
+
+              {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
               {(() => {
                 const rcLabel = recentRangeLabel ?? customerMappingStats?.recentRangeLabel;
                 const rcStartDate = customerMappingStats?.recentRangeStartDate ?? '';
@@ -379,15 +410,23 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 return (
                   <div className="w-full space-y-4 pt-2">
                     <div className="rounded-xl border border-[#a7f3d0] bg-[#ecfdf5] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-                      <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#065f46]">
+                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-[#065f46]">
                         <span>Period Summary ({rcLabel}):</span>
                         <span className="font-numeric tabular-nums text-[#047857]">
                           {rcStartDate || 'Start'} to {rcEndDate || 'End'}
                         </span>
                       </div>
-                      <span className="text-[11px] font-semibold text-[#047857] bg-white px-3 py-1 rounded-lg border border-[#a7f3d0]">
-                        Computed from Required Columns
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[#047857]">
+                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
+                          Dial Required: {recentDialCount.toLocaleString()}
+                        </span>
+                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
+                          Answer Required: {recentAnsCount.toLocaleString()}
+                        </span>
+                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums text-[#1d4ed8]">
+                          Answer Ratio Required: {recentAnsRatioPct}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -422,15 +461,24 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 );
               })()}
 
-              {/* Row 3: DND / Call Outcomes (only separate when Row 2 includes conversion cards) */}
-              {!hideConversionSummary && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  {row3.map((card) => renderRowCard(card, 'deepRed'))}
+              {/* Lifetime / Total Date Range Section */}
+              <div className="w-full space-y-4 pt-2">
+                <div className="rounded-xl border border-[#cbd5e1] bg-[#f1f5f9] px-5 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                  <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-[#0f172a]">
+                    <span>Lifetime / Total Date Range</span>
+                    {customerMappingStats?.recentRangeMinDate &&
+                      customerMappingStats?.recentRangeMaxDate && (
+                        <span className="font-numeric tabular-nums text-[#475569]">
+                          ({customerMappingStats.recentRangeMinDate} to{' '}
+                          {customerMappingStats.recentRangeMaxDate})
+                        </span>
+                      )}
+                  </div>
+                  <span className="text-[11px] font-semibold text-[#475569] bg-white px-2.5 py-1 rounded-lg border border-[#cbd5e1]">
+                    All-time dataset summary
+                  </span>
                 </div>
-              )}
 
-              {/* Breakdown Summary Tables (Row 3 & Row 4 period-scoped breakouts for organizer) */}
-              <div className="w-full space-y-4 pt-1">
                 <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {renderBreakdownTable(
                     'Time Period Wise',

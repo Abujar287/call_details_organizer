@@ -254,6 +254,95 @@ export interface CustomerMappingRecentRangeConfig {
   label: string;
 }
 
+export const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
+
+export type CustomerMappingSortField =
+  | 'msisdn'
+  | 'dialed'
+  | 'ans'
+  | 'ansRatio'
+  | 'recentDial'
+  | 'recentAns'
+  | 'recentAnsRatio'
+  | 'recentTimePeriod'
+  | 'recentCategory'
+  | 'recentFinalCallStatus'
+  | 'lastTalkingDate'
+  | 'foundMonthCount'
+  | 'category'
+  | 'finalCallStatus'
+  | 'orderCount'
+  | 'tsOrder'
+  | 'leadConversionRatio'
+  | 'finalDndStatus'
+  | 'finalLeadMapping';
+
+const BASE_CUSTOMER_MAPPING_SORT_FIELDS: Readonly<Record<string, CustomerMappingSortField>> = {
+  MSISDN: 'msisdn',
+  Dialed: 'dialed',
+  Ans: 'ans',
+  Ans_Ratio: 'ansRatio',
+  'Last Talking Date': 'lastTalkingDate',
+  'Found Month Count': 'foundMonthCount',
+  Category: 'category',
+  'Final Call Status': 'finalCallStatus',
+  Order_Count: 'orderCount',
+  TS_Order: 'tsOrder',
+  'Lead Conversion Ratio': 'leadConversionRatio',
+  Final_DND_Status: 'finalDndStatus',
+  Final_Lead_Mapping: 'finalLeadMapping',
+};
+
+const RECENT_CUSTOMER_MAPPING_SORT_FIELDS: Readonly<Record<string, CustomerMappingSortField>> = {
+  'Dial Required': 'recentDial',
+  'Answer Required': 'recentAns',
+  'Answer Ratio Required': 'recentAnsRatio',
+  'Time Period Required': 'recentTimePeriod',
+  'Category Required': 'recentCategory',
+  'Final Call Status Required': 'recentFinalCallStatus',
+};
+
+const RECENT_SORT_FIELD_SET: ReadonlySet<CustomerMappingSortField> = new Set([
+  'recentDial',
+  'recentAns',
+  'recentAnsRatio',
+  'recentTimePeriod',
+  'recentCategory',
+  'recentFinalCallStatus',
+]);
+
+const NON_NUMERIC_CUSTOMER_MAPPING_HEADERS: ReadonlySet<string> = new Set([
+  'MSISDN',
+  'Time_Period',
+  'Last Talking Date',
+  'Category',
+  'Final Call Status',
+  'Customer_Status_Details',
+  'Final_DND_Status',
+  'Final_Lead_Mapping',
+  'Time Period Required',
+  'Category Required',
+  'Final Call Status Required',
+]);
+
+export function getCustomerMappingSortField(
+  header: string,
+  hasRecentRange: boolean
+): CustomerMappingSortField | undefined {
+  return (
+    BASE_CUSTOMER_MAPPING_SORT_FIELDS[header] ??
+    (hasRecentRange ? RECENT_CUSTOMER_MAPPING_SORT_FIELDS[header] : undefined)
+  );
+}
+
+export function isCustomerMappingNumericHeader(header: string): boolean {
+  return !NON_NUMERIC_CUSTOMER_MAPPING_HEADERS.has(header);
+}
+
+export function isRecentPeriodSortField(sortBy: CustomerMappingSortField): boolean {
+  return RECENT_SORT_FIELD_SET.has(sortBy);
+}
+
 export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): string[] {
   const base: string[] = [...CUSTOMER_MAPPING_HEADERS];
   if (!recentRangeLabel || !recentRangeLabel.trim()) {

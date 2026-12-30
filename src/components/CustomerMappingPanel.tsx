@@ -14,7 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CUSTOMER_MAPPING_SHEET_SIZE,
   buildCustomerMappingHeaders,
+  getCustomerMappingSortField,
+  isCustomerMappingNumericHeader,
+  isRecentPeriodSortField,
   type CustomerMappingRow,
   type CustomerMappingSummaryStats,
   type ExportFormat,
@@ -25,6 +29,7 @@ import {
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
+import { CustomerMappingRequiredCells } from './CustomerMappingRequiredCells';
 import type {
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
@@ -79,8 +84,6 @@ export interface CustomerMappingPanelProps {
   }) => void;
   emptyDescription?: string;
 }
-
-const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
 
 const PanelElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
@@ -174,12 +177,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   );
 
   useEffect(() => {
-    if (
-      !recentRangeLabel &&
-      (cmSortBy === 'recentDial' ||
-        cmSortBy === 'recentAns' ||
-        cmSortBy === 'recentAnsRatio')
-    ) {
+    if (!recentRangeLabel && isRecentPeriodSortField(cmSortBy)) {
       setCmSortBy('dialed');
     }
   }, [recentRangeLabel, cmSortBy]);
@@ -383,7 +381,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
         </div>
       </div>
 
-      {/* Period & Date-Range Selector Bar (adds 3 columns right after Final_Lead_Mapping) */}
+      {/* Period & Date-Range Selector Bar (adds 6 Required columns right after Final_Lead_Mapping) */}
       <CustomerPeriodRangeBar
         periodMode={periodMode}
         dateRangeStart={dateRangeStart}
@@ -461,43 +459,9 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                   #
                 </th>
                 {tableHeaders.map((header) => {
-                  const sortKeyMap: Partial<Record<string, CustomerMappingSortField>> = {
-                    MSISDN: 'msisdn',
-                    Dialed: 'dialed',
-                    Ans: 'ans',
-                    Ans_Ratio: 'ansRatio',
-                    'Last Talking Date': 'lastTalkingDate',
-                    'Found Month Count': 'foundMonthCount',
-                    Category: 'category',
-                    'Final Call Status': 'finalCallStatus',
-                    Order_Count: 'orderCount',
-                    TS_Order: 'tsOrder',
-                    'Lead Conversion Ratio': 'leadConversionRatio',
-                    Final_DND_Status: 'finalDndStatus',
-                    Final_Lead_Mapping: 'finalLeadMapping',
-                  };
-                  if (recentRangeLabel) {
-                    sortKeyMap['Dial Required'] = 'recentDial';
-                    sortKeyMap['Answer Required'] = 'recentAns';
-                    sortKeyMap['Answer Ratio Required'] = 'recentAnsRatio';
-                    sortKeyMap['Time Period Required'] = 'recentTimePeriod';
-                    sortKeyMap['Category Required'] = 'recentCategory';
-                    sortKeyMap['Final Call Status Required'] = 'recentFinalCallStatus';
-                  }
-                  const sortField = sortKeyMap[header];
+                  const sortField = getCustomerMappingSortField(header, Boolean(recentRangeLabel));
                   const isStickyMsisdn = header === 'MSISDN';
-                  const isNumeric =
-                    header !== 'MSISDN' &&
-                    header !== 'Time_Period' &&
-                    header !== 'Last Talking Date' &&
-                    header !== 'Category' &&
-                    header !== 'Final Call Status' &&
-                    header !== 'Customer_Status_Details' &&
-                    header !== 'Final_DND_Status' &&
-                    header !== 'Final_Lead_Mapping' &&
-                    header !== 'Time Period Required' &&
-                    header !== 'Category Required' &&
-                    header !== 'Final Call Status Required';
+                  const isNumeric = isCustomerMappingNumericHeader(header);
 
                   return (
                     <th
@@ -709,33 +673,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     >
                       {row.finalLeadMapping || 'Internal Lead'}
                     </td>
-                    {recentRangeLabel && (
-                      <>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
-                          {(row.recentDial ?? 0).toLocaleString()}
-                        </td>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
-                          {(row.recentAns ?? 0).toLocaleString()}
-                        </td>
-                        <td
-                          title={(row.recentAnsRatio ?? 0).toFixed(6)}
-                          className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
-                        >
-                          {(row.recentAnsRatio ?? 0) === 0
-                            ? '0%'
-                            : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
-                        </td>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 text-[#0f172a]">
-                          {row.recentTimePeriod || '-'}
-                        </td>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 font-medium text-[#0f172a]">
-                          {row.recentCategory || '-'}
-                        </td>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 font-medium text-[#0f172a]">
-                          {row.recentFinalCallStatus || '-'}
-                        </td>
-                      </>
-                    )}
+                    {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
                   </tr>
                 );
               })}

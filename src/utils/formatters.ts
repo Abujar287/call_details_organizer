@@ -2,6 +2,27 @@ export function normalizeHeaderKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+export function escapeCsvCell(val: string | null | undefined): string {
+  if (val === null || val === undefined) return '';
+  const str = typeof val === 'string' ? val : String(val);
+  const len = str.length;
+  let needsQuote = false;
+  let hasQuote = false;
+  for (let i = 0; i < len; i++) {
+    const ch = str.charCodeAt(i);
+    if (ch === 34) {
+      needsQuote = true;
+      hasQuote = true;
+      break;
+    }
+    if (ch === 44 || ch === 10 || ch === 13) {
+      needsQuote = true;
+    }
+  }
+  if (!needsQuote) return str;
+  return hasQuote ? `"${str.replace(/"/g, '""')}"` : `"${str}"`;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

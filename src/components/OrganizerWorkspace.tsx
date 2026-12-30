@@ -559,7 +559,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         }}
       />
 
-      {/* Sub-Navigation Bar (mirrors Combined & Organize Files) */}
+      {/* Sub-Navigation Bar (mirrors Combined and Organized File) */}
       <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 border-b border-[#e2e8f0] bg-white shrink-0">
         <nav
           aria-label="File Data Organizer sections"

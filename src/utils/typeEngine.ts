@@ -1038,6 +1038,7 @@ export function extractDateOnly(
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
 }
 
+const MAX_DATE_PARSE_CACHE_SIZE = 250_000;
 const dateParseCache = new Map<string, number>();
 
 export function parseDateTimeTimestampMs(
@@ -1051,10 +1052,12 @@ export function parseDateTimeTimestampMs(
   if (cached !== undefined) return cached;
   const parts = parseDatePartsSmart(raw, orderHint, expectedMonthKey);
   if (!parts) {
+    if (dateParseCache.size >= MAX_DATE_PARSE_CACHE_SIZE) dateParseCache.clear();
     dateParseCache.set(key, NaN);
     return NaN;
   }
   const ms = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  if (dateParseCache.size >= MAX_DATE_PARSE_CACHE_SIZE) dateParseCache.clear();
   dateParseCache.set(key, ms);
   return ms;
 }

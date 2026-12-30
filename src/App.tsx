@@ -3403,7 +3403,7 @@ export default function App() {
             }`}
           >
             <Layers className="h-4 w-4" />
-            <span>Combine &amp; Organize Files</span>
+            <span>Combined and Organized File</span>
           </button>
         </nav>
 

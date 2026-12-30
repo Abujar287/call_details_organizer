@@ -32,7 +32,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CUSTOMER_MAPPING_SHEET_SIZE,
   buildCustomerMappingHeaders,
+  getCustomerMappingSortField,
+  isCustomerMappingNumericHeader,
+  isRecentPeriodSortField,
+  type CustomerMappingSortField,
   ColumnConfig,
   CombinedAutoFixOptions,
   CombinedErrorRow,
@@ -73,6 +78,7 @@ import {
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
+import { CustomerMappingRequiredCells } from './CustomerMappingRequiredCells';
 
 export interface CombineProgressState {
   phase: string;
@@ -142,26 +148,7 @@ export interface ReferenceProgressState {
   fileName?: string;
 }
 
-export type CustomerMappingSortField =
-  | 'msisdn'
-  | 'dialed'
-  | 'ans'
-  | 'ansRatio'
-  | 'recentDial'
-  | 'recentAns'
-  | 'recentAnsRatio'
-  | 'recentTimePeriod'
-  | 'recentCategory'
-  | 'recentFinalCallStatus'
-  | 'lastTalkingDate'
-  | 'foundMonthCount'
-  | 'category'
-  | 'finalCallStatus'
-  | 'orderCount'
-  | 'tsOrder'
-  | 'leadConversionRatio'
-  | 'finalDndStatus'
-  | 'finalLeadMapping';
+export type { CustomerMappingSortField };
 
 export type StagedFileInput =
   | FileList
@@ -1287,7 +1274,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     return map;
   }, [files]);
 
-  const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
   const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
   const cmTableHeaders = useMemo(
@@ -1296,12 +1282,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   );
 
   useEffect(() => {
-    if (
-      !recentRangeLabel &&
-      (cmSortBy === 'recentDial' ||
-        cmSortBy === 'recentAns' ||
-        cmSortBy === 'recentAnsRatio')
-    ) {
+    if (!recentRangeLabel && isRecentPeriodSortField(cmSortBy)) {
       setCmSortBy('finalLeadMapping');
     }
   }, [recentRangeLabel, cmSortBy]);
@@ -1544,7 +1525,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
       {/* Edge-to-Edge Sub-Navigation Bar */}
       <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 border-b border-[#e2e8f0] bg-white shrink-0">
-        <nav aria-label="Combined workspace sections" className="flex items-center gap-1 overflow-x-auto">
+        <nav aria-label="Combined and Organized File sections" className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"
             onClick={() => setSubTab('files')}
@@ -1615,7 +1596,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             <Layers
               className={`h-3.5 w-3.5 ${subTab === 'combinedPreview' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
             />
-            <span>Combine Preview</span>
+            <span>Combined Preview</span>
           </button>
 
           <button
@@ -2953,7 +2934,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {/* Period & Date-Range Selector Bar (adds 3 columns right after Final_Lead_Mapping) */}
+            {/* Period & Date-Range Selector Bar (adds 6 Required columns right after Final_Lead_Mapping) */}
             {files.length > 0 && (
               <CustomerPeriodRangeBar
                 periodMode={periodMode}
@@ -3030,43 +3011,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         #
                       </th>
                       {cmTableHeaders.map((header) => {
-                        const sortKeyMap: Partial<Record<string, CustomerMappingSortField>> = {
-                          MSISDN: 'msisdn',
-                          Dialed: 'dialed',
-                          Ans: 'ans',
-                          Ans_Ratio: 'ansRatio',
-                          'Last Talking Date': 'lastTalkingDate',
-                          'Found Month Count': 'foundMonthCount',
-                          Category: 'category',
-                          'Final Call Status': 'finalCallStatus',
-                          Order_Count: 'orderCount',
-                          TS_Order: 'tsOrder',
-                          'Lead Conversion Ratio': 'leadConversionRatio',
-                          Final_DND_Status: 'finalDndStatus',
-                          Final_Lead_Mapping: 'finalLeadMapping',
-                        };
-                        if (recentRangeLabel) {
-                          sortKeyMap['Dial Required'] = 'recentDial';
-                          sortKeyMap['Answer Required'] = 'recentAns';
-                          sortKeyMap['Answer Ratio Required'] = 'recentAnsRatio';
-                          sortKeyMap['Time Period Required'] = 'recentTimePeriod';
-                          sortKeyMap['Category Required'] = 'recentCategory';
-                          sortKeyMap['Final Call Status Required'] = 'recentFinalCallStatus';
-                        }
-                        const sortField = sortKeyMap[header];
+                        const sortField = getCustomerMappingSortField(
+                          header,
+                          Boolean(recentRangeLabel)
+                        );
                         const isStickyMsisdn = header === 'MSISDN';
-                        const isNumeric =
-                          header !== 'MSISDN' &&
-                          header !== 'Time_Period' &&
-                          header !== 'Last Talking Date' &&
-                          header !== 'Category' &&
-                          header !== 'Final Call Status' &&
-                          header !== 'Customer_Status_Details' &&
-                          header !== 'Final_DND_Status' &&
-                          header !== 'Final_Lead_Mapping' &&
-                          header !== 'Time Period Required' &&
-                          header !== 'Category Required' &&
-                          header !== 'Final Call Status Required';
+                        const isNumeric = isCustomerMappingNumericHeader(header);
 
                         return (
                           <th
@@ -3278,24 +3228,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           >
                             {row.finalLeadMapping || 'Internal Lead'}
                           </td>
-                          {recentRangeLabel && (
-                            <>
-                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
-                                {(row.recentDial ?? 0).toLocaleString()}
-                              </td>
-                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
-                                {(row.recentAns ?? 0).toLocaleString()}
-                              </td>
-                              <td
-                                title={(row.recentAnsRatio ?? 0).toFixed(6)}
-                                className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
-                              >
-                                {(row.recentAnsRatio ?? 0) === 0
-                                  ? '0%'
-                                  : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
-                              </td>
-                            </>
-                          )}
+                          {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
                         </tr>
                       );
                     })}
