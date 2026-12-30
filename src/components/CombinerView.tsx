@@ -67,10 +67,9 @@ import {
   extractDateOnly,
 } from '../utils/typeEngine';
 import {
-  computeDateRangeForSelectedFiles,
   formatBytes,
+  formatCustomDateRangeHeaderLabel,
   formatDuration,
-  getDefaultLastNFileIds,
   normalizeHeaderKey,
 } from '../utils/formatters';
 
@@ -252,9 +251,9 @@ interface CombinerViewProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
-  recentRangeFileIds?: string[];
-  onChangeRecentRangeFileIds?: (ids: string[]) => void;
-  onRebuildCustomerMappingWithRange?: (fileIds: string[]) => void;
+  dateRangeStart: string;
+  dateRangeEnd: string;
+  onChangeDateRange: (next: { startDate: string; endDate: string }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -636,9 +635,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
-  recentRangeFileIds,
-  onChangeRecentRangeFileIds,
-  onRebuildCustomerMappingWithRange,
+  dateRangeStart,
+  dateRangeEnd,
+  onChangeDateRange,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   orderedCustomerRef = null,
@@ -1275,29 +1274,23 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const CUSTOMER_MAPPING_SHEET_SIZE = 900_000;
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
   const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
+  const activeCustomRangeLabel =
+    formatCustomDateRangeHeaderLabel(dateRangeStart, dateRangeEnd) || recentRangeLabel;
   const cmTableHeaders = useMemo(
     () => buildCustomerMappingHeaders(recentRangeLabel),
     [recentRangeLabel]
   );
-  const effectiveRangeFileIds = useMemo(() => {
-    if (recentRangeFileIds && recentRangeFileIds.length > 0) {
-      const valid = new Set(files.map((f) => f.id));
-      const filtered = recentRangeFileIds.filter((id) => valid.has(id));
-      if (filtered.length > 0) return filtered;
+
+  useEffect(() => {
+    if (
+      !recentRangeLabel &&
+      (cmSortBy === 'recentDial' ||
+        cmSortBy === 'recentAns' ||
+        cmSortBy === 'recentAnsRatio')
+    ) {
+      setCmSortBy('finalLeadMapping');
     }
-    return getDefaultLastNFileIds(files, 3);
-  }, [recentRangeFileIds, files]);
-  const selectedRangeSummary = useMemo(
-    () => computeDateRangeForSelectedFiles(files, effectiveRangeFileIds),
-    [files, effectiveRangeFileIds]
-  );
-  const isRangeDirty = useMemo(() => {
-    if (!customerMappingStats) return false;
-    const builtIds = customerMappingStats.recentRangeFileIds ?? [];
-    if (builtIds.length !== effectiveRangeFileIds.length) return true;
-    const setA = new Set(builtIds);
-    return effectiveRangeFileIds.some((id) => !setA.has(id));
-  }, [customerMappingStats, effectiveRangeFileIds]);
+  }, [recentRangeLabel, cmSortBy]);
   const cmHasFilter =
     cmLeadSourceFilter !== 'all' ||
     cmDebouncedSearch.trim() !== '';
@@ -2946,67 +2939,67 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               </div>
             </div>
 
-            {files.length > 0 && onChangeRecentRangeFileIds && (
+            {/* Custom Date-Range Picker Bar (adds 3 columns right after Final_Lead_Mapping) */}
+            {files.length > 0 && (
               <div className="w-full flex flex-wrap items-center justify-between gap-2 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                  <span className="font-semibold text-[#334155] whitespace-nowrap">
-                    Date-Range Columns:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onChangeRecentRangeFileIds(getDefaultLastNFileIds(files, 3))}
-                    className="px-2 py-0.5 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[11px] font-semibold text-[#15803d] cursor-pointer whitespace-nowrap"
-                    title="Auto-select the latest 3 files by date"
-                  >
-                    Last 3
-                  </button>
-                  {files.map((f) => {
-                    const selected = effectiveRangeFileIds.includes(f.id);
-                    const shortName = f.file.name.replace(/\.(xlsx|xls|csv)$/i, '');
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => {
-                          const exists = effectiveRangeFileIds.includes(f.id);
-                          const next = exists
-                            ? effectiveRangeFileIds.filter((id) => id !== f.id)
-                            : [...effectiveRangeFileIds, f.id];
-                          if (next.length > 0) onChangeRecentRangeFileIds(next);
-                        }}
-                        title={f.file.name}
-                        className={`px-2 py-0.5 rounded border text-[11px] font-medium transition-colors cursor-pointer max-w-[170px] truncate ${
-                          selected
-                            ? 'border-[#15803d] bg-[#dcfce7] text-[#14532d]'
-                            : 'border-[#cbd5e1] bg-white text-[#64748b] hover:bg-[#f1f5f9]'
-                        }`}
-                      >
-                        {shortName}
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center gap-1.5 font-semibold text-[#334155] whitespace-nowrap">
+                    <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                    <span>Date-Range Columns:</span>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
+                    <span className="font-medium">Start Date</span>
+                    <input
+                      type="date"
+                      aria-label="Customer mapping start date"
+                      value={dateRangeStart}
+                      onChange={(e) => {
+                        const nextStart = e.target.value;
+                        if (nextStart && dateRangeEnd) setCmPage(1);
+                        onChangeDateRange({ startDate: nextStart, endDate: dateRangeEnd });
+                      }}
+                      className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
+                    <span className="font-medium">End Date</span>
+                    <input
+                      type="date"
+                      aria-label="Customer mapping end date"
+                      value={dateRangeEnd}
+                      onChange={(e) => {
+                        const nextEnd = e.target.value;
+                        if (dateRangeStart && nextEnd) setCmPage(1);
+                        onChangeDateRange({ startDate: dateRangeStart, endDate: nextEnd });
+                      }}
+                      className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+                    />
+                  </label>
+                  {(dateRangeStart || dateRangeEnd || recentRangeLabel) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCmPage(1);
+                        onChangeDateRange({ startDate: '', endDate: '' });
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[11px] font-semibold text-[#475569] cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="h-3 w-3" />
+                      Clear
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {(selectedRangeSummary?.label || recentRangeLabel) && (
-                    <span className="inline-flex items-center gap-1 rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
-                      {selectedRangeSummary?.label || recentRangeLabel}
+                  {activeCustomRangeLabel ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-0.5 text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
+                      <span>Columns:</span>
+                      <span className="font-mono">{activeCustomRangeLabel}</span>
                     </span>
-                  )}
-                  {isRangeDirty && onRebuildCustomerMappingWithRange && (
-                    <button
-                      type="button"
-                      disabled={isBuildingCustomerMapping}
-                      onClick={() => {
-                        setCmPage(1);
-                        onRebuildCustomerMappingWithRange(effectiveRangeFileIds);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[#15803d] hover:bg-[#166534] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      Apply Range
-                    </button>
+                  ) : (
+                    <span className="text-[11px] text-[#64748b] whitespace-nowrap">
+                      Select Start Date &amp; End Date to add Dial, Answer &amp; Answer Ratio columns after Final_Lead_Mapping
+                    </span>
                   )}
                 </div>
               </div>
@@ -3209,24 +3202,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           >
                             {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                           </td>
-                          {recentRangeLabel && (
-                            <>
-                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
-                                {(row.recentDial ?? 0).toLocaleString()}
-                              </td>
-                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
-                                {(row.recentAns ?? 0).toLocaleString()}
-                              </td>
-                              <td
-                                title={(row.recentAnsRatio ?? 0).toFixed(6)}
-                                className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
-                              >
-                                {(row.recentAnsRatio ?? 0) === 0
-                                  ? '0%'
-                                  : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
-                              </td>
-                            </>
-                          )}
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                             {row.lastTalkingDate}
                           </td>
@@ -3244,19 +3219,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 : 'No calls dialed (denominator 0)'
                             }
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[11px] font-semibold whitespace-nowrap ${
-                              row.category.startsWith('Super Ultra Active')
+                              row.category.startsWith('Ultra Active')
                                 ? 'bg-[#dcfce7] text-[#14532d]'
-                                : row.category.startsWith('Ultra Active')
-                                  ? 'bg-[#f0fdf4] text-[#15803d]'
-                                  : row.category.startsWith('High Connected')
-                                    ? 'bg-[#ecfdf5] text-[#047857]'
-                                    : row.category.startsWith('Steady Connected')
-                                      ? 'bg-[#f0f9ff] text-[#0369a1]'
-                                      : row.category.startsWith('Low Connected')
-                                        ? 'bg-[#fffbeb] text-[#b45309]'
-                                        : row.category.startsWith('Poor Connected')
-                                          ? 'bg-[#fef2f2] text-[#b91c1c]'
-                                          : 'text-[#94a3b8]'
+                                : row.category.startsWith('High Connected')
+                                  ? 'bg-[#ecfdf5] text-[#047857]'
+                                  : row.category.startsWith('Steady Connected')
+                                    ? 'bg-[#f0f9ff] text-[#0369a1]'
+                                    : row.category.startsWith('Low Connected')
+                                      ? 'bg-[#fffbeb] text-[#b45309]'
+                                      : row.category.startsWith('Poor Connected')
+                                        ? 'bg-[#fef2f2] text-[#b91c1c]'
+                                        : 'text-[#94a3b8]'
                             }`}
                           >
                             <span>{row.category || 'No Answer'}</span>
@@ -3338,6 +3311,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           >
                             {row.finalLeadMapping || 'Internal Lead'}
                           </td>
+                          {recentRangeLabel && (
+                            <>
+                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
+                                {(row.recentDial ?? 0).toLocaleString()}
+                              </td>
+                              <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
+                                {(row.recentAns ?? 0).toLocaleString()}
+                              </td>
+                              <td
+                                title={(row.recentAnsRatio ?? 0).toFixed(6)}
+                                className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
+                              >
+                                {(row.recentAnsRatio ?? 0) === 0
+                                  ? '0%'
+                                  : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
+                              </td>
+                            </>
+                          )}
                         </tr>
                       );
                     })}
@@ -3353,6 +3344,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             totalErrors={totalErrors}
             hasScannedErrors={hasScannedErrors}
             isScanningErrors={isScanningErrors}
+            duplicateRows={
+              customerMappingStats?.duplicateRows ??
+              (previewData.mode === 'combined' ? previewData.duplicatesRemoved : undefined)
+            }
             customerMappingStats={customerMappingStats}
             isBuildingCustomerMapping={isBuildingCustomerMapping}
             customerMappingProgress={customerMappingProgress}

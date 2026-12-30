@@ -126,7 +126,7 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
                   }}
                   className="px-5 py-2.5 text-sm font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Choose file
+                  Choose File
                 </button>
                 <button
                   type="button"
@@ -136,7 +136,7 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
                   }}
                   className="px-4 py-2.5 text-sm font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Sample data
+                  Sample Data
                 </button>
               </div>
             </>

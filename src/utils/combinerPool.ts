@@ -525,7 +525,6 @@ export async function runPooledCustomerMapping(params: {
   wrapupMap?: WrapupMapping;
   primaryWorker: Worker;
   recentRangeConfig?: CustomerMappingRecentRangeConfig | null;
-  allowedRefRoles?: ReferenceFileRole[];
   onProgress: (prog: {
     phase: string;
     rowsProcessed: number;
@@ -543,7 +542,6 @@ export async function runPooledCustomerMapping(params: {
     wrapupMap,
     primaryWorker,
     recentRangeConfig = null,
-    allowedRefRoles,
     onProgress,
     onError,
   } = params;
@@ -657,7 +655,6 @@ export async function runPooledCustomerMapping(params: {
     primaryWorker.postMessage({
       type: 'BEGIN_CUSTOMER_MAPPING_MERGE',
       recentRangeConfig,
-      allowedRefRoles,
     });
 
     const totalTaskBytes = Math.max(1, tasks.reduce((s, t) => s + t.rangeBytes, 0));
@@ -679,6 +676,8 @@ export async function runPooledCustomerMapping(params: {
       talkingDatesBuf?: ArrayBuffer;
       minObservedDateMs?: number | null;
       maxObservedDateMs?: number | null;
+      localDuplicates?: number;
+      uniqueRowHashesBuf?: ArrayBuffer;
     }
 
     const pending = new Map<
@@ -777,6 +776,8 @@ export async function runPooledCustomerMapping(params: {
             applyRules,
             fileOverrides: task.fileOverrides,
             wrapupMap,
+            recentStartMs: recentRangeConfig?.startDateMs ?? null,
+            recentEndMs: recentRangeConfig?.endDateMs ?? null,
             byteRangeStart: task.byteRangeStart,
             byteRangeEnd: task.byteRangeEnd,
           });
@@ -795,11 +796,18 @@ export async function runPooledCustomerMapping(params: {
         const localCount = res.count ?? 0;
         if (localCount > maxUniqueHint) maxUniqueHint = localCount;
 
-        // Immediately forward zero-copy Float64 + Uint32 buffers to primaryWorker background reducer
-        if (localCount > 0 && res.msisdnNumsBuf && res.packedBuf) {
-          const transferList: Transferable[] = [res.msisdnNumsBuf, res.packedBuf];
+        // Immediately forward zero-copy Float64 + Uint32 + row-hash buffers to primaryWorker background reducer
+        if (
+          (localCount > 0 && res.msisdnNumsBuf && res.packedBuf) ||
+          (res.localDuplicates ?? 0) > 0 ||
+          res.uniqueRowHashesBuf
+        ) {
+          const transferList: Transferable[] = [];
+          if (res.msisdnNumsBuf) transferList.push(res.msisdnNumsBuf);
+          if (res.packedBuf) transferList.push(res.packedBuf);
           if (res.dialDatesBuf) transferList.push(res.dialDatesBuf);
           if (res.talkingDatesBuf) transferList.push(res.talkingDatesBuf);
+          if (res.uniqueRowHashesBuf) transferList.push(res.uniqueRowHashesBuf);
           primaryWorker.postMessage(
             {
               type: 'MERGE_CUSTOMER_MAP_CHUNK',
@@ -813,6 +821,8 @@ export async function runPooledCustomerMapping(params: {
               talkingDatesBuf: res.talkingDatesBuf,
               minObservedDateMs: res.minObservedDateMs,
               maxObservedDateMs: res.maxObservedDateMs,
+              localDuplicates: res.localDuplicates ?? 0,
+              uniqueRowHashesBuf: res.uniqueRowHashesBuf,
             },
             transferList
           );

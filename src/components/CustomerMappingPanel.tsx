@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Calendar,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -20,7 +21,7 @@ import {
   type ExportFormat,
 } from '../types/schema';
 import type { LeadSourceFilterKey } from '../utils/customerMappingConstants';
-import { formatDuration } from '../utils/formatters';
+import { formatCustomDateRangeHeaderLabel, formatDuration } from '../utils/formatters';
 import type {
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
@@ -44,6 +45,9 @@ export interface CustomerMappingPanelProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
+  dateRangeStart: string;
+  dateRangeEnd: string;
+  onChangeDateRange: (next: { startDate: string; endDate: string }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -101,6 +105,9 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
+  dateRangeStart,
+  dateRangeEnd,
+  onChangeDateRange,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   emptyDescription = 'Aggregate call records by MSISDN (Dialed, Ans, Talktime buckets, Time Period, Ratios, Category, DND, and Main Cohort / All City Cold mapping).',
@@ -150,10 +157,23 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   const totalCmPages = Math.max(1, Math.ceil(customerMappingTotalFiltered / cmPageSize));
   const cmTotalCustomers = customerMappingStats?.totalCustomers ?? 0;
   const recentRangeLabel = customerMappingStats?.recentRangeLabel ?? null;
+  const activeCustomRangeLabel =
+    formatCustomDateRangeHeaderLabel(dateRangeStart, dateRangeEnd) || recentRangeLabel;
   const tableHeaders = useMemo(
     () => buildCustomerMappingHeaders(recentRangeLabel),
     [recentRangeLabel]
   );
+
+  useEffect(() => {
+    if (
+      !recentRangeLabel &&
+      (cmSortBy === 'recentDial' ||
+        cmSortBy === 'recentAns' ||
+        cmSortBy === 'recentAnsRatio')
+    ) {
+      setCmSortBy('dialed');
+    }
+  }, [recentRangeLabel, cmSortBy]);
   const cmHasFilter = cmLeadSourceFilter !== 'all' || cmDebouncedSearch.trim() !== '';
   const cmEffectiveExportCount = cmHasFilter ? customerMappingTotalFiltered : cmTotalCustomers;
   const cmSheetCount = customerMappingStats
@@ -268,16 +288,6 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               );
             })}
           </div>
-
-          {recentRangeLabel && (
-            <span
-              title="Dynamic date range for the 3 summary columns after Ans_Ratio"
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-1 text-[11px] font-semibold text-[#14532d] whitespace-nowrap"
-            >
-              <span>Range:</span>
-              <span className="font-mono tabular-nums">{recentRangeLabel}</span>
-            </span>
-          )}
         </div>
 
         {/* Matching Row Count & Pagination Controls */}
@@ -361,6 +371,70 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               <ChevronsRight className="h-3.5 w-3.5" />
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Custom Date-Range Picker Bar (adds 3 columns right after Final_Lead_Mapping) */}
+      <div className="w-full flex flex-wrap items-center justify-between gap-2 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center gap-1.5 font-semibold text-[#334155] whitespace-nowrap">
+            <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+            <span>Date-Range Columns:</span>
+          </div>
+          <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
+            <span className="font-medium">Start Date</span>
+            <input
+              type="date"
+              aria-label="Customer mapping start date"
+              value={dateRangeStart}
+              onChange={(e) => {
+                const nextStart = e.target.value;
+                if (nextStart && dateRangeEnd) setCmPage(1);
+                onChangeDateRange({ startDate: nextStart, endDate: dateRangeEnd });
+              }}
+              className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+            />
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-[#475569] whitespace-nowrap">
+            <span className="font-medium">End Date</span>
+            <input
+              type="date"
+              aria-label="Customer mapping end date"
+              value={dateRangeEnd}
+              onChange={(e) => {
+                const nextEnd = e.target.value;
+                if (dateRangeStart && nextEnd) setCmPage(1);
+                onChangeDateRange({ startDate: dateRangeStart, endDate: nextEnd });
+              }}
+              className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+            />
+          </label>
+          {(dateRangeStart || dateRangeEnd || recentRangeLabel) && (
+            <button
+              type="button"
+              onClick={() => {
+                setCmPage(1);
+                onChangeDateRange({ startDate: '', endDate: '' });
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[11px] font-semibold text-[#475569] cursor-pointer whitespace-nowrap"
+            >
+              <X className="h-3 w-3" />
+              Clear
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {activeCustomRangeLabel ? (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-0.5 text-[11px] font-semibold text-[#14532d] whitespace-nowrap">
+              <span>Columns:</span>
+              <span className="font-mono">{activeCustomRangeLabel}</span>
+            </span>
+          ) : (
+            <span className="text-[11px] text-[#64748b] whitespace-nowrap">
+              Select Start Date &amp; End Date to add Dial, Answer &amp; Answer Ratio columns after Final_Lead_Mapping
+            </span>
+          )}
         </div>
       </div>
 
@@ -564,24 +638,6 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     >
                       {row.ansRatio === 0 ? '0%' : `${(row.ansRatio * 100).toFixed(2)}%`}
                     </td>
-                    {recentRangeLabel && (
-                      <>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
-                          {(row.recentDial ?? 0).toLocaleString()}
-                        </td>
-                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
-                          {(row.recentAns ?? 0).toLocaleString()}
-                        </td>
-                        <td
-                          title={(row.recentAnsRatio ?? 0).toFixed(6)}
-                          className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
-                        >
-                          {(row.recentAnsRatio ?? 0) === 0
-                            ? '0%'
-                            : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
-                        </td>
-                      </>
-                    )}
                     <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
                       {row.lastTalkingDate}
                     </td>
@@ -599,19 +655,17 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                           : 'No calls dialed (denominator 0)'
                       }
                       className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[11px] font-semibold whitespace-nowrap ${
-                        row.category.startsWith('Super Ultra Active')
+                        row.category.startsWith('Ultra Active')
                           ? 'bg-[#dcfce7] text-[#14532d]'
-                          : row.category.startsWith('Ultra Active')
-                            ? 'bg-[#f0fdf4] text-[#15803d]'
-                            : row.category.startsWith('High Connected')
-                              ? 'bg-[#ecfdf5] text-[#047857]'
-                              : row.category.startsWith('Steady Connected')
-                                ? 'bg-[#f0f9ff] text-[#0369a1]'
-                                : row.category.startsWith('Low Connected')
-                                  ? 'bg-[#fffbeb] text-[#b45309]'
-                                  : row.category.startsWith('Poor Connected')
-                                    ? 'bg-[#fef2f2] text-[#b91c1c]'
-                                    : 'text-[#94a3b8]'
+                          : row.category.startsWith('High Connected')
+                            ? 'bg-[#ecfdf5] text-[#047857]'
+                            : row.category.startsWith('Steady Connected')
+                              ? 'bg-[#f0f9ff] text-[#0369a1]'
+                              : row.category.startsWith('Low Connected')
+                                ? 'bg-[#fffbeb] text-[#b45309]'
+                                : row.category.startsWith('Poor Connected')
+                                  ? 'bg-[#fef2f2] text-[#b91c1c]'
+                                  : 'text-[#94a3b8]'
                       }`}
                     >
                       <span>{row.category || 'No Answer'}</span>
@@ -693,6 +747,24 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     >
                       {row.finalLeadMapping || 'Internal Lead'}
                     </td>
+                    {recentRangeLabel && (
+                      <>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 text-[#0f172a]">
+                          {(row.recentDial ?? 0).toLocaleString()}
+                        </td>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#15803d]">
+                          {(row.recentAns ?? 0).toLocaleString()}
+                        </td>
+                        <td
+                          title={(row.recentAnsRatio ?? 0).toFixed(6)}
+                          className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right bg-[#f0fdf4]/40 font-semibold text-[#0f172a]"
+                        >
+                          {(row.recentAnsRatio ?? 0) === 0
+                            ? '0%'
+                            : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
+                        </td>
+                      </>
+                    )}
                   </tr>
                 );
               })}

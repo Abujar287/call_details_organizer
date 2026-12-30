@@ -56,15 +56,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      const nextName = getInitialFileName(format);
-      setFileName(nextName);
-      requestAnimationFrame(() => {
-        const input = fileNameInputRef.current;
-        if (!input) return;
-        input.focus();
-        const dotIdx = nextName.lastIndexOf('.');
-        input.setSelectionRange(0, dotIdx > 0 ? dotIdx : nextName.length);
-      });
+      setFormat('xlsx');
+      setFileName(getInitialFileName('xlsx'));
     }
   }, [isOpen, meta.fileName]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -139,7 +132,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-4">
           <div>
             <h2 id="export-modal-title" className="text-base font-semibold text-[#0f172a]">
-              Export
+              Export Dataset
             </h2>
             <p className="mt-0.5 text-xs text-[#64748b] font-mono tabular-nums">
               {meta.rowCount.toLocaleString()} rows · {columns.length} cols

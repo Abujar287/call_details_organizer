@@ -25,6 +25,12 @@ function escapeCsvCell(val: string): string {
   return hasQuote ? `"${str.replace(/"/g, '""')}"` : `"${str}"`;
 }
 
+export interface InstantCsvExportResult {
+  blob: Blob;
+  exportedRows: number;
+  duplicatesRemoved: number;
+}
+
 export function buildInstantCsvBlob(
   columns: ColumnConfig[],
   rows: string[][],
@@ -32,7 +38,7 @@ export function buildInstantCsvBlob(
   overrides?: RowOverrideMap,
   wrapupMap?: WrapupMapping,
   globalStrategy: ErrorHandlingStrategy = 'keep'
-): Blob {
+): InstantCsvExportResult {
   const parts: BlobPart[] = [];
   if (includeBom) {
     parts.push('\uFEFF');
@@ -45,6 +51,9 @@ export function buildInstantCsvBlob(
   const colCount = columns.length;
   const outDisplay = new Array<string>(colCount);
   const lines: string[] = [];
+  const seen = new Set<string>();
+  let exportedRows = 0;
+  let duplicatesRemoved = 0;
 
   for (let r = 0; r < rows.length; r++) {
     const raw = rows[r];
@@ -59,14 +68,27 @@ export function buildInstantCsvBlob(
       globalStrategy,
       timeCtx,
       outDisplay,
-      wrapupMap
+      wrapupMap,
+      undefined,
+      ov
     );
+
+    let dedupKey = outDisplay[0] ?? '';
+    for (let c = 1; c < colCount; c++) {
+      dedupKey += '\x00' + (outDisplay[c] ?? '');
+    }
+    if (seen.has(dedupKey)) {
+      duplicatesRemoved++;
+      continue;
+    }
+    seen.add(dedupKey);
 
     let line = escapeCsvCell(outDisplay[0] ?? '');
     for (let c = 1; c < colCount; c++) {
       line += ',' + escapeCsvCell(outDisplay[c]);
     }
     lines.push(line);
+    exportedRows++;
 
     if (lines.length >= 5000) {
       parts.push(lines.join('\r\n') + '\r\n');
@@ -78,5 +100,9 @@ export function buildInstantCsvBlob(
     parts.push(lines.join('\r\n'));
   }
 
-  return new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+  return {
+    blob: new Blob(parts, { type: 'text/csv;charset=utf-8;' }),
+    exportedRows,
+    duplicatesRemoved,
+  };
 }

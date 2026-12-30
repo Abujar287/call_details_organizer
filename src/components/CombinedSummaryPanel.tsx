@@ -20,13 +20,13 @@ export interface CombinedSummaryPanelProps {
   totalErrors: number;
   hasScannedErrors: boolean;
   isScanningErrors: boolean;
+  duplicateRows?: number;
   customerMappingStats: CustomerMappingSummaryStats | null;
   isBuildingCustomerMapping: boolean;
   customerMappingProgress: CombinedSummaryProgress | null;
   isRefreshDisabled?: boolean;
   onRefresh: () => void;
   emptyMessage?: string;
-  variant?: 'combiner' | 'organizer';
 }
 
 const SummaryElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
@@ -47,13 +47,13 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   totalErrors,
   hasScannedErrors,
   isScanningErrors,
+  duplicateRows,
   customerMappingStats,
   isBuildingCustomerMapping,
   customerMappingProgress,
   isRefreshDisabled = false,
   onRefresh,
   emptyMessage = 'Click Refresh to calculate Combined Summary metrics across the imported Call Details files.',
-  variant = 'combiner',
 }) => {
   const uniqueCustomers = customerMappingStats?.totalCustomers ?? 0;
   const regularLeads = customerMappingStats?.leadSourceCounts?.mainCohort ?? 0;
@@ -83,13 +83,20 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     valueColor?: string;
   };
 
+  const duplicateRowsCount = duplicateRows ?? customerMappingStats?.duplicateRows ?? 0;
+
   const row1: KpiCardItem[] = [
     { label: 'Total Files', value: fileCount.toLocaleString() },
     { label: 'Total Rows', value: totalRows.toLocaleString() },
     {
-      label: variant === 'organizer' ? 'Total Errors' : 'Total Error Count',
+      label: 'Total Error Count',
       value: errorCountDisplay,
       valueColor: hasScannedErrors && totalErrors > 0 ? 'text-[#dc2626]' : undefined,
+    },
+    {
+      label: 'Duplicate Rows',
+      value: duplicateRowsCount.toLocaleString(),
+      valueColor: duplicateRowsCount > 0 ? 'text-[#0369a1]' : undefined,
     },
     { label: 'Regular Lead', value: regularLeads.toLocaleString() },
     { label: 'External Lead', value: externalLeads.toLocaleString() },
@@ -112,24 +119,6 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },
     { label: 'Out of Area', value: outOfArea.toLocaleString() },
     { label: 'Never Answer', value: neverAnswered.toLocaleString() },
-  ];
-
-  const organizerRow2: Array<{ card: KpiCardItem; tone: 'forest' | 'deepRed' }> = [
-    { card: { label: 'Total Calls', value: totalRows.toLocaleString() }, tone: 'forest' },
-    { card: { label: 'Answer', value: totalAnswered.toLocaleString() }, tone: 'forest' },
-    {
-      card: { label: 'Answer Ratio', value: answerRatioPct, valueColor: 'text-[#1d4ed8]' },
-      tone: 'forest',
-    },
-    {
-      card: { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },
-      tone: 'deepRed',
-    },
-    { card: { label: 'Out of Area', value: outOfArea.toLocaleString() }, tone: 'deepRed' },
-    {
-      card: { label: 'Never Answer', value: neverAnswered.toLocaleString() },
-      tone: 'deepRed',
-    },
   ];
 
   const renderRowCard = (
@@ -333,29 +322,20 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             </div>
           ) : (
             <div className="w-full space-y-5">
-              {/* Row 1: Files & Leads Overview (Neutral Slate Tint) */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+              {/* Row 1: Files, Duplicates & Leads Overview (Neutral Slate Tint) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4">
                 {row1.map((card) => renderRowCard(card, 'slate'))}
               </div>
 
-              {variant === 'organizer' ? (
-                /* Row 2 (Organizer): Calls, Answer, Answer Ratio, Never Call Again, Out of Area, Never Answer */
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
-                  {organizerRow2.map(({ card, tone }) => renderRowCard(card, tone))}
-                </div>
-              ) : (
-                <>
-                  {/* Row 2: Call, Order & Conversion Performance (Deep Forest / Teal-Green Tint) */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-                    {row2.map((card) => renderRowCard(card, 'forest'))}
-                  </div>
+              {/* Row 2: Call, Order & Conversion Performance (Deep Forest / Teal-Green Tint) */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+                {row2.map((card) => renderRowCard(card, 'forest'))}
+              </div>
 
-                  {/* Row 3: DND / Call Outcomes (Neutral Card, Red Numeric Value Only) */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    {row3.map((card) => renderRowCard(card, 'deepRed'))}
-                  </div>
-                </>
-              )}
+              {/* Row 3: DND / Call Outcomes (Neutral Card, Red Numeric Value Only) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {row3.map((card) => renderRowCard(card, 'deepRed'))}
+              </div>
 
               {/* Breakdown Summary Tables */}
               <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-1">
@@ -383,13 +363,12 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                   finalCallStatusRows,
                   'No call status data available.'
                 )}
-                {variant !== 'organizer' &&
-                  renderBreakdownTable(
-                    'Lead Conversion Ratio Wise',
-                    'Conversion Ratio',
-                    conversionRatioRows,
-                    'No non-blank lead conversion ratio values found.'
-                  )}
+                {renderBreakdownTable(
+                  'Lead Conversion Ratio Wise',
+                  'Conversion Ratio',
+                  conversionRatioRows,
+                  'No non-blank lead conversion ratio values found.'
+                )}
                 {renderBreakdownTable(
                   'Customer Status Details Wise',
                   'Customer Status',

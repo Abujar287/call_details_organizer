@@ -155,104 +155,99 @@ export function formatShortDateRangeLabel(
   return sLabel === eLabel ? sLabel : `${sLabel} - ${eLabel}`;
 }
 
-export interface FileDateBoundsInput {
-  id: string;
-  file: { name: string };
-  minDate?: string | null;
-  maxDate?: string | null;
-  minTimestamp?: number | null;
-  maxTimestamp?: number | null;
+export interface YmdDateParts {
+  year: number;
+  month: number; // 1-12
+  day: number;   // 1-31
 }
 
-export function extractFileDateBoundsMs(item: FileDateBoundsInput): {
-  minMs: number | null;
-  maxMs: number | null;
-} {
-  let minMs =
-    item.minTimestamp != null && Number.isFinite(item.minTimestamp) && item.minTimestamp > 0
-      ? item.minTimestamp
-      : parseDateStringToUtcMs(item.minDate);
-  let maxMs =
-    item.maxTimestamp != null && Number.isFinite(item.maxTimestamp) && item.maxTimestamp > 0
-      ? item.maxTimestamp
-      : parseDateStringToUtcMs(item.maxDate);
-
-  if (minMs === null && maxMs === null) {
-    const fromName = parseMonthRangeFromName(item.file.name);
-    if (fromName) {
-      minMs = fromName.minMs;
-      maxMs = fromName.maxMs;
-    }
-  } else if (minMs === null) {
-    minMs = maxMs;
-  } else if (maxMs === null) {
-    maxMs = minMs;
+export function parseYmdParts(ymd?: string | null): YmdDateParts | null {
+  if (!ymd) return null;
+  const trimmed = ymd.trim();
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1900 || year > 2100) {
+    return null;
   }
-
-  return { minMs, maxMs };
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
 }
 
-export function getDefaultLastNFileIds(
-  files: FileDateBoundsInput[],
-  n = 3
-): string[] {
-  if (files.length === 0) return [];
-  const annotated = files.map((item, idx) => {
-    const bounds = extractFileDateBoundsMs(item);
+export function parseYmdToUtcBounds(
+  startYmd?: string | null,
+  endYmd?: string | null
+): { startDate: string; endDate: string; startMs: number; endMs: number } | null {
+  const s = parseYmdParts(startYmd);
+  const e = parseYmdParts(endYmd);
+  if (!s || !e) return null;
+
+  const sStartMs = Date.UTC(s.year, s.month - 1, s.day, 0, 0, 0, 0);
+  const eStartMs = Date.UTC(e.year, e.month - 1, e.day, 0, 0, 0, 0);
+  if (sStartMs <= eStartMs) {
     return {
-      id: item.id,
-      idx,
-      sortMax: bounds.maxMs ?? bounds.minMs ?? -Infinity,
-      sortMin: bounds.minMs ?? bounds.maxMs ?? -Infinity,
+      startDate: startYmd!.trim(),
+      endDate: endYmd!.trim(),
+      startMs: sStartMs,
+      endMs: Date.UTC(e.year, e.month - 1, e.day, 23, 59, 59, 999),
     };
-  });
-  annotated.sort((a, b) => {
-    if (a.sortMax !== b.sortMax) return a.sortMax - b.sortMax;
-    if (a.sortMin !== b.sortMin) return a.sortMin - b.sortMin;
-    return a.idx - b.idx;
-  });
-  return annotated.slice(-Math.max(1, n)).map((x) => x.id);
-}
-
-export function computeDateRangeForSelectedFiles(
-  files: FileDateBoundsInput[],
-  selectedIds: string[]
-): {
-  selectedIds: string[];
-  fileIndices: number[];
-  fileNames: string[];
-  minMs: number | null;
-  maxMs: number | null;
-  label: string | null;
-} {
-  const idSet = new Set(selectedIds);
-  const fileIndices: number[] = [];
-  const fileNames: string[] = [];
-  const keptIds: string[] = [];
-  let minMs: number | null = null;
-  let maxMs: number | null = null;
-
-  files.forEach((f, idx) => {
-    if (!idSet.has(f.id)) return;
-    keptIds.push(f.id);
-    fileIndices.push(idx);
-    fileNames.push(f.file.name);
-    const bounds = extractFileDateBoundsMs(f);
-    if (bounds.minMs !== null) {
-      minMs = minMs === null ? bounds.minMs : Math.min(minMs, bounds.minMs);
-    }
-    if (bounds.maxMs !== null) {
-      maxMs = maxMs === null ? bounds.maxMs : Math.max(maxMs, bounds.maxMs);
-    }
-  });
-
+  }
   return {
-    selectedIds: keptIds,
-    fileIndices,
-    fileNames,
-    minMs,
-    maxMs,
-    label: formatShortDateRangeLabel(minMs, maxMs),
+    startDate: endYmd!.trim(),
+    endDate: startYmd!.trim(),
+    startMs: eStartMs,
+    endMs: Date.UTC(s.year, s.month - 1, s.day, 23, 59, 59, 999),
   };
 }
 
+export function formatCustomDateRangeHeaderLabel(
+  startYmd?: string | null,
+  endYmd?: string | null
+): string | null {
+  const bounds = parseYmdToUtcBounds(startYmd, endYmd);
+  if (!bounds) return null;
+  const s = parseYmdParts(bounds.startDate)!;
+  const e = parseYmdParts(bounds.endDate)!;
+  const sMon = SHORT_MONTH_NAMES[s.month - 1] ?? '';
+  const eMon = SHORT_MONTH_NAMES[e.month - 1] ?? '';
+  if (bounds.startDate === bounds.endDate) {
+    return `${s.day} ${sMon}`;
+  }
+  if (s.year === e.year) {
+    return `${s.day} ${sMon} - ${e.day} ${eMon}`;
+  }
+  const sYr = String(s.year).slice(-2);
+  const eYr = String(e.year).slice(-2);
+  return `${s.day} ${sMon} ${sYr} - ${e.day} ${eYr}`;
+}
+
+export function buildCustomRangeConfig(
+  startYmd?: string | null,
+  endYmd?: string | null
+): {
+  startDate: string;
+  endDate: string;
+  startDateMs: number;
+  endDateMs: number;
+  label: string;
+} | null {
+  const bounds = parseYmdToUtcBounds(startYmd, endYmd);
+  const label = formatCustomDateRangeHeaderLabel(startYmd, endYmd);
+  if (!bounds || !label) return null;
+  return {
+    startDate: bounds.startDate,
+    endDate: bounds.endDate,
+    startDateMs: bounds.startMs,
+    endDateMs: bounds.endMs,
+    label,
+  };
+}

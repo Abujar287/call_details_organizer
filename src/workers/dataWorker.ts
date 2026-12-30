@@ -1234,7 +1234,7 @@ async function filterCsvPage(
     }
 
     if (errorsOnly) {
-      if (!checkRowHasErrorFast(row, columns, timeCtx)) {
+      if (!checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
         rowIndex++;
         return;
       }
@@ -1591,10 +1591,40 @@ async function buildExportBlob(
   includeBom: boolean,
   overrides?: RowOverrideMap,
   wrapupMap?: WrapupMapping
-): Promise<{ blob: Blob; splitSheets: number }> {
+): Promise<{
+  blob: Blob;
+  splitSheets: number;
+  exportedRows: number;
+  duplicatesRemoved: number;
+}> {
   const timeCtx = buildTimeRuleContext(columns);
   const totalExpectedRows =
     csvTotalRows > 0 ? csvTotalRows : excelRowCount > 0 ? excelRowCount : currentMeta?.rowCount ?? 0;
+  const colCount = columns.length;
+  const outDisplay = new Array<string>(colCount);
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+  const useHashDedup = totalExpectedRows > 250_000;
+  const seenKeys = useHashDedup ? null : new Set<string>();
+  const seenHashes = useHashDedup ? new Set<bigint>() : null;
+  let exportedRows = 0;
+  let duplicatesRemoved = 0;
+
+  const isDuplicateRowCells = (cells: string[]): boolean => {
+    if (seenHashes) {
+      const [h1, h2] = hashCellArray64(cells);
+      const h64 = (BigInt(h1 >>> 0) << 32n) | BigInt(h2 >>> 0);
+      if (seenHashes.has(h64)) return true;
+      seenHashes.add(h64);
+      return false;
+    }
+    let key = cells[0] ?? '';
+    for (let c = 1; c < colCount; c++) {
+      key += '\x00' + (cells[c] ?? '');
+    }
+    if (seenKeys!.has(key)) return true;
+    seenKeys!.add(key);
+    return false;
+  };
 
   if (format === 'csv') {
     const parts: BlobPart[] = [];
@@ -1602,9 +1632,6 @@ async function buildExportBlob(
     parts.push(columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n');
 
     let buf: string[] = [];
-    const colCount = columns.length;
-    const outDisplay = new Array<string>(colCount);
-    let totalExportedRows = 0;
     const flushCsvBuffer = () => {
       if (buf.length === 0) return;
       parts.push(buf.join('\r\n') + '\r\n');
@@ -1612,21 +1639,28 @@ async function buildExportBlob(
     };
 
     await forEachSourceRow(
-      (srcRow) => {
-        totalExportedRows++;
+      (srcRow, rowIndex) => {
+        const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
         evaluateRowToDisplayArray(
           srcRow,
           columns,
           globalStrategy,
           timeCtx,
           outDisplay,
-          wrapupMap
+          wrapupMap,
+          undefined,
+          ov
         );
+        if (isDuplicateRowCells(outDisplay)) {
+          duplicatesRemoved++;
+          return;
+        }
         let line = escapeCsvCell(outDisplay[0] ?? '');
         for (let c = 1; c < colCount; c++) {
           line += ',' + escapeCsvCell(outDisplay[c]);
         }
         buf.push(line);
+        exportedRows++;
         if (buf.length >= 32_768) {
           flushCsvBuffer();
         }
@@ -1639,10 +1673,12 @@ async function buildExportBlob(
       parts.push(buf.join('\r\n'));
     }
 
-    postProgress('Exporting CSV…', totalExportedRows || totalExpectedRows, 100);
+    postProgress('Exporting CSV…', totalExpectedRows, 100);
     return {
       blob: new Blob(parts, { type: 'text/csv;charset=utf-8;' }),
       splitSheets: 1,
+      exportedRows,
+      duplicatesRemoved,
     };
   }
 
@@ -1654,22 +1690,33 @@ async function buildExportBlob(
   const preparedExcelCols = prepareExcelColumns(columns, globalStrategy);
   const textStyleIdx = writer.registerStyle('@');
   const colStyleIdxs = preparedExcelCols.map((p) => writer.registerStyle(p.excelNumFmt));
+  const excelDedupCells = new Array<string>(colCount);
 
   let sheetIdx = 1;
   writer.beginSheet(`${baseName}${sheetIdx}`, headers, colWidths);
 
-  let totalExcelRows = 0;
   await forEachSourceRow(
-    (srcRow) => {
-      totalExcelRows++;
+    (srcRow, rowIndex) => {
+      const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
       const rowCells = evaluateRowToExcelCells(
         srcRow,
         preparedExcelCols,
         timeCtx,
-        wrapupMap
+        wrapupMap,
+        undefined,
+        ov
       );
+      for (let c = 0; c < colCount; c++) {
+        const v = rowCells[c]?.v;
+        excelDedupCells[c] = v === null || v === undefined ? '' : String(v);
+      }
+      if (isDuplicateRowCells(excelDedupCells)) {
+        duplicatesRemoved++;
+        return;
+      }
       const rowNum = writer.getNextRowNum();
       writer.appendRawRow(formatCellsToXmlRow(rowCells, rowNum, colStyleIdxs, textStyleIdx));
+      exportedRows++;
       if (writer.getActiveRowCount() >= EXCEL_MAX_DATA_ROWS) {
         // Defer finish/roll only when hitting 1M row limit
         void writer.finishSheet();
@@ -1681,10 +1728,10 @@ async function buildExportBlob(
     overrides
   );
 
-  postProgress('Finalizing Excel file…', totalExcelRows || totalExpectedRows, 96);
+  postProgress('Finalizing Excel file…', totalExpectedRows, 96);
   const blob = await writer.buildBlob();
-  postProgress('Excel workbook ready', totalExcelRows || totalExpectedRows, 100);
-  return { blob, splitSheets: sheetIdx };
+  postProgress('Excel workbook ready', totalExpectedRows, 100);
+  return { blob, splitSheets: sheetIdx, exportedRows, duplicatesRemoved };
 }
 
 async function exportDataset(
@@ -1701,7 +1748,7 @@ async function exportDataset(
     ? fileName
     : `${fileName}.${format}`;
 
-  const { blob, splitSheets } = await buildExportBlob(
+  const { blob, splitSheets, exportedRows, duplicatesRemoved } = await buildExportBlob(
     columns,
     globalStrategy,
     format,
@@ -1719,11 +1766,20 @@ async function exportDataset(
       streamedToDisk: true,
       fileName: finalName,
       splitSheets,
+      exportedRows,
+      duplicatesRemoved,
     });
     return;
   }
 
-  self.postMessage({ type: 'EXPORT_READY', blob, fileName: finalName, splitSheets });
+  self.postMessage({
+    type: 'EXPORT_READY',
+    blob,
+    fileName: finalName,
+    splitSheets,
+    exportedRows,
+    duplicatesRemoved,
+  });
 }
 
 function normKey(name: string): string {
@@ -5774,7 +5830,6 @@ interface CustomerMappingStore {
   recentDial: Uint32Array;
   recentAns: Uint32Array;
   recentRangeLabel: string | null;
-  allowedRefRoles: Set<ReferenceFileRole> | null;
 }
 
 const ORIGIN_LABELS: readonly ('allCityCold' | 'mainCohort' | 'notFound')[] = [
@@ -5841,13 +5896,20 @@ let customerMappingCache: CustomerMappingStore | null = null;
 let activeCustomerPageReqId = 0;
 let streamingCustomerBuckets: MutableCustomerBuckets | null = null;
 let pendingRecentRangeConfig: CustomerMappingRecentRangeConfig | null = null;
-let pendingRecentFileIndexSet: Set<number> | null = null;
-let pendingAllowedRefRoles: Set<ReferenceFileRole> | null = null;
+let streamingDuplicateState: { seen: Set<bigint>; duplicateRows: number } | null = null;
+
+interface CustomerRowHashCollector {
+  seen: Set<bigint>;
+  uniqueList: bigint[];
+  duplicates: number;
+}
 
 interface ReferenceFileLookup {
   role: ReferenceFileRole;
   fileName: string;
   fileSize: number;
+  sheetName?: string;
+  columnCount?: number;
   msisdnHeader: string;
   detectedColumns: string[];
   totalRows: number;
@@ -6259,12 +6321,9 @@ function countUnmatchedLeadStatuses(items: UniqueLeadStatusItem[]): number {
 }
 
 function syncOrderedStatsOnStore(store: CustomerMappingStore) {
-  const allowOrd = !store.allowedRefRoles || store.allowedRefRoles.has('ordered');
-  const allowMc = !store.allowedRefRoles || store.allowedRefRoles.has('mainCohort');
-  const allowAcc = !store.allowedRefRoles || store.allowedRefRoles.has('allCityCold');
-  const ordRef = allowOrd ? referenceLookups.ordered : null;
-  const mcRef = allowMc ? referenceLookups.mainCohort : null;
-  const accRef = allowAcc ? referenceLookups.allCityCold : null;
+  const ordRef = referenceLookups.ordered;
+  const mcRef = referenceLookups.mainCohort;
+  const accRef = referenceLookups.allCityCold;
 
   if (ordRef) {
     store.stats.orderedFileName = ordRef.fileName;
@@ -6696,7 +6755,6 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   };
 
   const getCategoryTierRank = (label: string): number => {
-    if (label.startsWith('Super Ultra Active')) return 0;
     if (label.startsWith('Ultra Active')) return 1;
     if (label.startsWith('High Connected')) return 2;
     if (label.startsWith('Steady Connected')) return 3;
@@ -6919,8 +6977,6 @@ function computeLeadConversionRatio(ans: number, tsOrderVal: number): number | n
 function customerLevelRank(dialed: number, ans: number): number {
   const tier = computeBaseAnswerRatioTier(dialed, ans);
   switch (tier) {
-    case 'Super Ultra Active':
-      return 6;
     case 'Ultra Active':
       return 5;
     case 'High Connected':
@@ -7736,8 +7792,11 @@ async function accumulateCustomerMappingSingleFile(params: {
   fileOverrides?: Record<number, Record<number, string>>;
   wrapupMap?: WrapupMapping;
   buckets: MutableCustomerBuckets;
+  recentStartMs?: number | null;
+  recentEndMs?: number | null;
   byteRangeStart?: number;
   byteRangeEnd?: number;
+  rowHashes?: CustomerRowHashCollector;
   onProgress?: (bytesDone: number, rowsInFile: number, uniqueInBuckets: number) => void;
 }): Promise<number> {
   const {
@@ -7752,10 +7811,19 @@ async function accumulateCustomerMappingSingleFile(params: {
     fileOverrides,
     wrapupMap,
     buckets,
+    recentStartMs = null,
+    recentEndMs = null,
     byteRangeStart,
     byteRangeEnd,
+    rowHashes,
     onProgress,
   } = params;
+  const hasRecentRangeFilter =
+    recentStartMs !== null &&
+    recentEndMs !== null &&
+    Number.isFinite(recentStartMs) &&
+    Number.isFinite(recentEndMs) &&
+    recentEndMs >= recentStartMs;
 
   if (cachedMeta) combinerFileIndexCache.set(fileId, cachedMeta);
 
@@ -7779,6 +7847,7 @@ async function accumulateCustomerMappingSingleFile(params: {
   const resolveHeaderIndices = (fileHeaders: string[], rawSamples: string[][]) => {
     let msisdnCol = -1;
     let dtCol = -1;
+    let dateCol = -1;
     let hourCol = -1;
     let statusCol = -1;
     let talkMapCol = -1;
@@ -7796,6 +7865,8 @@ async function accumulateCustomerMappingSingleFile(params: {
           (k.includes('universal') && (k.includes('date') || k.includes('time'))))
       ) {
         dtCol = i;
+      } else if (dateCol === -1 && (k === 'date' || k === 'calldate' || k === 'recorddate')) {
+        dateCol = i;
       } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
         hourCol = i;
       } else if (statusCol === -1 && k === 'status') {
@@ -7844,6 +7915,7 @@ async function accumulateCustomerMappingSingleFile(params: {
     const neededCols = [
       msisdnCol,
       dtCol,
+      dateCol,
       hourCol,
       statusCol,
       talkMapCol,
@@ -7862,9 +7934,16 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     }
 
+    const uLen = unifiedHeaders.length;
+    const unifiedColMap = new Int32Array(uLen);
+    for (let u = 0; u < uLen; u++) {
+      unifiedColMap[u] = unifiedToFileCol.get(u) ?? -1;
+    }
+
     return {
       msisdnCol,
       dtCol,
+      dateCol,
       hourCol,
       statusCol,
       talkMapCol,
@@ -7872,6 +7951,8 @@ async function accumulateCustomerMappingSingleFile(params: {
       wrapCol,
       talkSecCol,
       unifiedToFileCol,
+      unifiedColMap,
+      fileColCount: fileHeaders.length,
       dtHint,
       expMonthKey,
       neededMask,
@@ -7880,13 +7961,41 @@ async function accumulateCustomerMappingSingleFile(params: {
     };
   };
 
+  const recordRowHashFromStrings = (rawRow: string[], uColMap: Int32Array) => {
+    if (!rowHashes) return;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    const uLen = uColMap.length;
+    for (let u = 0; u < uLen; u++) {
+      const fIdx = uColMap[u];
+      const s = fIdx >= 0 ? (rawRow[fIdx] ?? '') : '';
+      for (let i = 0; i < s.length; i++) {
+        const ch = s.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= ch + ((h2 << 6) >>> 0) + (h2 >>> 2);
+        h2 = Math.imul(h2, 0x85ebca6b);
+      }
+      h1 ^= 0x1f;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= 0x1f + u;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    const h64 = (BigInt(h1 >>> 0) << 32n) | BigInt(h2 >>> 0);
+    if (rowHashes.seen.has(h64)) {
+      rowHashes.duplicates++;
+    } else {
+      rowHashes.seen.add(h64);
+      rowHashes.uniqueList.push(h64);
+    }
+  };
+
   const accumulateRawRow = (
     rowIndex: number,
     src: string[],
     idxInfo: ReturnType<typeof resolveHeaderIndices>
   ) => {
     fileRowsProcessed++;
-    if (idxInfo.msisdnCol < 0) return;
 
     let rawRow = src;
     const ov = hasFileOverrides ? fileOverrides![rowIndex] : undefined;
@@ -7897,6 +8006,12 @@ async function accumulateCustomerMappingSingleFile(params: {
         if (fIdx !== undefined) rawRow[fIdx] = ov[uKey];
       }
     }
+
+    if (rowHashes) {
+      recordRowHashFromStrings(rawRow, idxInfo.unifiedColMap);
+    }
+
+    if (idxInfo.msisdnCol < 0) return;
 
     const msisdnKey = extractTrimmedMsisdnKey(rawRow[idxInfo.msisdnCol]);
     if (!msisdnKey) return;
@@ -7911,8 +8026,10 @@ async function accumulateCustomerMappingSingleFile(params: {
     // Dialed = count of non-empty Universal_Date_time
     const rawDt = idxInfo.dtCol >= 0 ? (rawRow[idxInfo.dtCol] ?? '') : '';
     let parsedDtMs: number | null = null;
+    let hasDialEvent = false;
     if (rawDt && hasNonWhitespaceAscii(rawDt)) {
       buckets.dialed[slot]++;
+      hasDialEvent = true;
       parsedDtMs = parseDateTimeTimestampMs(rawDt, idxInfo.dtHint, idxInfo.expMonthKey);
       if (parsedDtMs !== null && Number.isFinite(parsedDtMs)) {
         if (parsedDtMs > buckets.maxDialDateMs[slot]) {
@@ -7922,6 +8039,26 @@ async function accumulateCustomerMappingSingleFile(params: {
         if (parsedDtMs > buckets.maxObservedDateMs) buckets.maxObservedDateMs = parsedDtMs;
       }
     }
+    let rangeTsMs: number | null = parsedDtMs;
+    if (rangeTsMs === null && idxInfo.dateCol >= 0 && (hasRecentRangeFilter || idxInfo.dtCol < 0)) {
+      const rawDateFallback = rawRow[idxInfo.dateCol] ?? '';
+      if (rawDateFallback && hasNonWhitespaceAscii(rawDateFallback)) {
+        if (idxInfo.dtCol < 0) hasDialEvent = true;
+        const fbMs = parseDateTimeTimestampMs(rawDateFallback, idxInfo.dtHint, idxInfo.expMonthKey);
+        if (fbMs !== null && Number.isFinite(fbMs)) {
+          rangeTsMs = fbMs;
+          if (fbMs < buckets.minObservedDateMs) buckets.minObservedDateMs = fbMs;
+          if (fbMs > buckets.maxObservedDateMs) buckets.maxObservedDateMs = fbMs;
+        }
+      }
+    }
+    const inRecentRange =
+      hasRecentRangeFilter &&
+      hasDialEvent &&
+      rangeTsMs !== null &&
+      Number.isFinite(rangeTsMs) &&
+      rangeTsMs >= recentStartMs! &&
+      rangeTsMs <= recentEndMs!;
 
     // Talktime_In_Sec (needed only for applyRules checks)
     let talkSec = NaN;
@@ -7953,6 +8090,13 @@ async function accumulateCustomerMappingSingleFile(params: {
       } else if (rawStatus.trim().toLowerCase() === 'answered') {
         buckets.ans[slot]++;
         isAns = true;
+      }
+    }
+
+    if (inRecentRange) {
+      buckets.recentDial[slot]++;
+      if (isAns) {
+        buckets.recentAns[slot]++;
       }
     }
 
@@ -8061,13 +8205,16 @@ async function accumulateCustomerMappingSingleFile(params: {
       const colEnds = new Int32Array(fileColCount);
       const msisdnC = idxInfo.msisdnCol;
       const dtC = idxInfo.dtCol;
+      const dateC = idxInfo.dateCol;
       const hourC = idxInfo.hourCol;
       const statusC = idxInfo.statusCol;
       const talkMapC = idxInfo.talkMapCol;
       const periodC = idxInfo.periodCol;
       const wrapC = idxInfo.wrapCol;
       const talkSecC = idxInfo.talkSecCol;
-      const maxCol = idxInfo.maxNeededCol;
+      const maxCol = rowHashes ? Math.max(idxInfo.maxNeededCol, fileColCount - 1) : idxInfo.maxNeededCol;
+      const uColMap = idxInfo.unifiedColMap;
+      const uColLen = uColMap.length;
       const dtHint = idxInfo.dtHint;
       const expMonthKey = idxInfo.expMonthKey;
 
@@ -8083,7 +8230,7 @@ async function accumulateCustomerMappingSingleFile(params: {
         let fStart = lineStart;
         for (let i = lineStart; i < lineEnd; i++) {
           const b = bytes[i];
-          if (b === 34) return false; // Quote found -> fallback to line string parser
+          if (b === 34 || (rowHashes && b >= 128)) return false; // Quote or non-ASCII -> fallback string parser
           if (b === delimByte) {
             if (col <= maxCol) {
               colStarts[col] = fStart;
@@ -8106,6 +8253,35 @@ async function accumulateCustomerMappingSingleFile(params: {
         }
 
         fileRowsProcessed++;
+        if (rowHashes) {
+          let h1 = 0x811c9dc5;
+          let h2 = 0x9e3779b1;
+          for (let u = 0; u < uColLen; u++) {
+            const fCol = uColMap[u];
+            if (fCol >= 0 && fCol < fileColCount) {
+              const cS = colStarts[fCol];
+              const cE = colEnds[fCol];
+              for (let k = cS; k < cE; k++) {
+                const ch = bytes[k];
+                h1 ^= ch;
+                h1 = Math.imul(h1, 0x01000193);
+                h2 ^= ch + ((h2 << 6) >>> 0) + (h2 >>> 2);
+                h2 = Math.imul(h2, 0x85ebca6b);
+              }
+            }
+            h1 ^= 0x1f;
+            h1 = Math.imul(h1, 0x01000193);
+            h2 ^= 0x1f + u;
+            h2 = Math.imul(h2, 0x85ebca6b);
+          }
+          const h64 = (BigInt(h1 >>> 0) << 32n) | BigInt(h2 >>> 0);
+          if (rowHashes.seen.has(h64)) {
+            rowHashes.duplicates++;
+          } else {
+            rowHashes.seen.add(h64);
+            rowHashes.uniqueList.push(h64);
+          }
+        }
         if (msisdnC < 0) return true;
 
         const mS = colStarts[msisdnC];
@@ -8132,12 +8308,14 @@ async function accumulateCustomerMappingSingleFile(params: {
         let dtE = 0;
         let hasDt = false;
         let rowTsMs: number | null = null;
+        let hasDialForRange = false;
         if (dtC >= 0) {
           dtS = colStarts[dtC];
           dtE = colEnds[dtC];
           hasDt = hasNonWhitespaceBytes(bytes, dtS, dtE);
           if (hasDt) {
             buckets.dialed[slot]++;
+            hasDialForRange = true;
             rowTsMs = extractTimestampMsFromBytes(bytes, dtS, dtE, dtHint, expMonthKey);
             if (rowTsMs !== null && Number.isFinite(rowTsMs)) {
               if (rowTsMs > buckets.maxDialDateMs[slot]) {
@@ -8148,6 +8326,27 @@ async function accumulateCustomerMappingSingleFile(params: {
             }
           }
         }
+        let rangeTsMs: number | null = rowTsMs;
+        if (rangeTsMs === null && dateC >= 0 && (hasRecentRangeFilter || dtC < 0)) {
+          const dS = colStarts[dateC];
+          const dE = colEnds[dateC];
+          if (hasNonWhitespaceBytes(bytes, dS, dE)) {
+            if (dtC < 0) hasDialForRange = true;
+            const fbMs = extractTimestampMsFromBytes(bytes, dS, dE, dtHint, expMonthKey);
+            if (fbMs !== null && Number.isFinite(fbMs)) {
+              rangeTsMs = fbMs;
+              if (fbMs < buckets.minObservedDateMs) buckets.minObservedDateMs = fbMs;
+              if (fbMs > buckets.maxObservedDateMs) buckets.maxObservedDateMs = fbMs;
+            }
+          }
+        }
+        const inRecentRange =
+          hasRecentRangeFilter &&
+          hasDialForRange &&
+          rangeTsMs !== null &&
+          Number.isFinite(rangeTsMs) &&
+          rangeTsMs >= recentStartMs! &&
+          rangeTsMs <= recentEndMs!;
 
         // Talktime_In_Sec
         let talkSec = NaN;
@@ -8170,6 +8369,13 @@ async function accumulateCustomerMappingSingleFile(params: {
           if (isStatusAnsweredBytes(bytes, colStarts[statusC], colEnds[statusC], applyRules)) {
             buckets.ans[slot]++;
             isAns = true;
+          }
+        }
+
+        if (inRecentRange) {
+          buckets.recentDial[slot]++;
+          if (isAns) {
+            buckets.recentAns[slot]++;
           }
         }
 
@@ -8274,16 +8480,20 @@ async function accumulateCustomerMappingSingleFile(params: {
         if (lineEnd > lineStart && bytes[lineEnd - 1] === 13) lineEnd--;
         if (lineEnd <= lineStart) return;
         const text = utf8Decoder.decode(bytes.subarray(lineStart, lineEnd));
-        splitCsvLineSelectedInto(
-          text,
-          0,
-          text.length,
-          delimiter,
-          fileColCount,
-          idxInfo.neededMask,
-          idxInfo.maxNeededCol,
-          srcScratch
-        );
+        if (rowHashes) {
+          splitCsvLineRangeInto(text, 0, text.length, delimiter, fileColCount, srcScratch);
+        } else {
+          splitCsvLineSelectedInto(
+            text,
+            0,
+            text.length,
+            delimiter,
+            fileColCount,
+            idxInfo.neededMask,
+            idxInfo.maxNeededCol,
+            srcScratch
+          );
+        }
         accumulateRawRow(0, srcScratch, idxInfo);
       };
 
@@ -8405,16 +8615,20 @@ async function accumulateCustomerMappingSingleFile(params: {
       let trimmedEnd = lineEnd;
       if (trimmedEnd > lineStart && text.charCodeAt(trimmedEnd - 1) === 13) trimmedEnd--;
       if (trimmedEnd <= lineStart) return;
-      splitCsvLineSelectedInto(
-        text,
-        lineStart,
-        trimmedEnd,
-        delimiter,
-        fileColCount,
-        idxInfo.neededMask,
-        idxInfo.maxNeededCol,
-        srcScratch
-      );
+      if (rowHashes) {
+        splitCsvLineRangeInto(text, lineStart, trimmedEnd, delimiter, fileColCount, srcScratch);
+      } else {
+        splitCsvLineSelectedInto(
+          text,
+          lineStart,
+          trimmedEnd,
+          delimiter,
+          fileColCount,
+          idxInfo.neededMask,
+          idxInfo.maxNeededCol,
+          srcScratch
+        );
+      }
       accumulateRawRow(rowIndex++, srcScratch, idxInfo);
     };
 
@@ -8477,11 +8691,19 @@ async function accumulateCustomerMappingSingleFile(params: {
         const srcRow = ex.dense[ex.startRow + physIdx];
         if (!srcRow) continue;
         let nonEmpty = false;
-        for (let k = 0; k < colsToRead.length; k++) {
-          const c = colsToRead[k];
-          const v = cellToRawString(srcRow[ex.startCol + c]);
-          if (v !== '') nonEmpty = true;
-          arr[c] = v;
+        if (rowHashes) {
+          for (let c = 0; c < ex.colCount; c++) {
+            const v = cellToRawString(srcRow[ex.startCol + c]);
+            if (v !== '') nonEmpty = true;
+            arr[c] = v;
+          }
+        } else {
+          for (let k = 0; k < colsToRead.length; k++) {
+            const c = colsToRead[k];
+            const v = cellToRawString(srcRow[ex.startCol + c]);
+            if (v !== '') nonEmpty = true;
+            arr[c] = v;
+          }
         }
         if (nonEmpty) {
           accumulateRawRow(physIdx, arr, idxInfo);
@@ -8549,7 +8771,7 @@ function finalizeCustomerStoreFromBuckets(
   },
   options?: {
     recentRangeConfig?: CustomerMappingRecentRangeConfig | null;
-    allowedRefRoles?: Set<ReferenceFileRole> | null;
+    duplicateRows?: number;
   }
 ) {
   const count = buckets.count;
@@ -8586,24 +8808,8 @@ function finalizeCustomerStoreFromBuckets(
   const neverAnswerThreshold = Math.max(1, Math.floor(totalDays / 7));
 
   const rc = options?.recentRangeConfig ?? null;
-  const resolvedMinMs =
-    rc?.minDateMs != null && Number.isFinite(rc.minDateMs)
-      ? rc.minDateMs
-      : Number.isFinite(globalMinTs)
-        ? globalMinTs
-        : null;
-  const resolvedMaxMs =
-    rc?.maxDateMs != null && Number.isFinite(rc.maxDateMs)
-      ? rc.maxDateMs
-      : Number.isFinite(globalMaxTs)
-        ? globalMaxTs
-        : null;
-  const recentRangeLabel =
-    rc?.label && rc.label.trim()
-      ? rc.label.trim()
-      : formatShortDateRangeLabel(resolvedMinMs, resolvedMaxMs);
-
-  const hasExplicitRecent = Boolean(rc && rc.fileIndices && rc.fileIndices.length > 0 && buckets.recentDial && buckets.recentAns);
+  const recentRangeLabel = rc?.label && rc.label.trim() ? rc.label.trim() : null;
+  const hasExplicitRecent = Boolean(recentRangeLabel && buckets.recentDial && buckets.recentAns);
   const recentDialArr = new Uint32Array(count);
   const recentAnsArr = new Uint32Array(count);
 
@@ -8620,9 +8826,6 @@ function finalizeCustomerStoreFromBuckets(
     if (hasExplicitRecent) {
       recentDialArr[i] = buckets.recentDial![i];
       recentAnsArr[i] = buckets.recentAns![i];
-    } else if (recentRangeLabel) {
-      recentDialArr[i] = buckets.dialed[i];
-      recentAnsArr[i] = buckets.ans[i];
     }
     recentTotalDialed += recentDialArr[i];
     recentTotalAnswered += recentAnsArr[i];
@@ -8689,12 +8892,17 @@ function finalizeCustomerStoreFromBuckets(
       totalAnswered,
       dndCount,
       recentRangeLabel,
-      recentRangeFileIds: rc?.fileIds,
-      recentRangeFileNames: rc?.fileNames,
-      recentRangeMinDate: resolvedMinMs !== null ? formatTimestampUtc(resolvedMinMs).slice(0, 10) : null,
-      recentRangeMaxDate: resolvedMaxMs !== null ? formatTimestampUtc(resolvedMaxMs).slice(0, 10) : null,
+      recentRangeStartDate: rc?.startDate ?? null,
+      recentRangeEndDate: rc?.endDate ?? null,
+      recentRangeMinDate: Number.isFinite(globalMinTs)
+        ? formatTimestampUtc(globalMinTs).slice(0, 10)
+        : null,
+      recentRangeMaxDate: Number.isFinite(globalMaxTs)
+        ? formatTimestampUtc(globalMaxTs).slice(0, 10)
+        : null,
       recentTotalDialed,
       recentTotalAnswered,
+      duplicateRows: options?.duplicateRows ?? 0,
     },
     joinedValid: false,
     joinedStrTable: ['', 'Internal Lead', 'Regular Lead', 'External Lead'],
@@ -8709,7 +8917,6 @@ function finalizeCustomerStoreFromBuckets(
     recentDial: recentDialArr,
     recentAns: recentAnsArr,
     recentRangeLabel,
-    allowedRefRoles: options?.allowedRefRoles ?? null,
   };
 
   syncOrderedStatsOnStore(store);
@@ -8751,6 +8958,11 @@ async function buildCustomerMapping(
     : [];
 
   const buckets = createMutableCustomerBuckets(65_536);
+  const rowHashes: CustomerRowHashCollector = {
+    seen: new Set<bigint>(),
+    uniqueList: [],
+    duplicates: 0,
+  };
   let rowsProcessed = 0;
   const totalBytes = Math.max(1, files.reduce((s, item) => s + item.file.size, 0));
   let completedBytes = 0;
@@ -8768,6 +8980,7 @@ async function buildCustomerMapping(
       fileOverrides: extractFileOverrides(overrides, fileId),
       wrapupMap,
       buckets,
+      rowHashes,
       onProgress: (bytesDone, rowsInFile, uniqueCount) => {
         const pct = Math.min(94, 4 + Math.round(((completedBytes + bytesDone) / totalBytes) * 90));
         self.postMessage({
@@ -8795,7 +9008,7 @@ async function buildCustomerMapping(
     totalFiles: files.length,
   });
 
-  finalizeCustomerStoreFromBuckets(buckets);
+  finalizeCustomerStoreFromBuckets(buckets, { duplicateRows: rowHashes.duplicates });
 }
 
 interface CustomerMappingFilterSpec {
@@ -9236,6 +9449,8 @@ function broadcastReferenceReady(role: ReferenceFileRole, ref: ReferenceFileLook
     role,
     fileName: ref.fileName,
     fileSize: ref.fileSize,
+    sheetName: ref.sheetName,
+    columnCount: ref.columnCount,
     msisdnHeader: ref.msisdnHeader,
     extraHeaders: ref.detectedColumns,
     detectedColumns: ref.detectedColumns,
@@ -9917,6 +10132,8 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     role,
     fileName: file.name,
     fileSize: file.size,
+    sheetName: isCsv ? 'CSV' : refExcelSheets[0]?.sheetName ?? 'Sheet1',
+    columnCount: headers.length,
     msisdnHeader: headers[msisdnColIdx],
     detectedColumns,
     totalRows,
@@ -10122,7 +10339,7 @@ async function exportCustomerMapping(
       const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
       const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
       const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
-      const recentCsvChunk = hasRecentCols ? `${rDial},${rAns},${rAnsRatio},` : '';
+      const recentCsvTail = hasRecentCols ? `,${rDial},${rAns},${rAnsRatio}` : '';
 
       const line =
         escapeCsvCell(msisdn) + ',' +
@@ -10141,7 +10358,6 @@ async function exportCustomerMapping(
         nightArr[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
         ansRatio + ',' +
-        recentCsvChunk +
         escapeCsvCell(csvTalkDate) + ',' +
         foundMonthArr[idx] + ',' +
         escapeCsvCell(strTable[catIdArr[idx]] ?? 'No Answer') + ',' +
@@ -10155,7 +10371,8 @@ async function exportCustomerMapping(
         notReqRatio + ',' +
         discRatio + ',' +
         escapeCsvCell(strTable[dndIdArr[idx]] ?? 'Non DND') + ',' +
-        escapeCsvCell(strTable[lmIdArr[idx]] ?? 'Internal Lead');
+        escapeCsvCell(strTable[lmIdArr[idx]] ?? 'Internal Lead') +
+        recentCsvTail;
 
       buf.push(line);
       exportedCount++;
@@ -10283,7 +10500,6 @@ async function exportCustomerMapping(
     const statusDetails = strTable[sdIdArr[idx]] ?? '';
     const finalLeadMapping = strTable[lmIdArr[idx]] ?? 'Internal Lead';
 
-    const colOff = hasRecentCols ? 3 : 0;
     const rDial = hasRecentCols ? (store.recentDial[idx] ?? 0) : 0;
     const rAns = hasRecentCols ? (store.recentAns[idx] ?? 0) : 0;
     const rAnsRatio = rDial > 0 ? Number((rAns / rDial).toFixed(6)) : 0;
@@ -10307,33 +10523,33 @@ async function exportCustomerMapping(
       FastXlsxWriter.cellNumber(13, r, nightArr[idx], intStyle) +
       FastXlsxWriter.cellString(14, r, computeTimePeriodSummary(store, idx), textStyle) +
       FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle) +
-      (hasRecentCols
-        ? FastXlsxWriter.cellNumber(16, r, rDial, intStyle) +
-          FastXlsxWriter.cellNumber(17, r, rAns, intStyle) +
-          FastXlsxWriter.cellNumber(18, r, rAnsRatio, pctStyle)
-        : '') +
       (Number.isFinite(talkMs) && talkMs > 0
-        ? FastXlsxWriter.cellNumber(16 + colOff, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
+        ? FastXlsxWriter.cellNumber(16, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
         : '') +
-      FastXlsxWriter.cellNumber(17 + colOff, r, foundMonthArr[idx], intStyle) +
-      FastXlsxWriter.cellString(18 + colOff, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
-      FastXlsxWriter.cellString(19 + colOff, r, computeFinalCallStatus(store, idx), textStyle) +
+      FastXlsxWriter.cellNumber(17, r, foundMonthArr[idx], intStyle) +
+      FastXlsxWriter.cellString(18, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
+      FastXlsxWriter.cellString(19, r, computeFinalCallStatus(store, idx), textStyle) +
       (!Number.isNaN(ocVal) && Number.isFinite(ocVal)
-        ? FastXlsxWriter.cellNumber(20 + colOff, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(20, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
         : '') +
       (!Number.isNaN(tsVal) && Number.isFinite(tsVal)
-        ? FastXlsxWriter.cellNumber(21 + colOff, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(21, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
         : '') +
       (leadConversionRatio !== null && Number.isFinite(leadConversionRatio)
-        ? FastXlsxWriter.cellNumber(22 + colOff, r, leadConversionRatio, pctStyle)
+        ? FastXlsxWriter.cellNumber(22, r, leadConversionRatio, pctStyle)
         : '') +
-      (statusDetails ? FastXlsxWriter.cellString(23 + colOff, r, statusDetails, textStyle) : '') +
-      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24 + colOff, r, notRequiredNow, intStyle) : '') +
-      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25 + colOff, r, disconnectedCall, intStyle) : '') +
-      FastXlsxWriter.cellNumber(26 + colOff, r, notRequiredNowRatio, pctStyle) +
-      FastXlsxWriter.cellNumber(27 + colOff, r, disconnectedCallRatio, pctStyle) +
-      FastXlsxWriter.cellString(28 + colOff, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
-      (finalLeadMapping ? FastXlsxWriter.cellString(29 + colOff, r, finalLeadMapping, textStyle) : '');
+      (statusDetails ? FastXlsxWriter.cellString(23, r, statusDetails, textStyle) : '') +
+      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24, r, notRequiredNow, intStyle) : '') +
+      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25, r, disconnectedCall, intStyle) : '') +
+      FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle) +
+      FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle) +
+      FastXlsxWriter.cellString(28, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
+      (finalLeadMapping ? FastXlsxWriter.cellString(29, r, finalLeadMapping, textStyle) : '') +
+      (hasRecentCols
+        ? FastXlsxWriter.cellNumber(30, r, rDial, intStyle) +
+          FastXlsxWriter.cellNumber(31, r, rAns, intStyle) +
+          FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle)
+        : '');
 
     writer.appendRawRow(rowXml);
     exportedCount++;
@@ -10584,7 +10800,7 @@ self.onmessage = async (e: MessageEvent) => {
             }
             if (!hit) continue;
           }
-          if (errorsOnly && !checkRowHasErrorFast(row, columns, timeCtx)) {
+          if (errorsOnly && !checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
             continue;
           }
           if (matched >= start && pageRows.length < count) {
@@ -10623,7 +10839,8 @@ self.onmessage = async (e: MessageEvent) => {
         await forEachSourceRow(
           (srcRow, rowIndex) => {
             rowsScanned++;
-            if (checkRowHasErrorFast(srcRow, columns, timeCtx)) {
+            const existingOv = overrides ? overrides[String(rowIndex)] : undefined;
+            if (checkRowHasErrorFast(srcRow, columns, timeCtx, undefined, existingOv)) {
               errorRowCount++;
               if (previewRows.length < maxPreview) {
                 previewRows.push({ rowIndex, data: srcRow.slice() });
@@ -10668,120 +10885,6 @@ self.onmessage = async (e: MessageEvent) => {
           errorRowCount,
           rowsScanned,
           previewRows,
-        });
-        break;
-      }
-
-      case 'FIX_SINGLE_ERRORS': {
-        const { columns, globalStrategy, overrides } = msg as {
-          columns: ColumnConfig[];
-          globalStrategy: ErrorHandlingStrategy;
-          overrides?: RowOverrideMap;
-        };
-        activeSingleErrorScanId++;
-        const timeCtx = buildTimeRuleContext(columns);
-        const totalExpected =
-          csvTotalRows > 0
-            ? csvTotalRows
-            : excelRowCount > 0
-              ? excelRowCount
-              : currentMeta?.rowCount ?? sampleMatrix.length;
-        const maxPreview = 500;
-        const overridesPatch: Array<[number, number, string]> = [];
-        const colFixCounts = new Array<number>(columns.length).fill(0);
-        const colIndexToPos = new Map<number, number>();
-        columns.forEach((c, pos) => {
-          if (c.index >= 0) colIndexToPos.set(c.index, pos);
-        });
-        const remainingPreviewRows: { rowIndex: number; data: string[] }[] = [];
-        let fixedCellsCount = 0;
-        let fixedRowsCount = 0;
-        let remainingErrorRowCount = 0;
-        let rowsScanned = 0;
-        let lastSent = performance.now();
-
-        await forEachSourceRow(
-          (srcRow, rowIndex) => {
-            rowsScanned++;
-            const existingOv = overrides ? overrides[String(rowIndex)] : undefined;
-            if (!checkRowHasErrorFast(srcRow, columns, timeCtx, undefined, existingOv)) {
-              return;
-            }
-            const fixes = computeRowErrorFixes(srcRow, columns, globalStrategy, timeCtx, existingOv);
-            if (fixes.length > 0) {
-              const patchedRow = srcRow.slice();
-              const nextOv = existingOv ? { ...existingOv } : {};
-              let appliedInRow = 0;
-              for (let i = 0; i < fixes.length; i++) {
-                const fx = fixes[i];
-                if ((patchedRow[fx.colIndex] ?? '') !== fx.value) {
-                  patchedRow[fx.colIndex] = fx.value;
-                  nextOv[fx.colIndex] = fx.value;
-                  overridesPatch.push([rowIndex, fx.colIndex, fx.value]);
-                  const colPos = colIndexToPos.get(fx.colIndex);
-                  if (colPos !== undefined) colFixCounts[colPos]++;
-                  fixedCellsCount++;
-                  appliedInRow++;
-                }
-              }
-              if (appliedInRow > 0) fixedRowsCount++;
-              if (checkRowHasErrorFast(patchedRow, columns, timeCtx, undefined, nextOv)) {
-                remainingErrorRowCount++;
-                if (remainingPreviewRows.length < maxPreview) {
-                  remainingPreviewRows.push({ rowIndex, data: patchedRow });
-                }
-              }
-            } else {
-              remainingErrorRowCount++;
-              if (remainingPreviewRows.length < maxPreview) {
-                remainingPreviewRows.push({ rowIndex, data: srcRow.slice() });
-              }
-            }
-
-            if ((rowsScanned & 4095) === 0) {
-              const now = performance.now();
-              if (now - lastSent > 180) {
-                const percent =
-                  totalExpected > 0
-                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
-                    : 50;
-                self.postMessage({
-                  type: 'SINGLE_FIX_PROGRESS',
-                  rowsScanned,
-                  fixedCellsCount,
-                  percent,
-                });
-                lastSent = now;
-              }
-            }
-          },
-          'Fixing errors…',
-          overrides,
-          async () => {
-            await new Promise((r) => setTimeout(r, 0));
-          },
-          undefined,
-          false
-        );
-
-        const columnFixSummaries = columns
-          .map((col, idx) => ({
-            colIndex: col.index,
-            colName: col.name,
-            targetFormatLabel: describeColumnTargetFormat(col),
-            fixedCount: colFixCounts[idx],
-          }))
-          .filter((c) => c.fixedCount > 0);
-
-        self.postMessage({
-          type: 'SINGLE_FIX_DONE',
-          overridesPatch,
-          fixedCellsCount,
-          fixedRowsCount,
-          columnFixSummaries,
-          remainingErrorRowCount,
-          remainingRowsScanned: rowsScanned,
-          remainingPreviewRows,
         });
         break;
       }
@@ -10868,23 +10971,31 @@ self.onmessage = async (e: MessageEvent) => {
         customerMappingCache = null;
         streamingCustomerBuckets = createMutableCustomerBuckets(262_144);
         pendingRecentRangeConfig = (msg.recentRangeConfig as CustomerMappingRecentRangeConfig | null | undefined) ?? null;
-        pendingRecentFileIndexSet =
-          pendingRecentRangeConfig && pendingRecentRangeConfig.fileIndices.length > 0
-            ? new Set<number>(pendingRecentRangeConfig.fileIndices)
-            : null;
-        pendingAllowedRefRoles = Array.isArray(msg.allowedRefRoles)
-          ? new Set<ReferenceFileRole>(msg.allowedRefRoles as ReferenceFileRole[])
-          : null;
+        streamingDuplicateState = { seen: new Set<bigint>(), duplicateRows: 0 };
         break;
       }
 
       case 'MERGE_CUSTOMER_MAP_CHUNK': {
+        const dupState = streamingDuplicateState;
+        if (dupState) {
+          dupState.duplicateRows += Number(msg.localDuplicates ?? 0);
+          if (msg.uniqueRowHashesBuf) {
+            const hashes = new BigUint64Array(msg.uniqueRowHashesBuf as ArrayBuffer);
+            for (let i = 0; i < hashes.length; i++) {
+              const h = hashes[i];
+              if (dupState.seen.has(h)) {
+                dupState.duplicateRows++;
+              } else {
+                dupState.seen.add(h);
+              }
+            }
+          }
+        }
         const b = streamingCustomerBuckets;
         if (!b) break;
         const chunkCount = msg.count as number;
         if (chunkCount <= 0) break;
         const fileIdx = typeof msg.fileIndex === 'number' ? msg.fileIndex : -1;
-        const isRecentFile = Boolean(pendingRecentFileIndexSet && fileIdx >= 0 && pendingRecentFileIndexSet.has(fileIdx));
         if (typeof msg.minObservedDateMs === 'number' && Number.isFinite(msg.minObservedDateMs)) {
           if (msg.minObservedDateMs < b.minObservedDateMs) b.minObservedDateMs = msg.minObservedDateMs;
         }
@@ -10927,13 +11038,9 @@ self.onmessage = async (e: MessageEvent) => {
               b.maxTalkingDateMs[slot] = tMs;
             }
           }
-          const off = i * 18;
+          const off = i * 20;
           b.dialed[slot] += packed[off];
           b.ans[slot] += packed[off + 1];
-          if (isRecentFile) {
-            b.recentDial[slot] += packed[off];
-            b.recentAns[slot] += packed[off + 1];
-          }
           b.s30[slot] += packed[off + 2];
           b.s30Plus[slot] += packed[off + 3];
           b.s45Plus[slot] += packed[off + 4];
@@ -10950,6 +11057,8 @@ self.onmessage = async (e: MessageEvent) => {
           b.neverCallAgain[slot] += packed[off + 15];
           b.outOfArea[slot] += packed[off + 16];
           b.notTargetedCustomer[slot] += packed[off + 17];
+          b.recentDial[slot] += packed[off + 18];
+          b.recentAns[slot] += packed[off + 19];
         }
         break;
       }
@@ -10957,14 +11066,13 @@ self.onmessage = async (e: MessageEvent) => {
       case 'FINALIZE_CUSTOMER_MAPPING_STORE': {
         const b = streamingCustomerBuckets ?? createMutableCustomerBuckets(16);
         const rc = pendingRecentRangeConfig;
-        const allowedRefs = pendingAllowedRefRoles;
+        const dupRows = streamingDuplicateState?.duplicateRows ?? 0;
         streamingCustomerBuckets = null;
         pendingRecentRangeConfig = null;
-        pendingRecentFileIndexSet = null;
-        pendingAllowedRefRoles = null;
+        streamingDuplicateState = null;
         finalizeCustomerStoreFromBuckets(b, {
           recentRangeConfig: rc,
-          allowedRefRoles: allowedRefs,
+          duplicateRows: dupRows,
         });
         break;
       }
@@ -11037,6 +11145,8 @@ self.onmessage = async (e: MessageEvent) => {
           applyRules,
           fileOverrides,
           wrapupMap,
+          recentStartMs,
+          recentEndMs,
           byteRangeStart,
           byteRangeEnd,
         } = msg as {
@@ -11050,6 +11160,8 @@ self.onmessage = async (e: MessageEvent) => {
           applyRules: boolean;
           fileOverrides?: Record<number, Record<number, string>>;
           wrapupMap?: WrapupMapping;
+          recentStartMs?: number | null;
+          recentEndMs?: number | null;
           byteRangeStart?: number;
           byteRangeEnd?: number;
         };
@@ -11062,6 +11174,11 @@ self.onmessage = async (e: MessageEvent) => {
           });
 
           const buckets = createMutableCustomerBuckets(32_768);
+          const rowHashes: CustomerRowHashCollector = {
+            seen: new Set<bigint>(),
+            uniqueList: [],
+            duplicates: 0,
+          };
           const rowsProcessed = await accumulateCustomerMappingSingleFile({
             fileId,
             fileIndex,
@@ -11074,8 +11191,11 @@ self.onmessage = async (e: MessageEvent) => {
             fileOverrides,
             wrapupMap,
             buckets,
+            recentStartMs,
+            recentEndMs,
             byteRangeStart,
             byteRangeEnd,
+            rowHashes,
             onProgress: (bytesDone, rowsInFile, uniqueCount) => {
               self.postMessage({
                 type: 'POOL_TASK_PROGRESS',
@@ -11102,9 +11222,9 @@ self.onmessage = async (e: MessageEvent) => {
             }
           }
 
-          const packed = new Uint32Array(c * 18);
+          const packed = new Uint32Array(c * 20);
           for (let i = 0; i < c; i++) {
-            const off = i * 18;
+            const off = i * 20;
             packed[off] = buckets.dialed[i];
             packed[off + 1] = buckets.ans[i];
             packed[off + 2] = buckets.s30[i];
@@ -11123,7 +11243,18 @@ self.onmessage = async (e: MessageEvent) => {
             packed[off + 15] = buckets.neverCallAgain[i];
             packed[off + 16] = buckets.outOfArea[i];
             packed[off + 17] = buckets.notTargetedCustomer[i];
+            packed[off + 18] = buckets.recentDial[i];
+            packed[off + 19] = buckets.recentAns[i];
           }
+
+          const uniqueRowHashes = new BigUint64Array(rowHashes.uniqueList);
+          const transfers: Transferable[] = [
+            trimmedMsisdnNums.buffer,
+            packed.buffer,
+            trimmedDialDates.buffer,
+            trimmedTalkingDates.buffer,
+            uniqueRowHashes.buffer,
+          ];
 
           self.postMessage(
             {
@@ -11144,8 +11275,10 @@ self.onmessage = async (e: MessageEvent) => {
               maxObservedDateMs: Number.isFinite(buckets.maxObservedDateMs)
                 ? buckets.maxObservedDateMs
                 : null,
+              localDuplicates: rowHashes.duplicates,
+              uniqueRowHashesBuf: uniqueRowHashes.buffer,
             },
-            [trimmedMsisdnNums.buffer, packed.buffer, trimmedDialDates.buffer, trimmedTalkingDates.buffer]
+            transfers
           );
         } catch (err) {
           lastExcelCombinerCache = null;

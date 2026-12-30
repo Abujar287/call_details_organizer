@@ -244,12 +244,11 @@ export interface CustomerMappingRow {
 }
 
 export interface CustomerMappingRecentRangeConfig {
-  fileIndices: number[];
-  fileIds: string[];
-  fileNames: string[];
-  minDateMs: number | null;
-  maxDateMs: number | null;
-  label: string | null;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  startDateMs: number;
+  endDateMs: number;
+  label: string;
 }
 
 export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): string[] {
@@ -258,8 +257,8 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
     return base;
   }
   const cleanLabel = recentRangeLabel.trim();
-  const ansRatioIdx = base.indexOf('Ans_Ratio');
-  const insertAt = ansRatioIdx >= 0 ? ansRatioIdx + 1 : base.length;
+  const leadMapIdx = base.indexOf('Final_Lead_Mapping');
+  const insertAt = leadMapIdx >= 0 ? leadMapIdx + 1 : base.length;
   base.splice(
     insertAt,
     0,
@@ -287,6 +286,8 @@ export interface OrderedCustomerRefMeta {
   leadSourceHeader?: string;
   orderCountNonNullCount?: number;
   tsOrderNonNullCount?: number;
+  sheetName?: string;
+  columnCount?: number;
 }
 
 export interface ReferenceFilesMetaMap {
@@ -348,12 +349,13 @@ export interface CustomerMappingSummaryStats {
   unmatchedLeadStatusCount?: number;
   summary?: CustomerMappingCombinedSummary;
   recentRangeLabel?: string | null;
-  recentRangeFileIds?: string[];
-  recentRangeFileNames?: string[];
+  recentRangeStartDate?: string | null;
+  recentRangeEndDate?: string | null;
   recentRangeMinDate?: string | null;
   recentRangeMaxDate?: string | null;
   recentTotalDialed?: number;
   recentTotalAnswered?: number;
+  duplicateRows?: number;
 }
 
 export interface StagedImportFile {

@@ -15,7 +15,6 @@ import {
   Trash2,
   Upload,
   Users,
-  Wrench,
 } from 'lucide-react';
 import type {
   ColumnConfig,
@@ -46,7 +45,6 @@ import type {
 } from './CombinerView';
 
 export type OrganizerSubTab =
-  | 'files'
   | 'filesFolders'
   | 'filePreview'
   | 'mapping'
@@ -94,19 +92,13 @@ export interface OrganizerWorkspaceProps {
   singleErrorScanPct: number;
   isScanningSingleErrors: boolean;
   hasScannedSingleErrors: boolean;
-  isFixingSingleErrors?: boolean;
-  singleFixProgress?: {
-    rowsScanned: number;
-    fixedCellsCount: number;
-    percent: number;
-  } | null;
-  onFixAllSingleErrors?: () => void;
   isExporting: boolean;
   lastExportInfo: OrganizerExportBannerInfo | null;
   hasSourceFile: boolean;
   activeSubTab: OrganizerSubTab;
   onChangeSubTab: (tab: OrganizerSubTab) => void;
   onFileSelected: (file: File) => void;
+  onLoadSample: () => void;
   onOpenSheetPicker: () => void;
   onOpenErrorPreview: () => void;
   onOpenWrapupMappingModal: () => void;
@@ -169,6 +161,9 @@ export interface OrganizerWorkspaceProps {
   isExportingCustomerMapping: boolean;
   customerMappingExportProgress: CustomerMappingExportProgressState | null;
   onBuildCustomerMapping: () => void;
+  dateRangeStart: string;
+  dateRangeEnd: string;
+  onChangeDateRange: (next: { startDate: string; endDate: string }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -237,15 +232,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   singleErrorScanPct,
   isScanningSingleErrors,
   hasScannedSingleErrors,
-  isFixingSingleErrors = false,
-  singleFixProgress = null,
-  onFixAllSingleErrors,
   isExporting,
   lastExportInfo,
   hasSourceFile,
   activeSubTab,
   onChangeSubTab,
   onFileSelected,
+  onLoadSample,
   onOpenSheetPicker,
   onOpenErrorPreview,
   onOpenWrapupMappingModal,
@@ -291,6 +284,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   isExportingCustomerMapping,
   customerMappingExportProgress,
   onBuildCustomerMapping,
+  dateRangeStart,
+  dateRangeEnd,
+  onChangeDateRange,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   error = null,
@@ -354,11 +350,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
       onChangeSearch={onChangeSearch}
       onToggleErrorsOnly={onToggleErrorsOnly}
       onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
-      errorRowCount={singleErrorRowCount}
-      hasScannedErrors={hasScannedSingleErrors}
-      isScanningErrors={isScanningSingleErrors}
-      isFixingErrors={isFixingSingleErrors}
-      onFixAllErrors={onFixAllSingleErrors}
     />
   );
 
@@ -430,25 +421,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             <Eye className="h-3 w-3" />
             Error preview
           </button>
-          {onFixAllSingleErrors && (
-            <button
-              type="button"
-              disabled={isFixingSingleErrors || isScanningSingleErrors}
-              onClick={onFixAllSingleErrors}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                singleErrorRowCount > 0
-                  ? 'border-[#15803d] bg-[#15803d] text-white hover:bg-[#166534]'
-                  : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
-              }`}
-            >
-              {isFixingSingleErrors ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Wrench className="h-3 w-3" />
-              )}
-              {isFixingSingleErrors ? 'Fixing Errors…' : 'Fix All Errors'}
-            </button>
-          )}
           {isFilePreview && (
             <button
               type="button"
@@ -498,28 +470,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           </button>
         </div>
       </div>
-
-      {isFixingSingleErrors && singleFixProgress && (
-        <div className="w-full px-5 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-[#14532d]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-              Fixing errors using configured column rules…
-            </span>
-            <span className="font-numeric tabular-nums text-[#065f46]">
-              {singleFixProgress.rowsScanned.toLocaleString()} rows scanned ·{' '}
-              {singleFixProgress.fixedCellsCount.toLocaleString()} cells fixed ·{' '}
-              <strong>{singleFixProgress.percent}%</strong>
-            </span>
-          </div>
-          <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
-            <div
-              className="h-full bg-[#15803d] transition-all duration-150"
-              style={{ width: `${Math.max(4, singleFixProgress.percent)}%` }}
-            />
-          </div>
-        </div>
-      )}
 
       {lastExportInfo && (
         <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#bbf7d0] bg-[#ecfdf5] text-xs text-[#065f46] shrink-0">
@@ -624,7 +574,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         >
           {(
             [
-              { id: 'files' as OrganizerSubTab, label: 'Files', icon: FileSpreadsheet },
               { id: 'filesFolders' as OrganizerSubTab, label: 'Files & Folders', icon: FolderOpen },
               { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               { id: 'mapping' as OrganizerSubTab, label: 'Mapping', icon: Tag },
@@ -669,14 +618,27 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           activeSubTab === 'filesFolders' ? 'overflow-auto' : 'overflow-hidden'
         }`}
       >
-        {activeSubTab === 'files' ? (
-          /* FILES TAB — Unchanged: all uploaded data, formatted preview, and Export CSV */
-          renderFilesSubTab(false)
-        ) : activeSubTab === 'filesFolders' ? (
-          /* FILES & FOLDERS TAB — Uploaded file details + Extra Required Files (Main Cohort & All City Cohort) */
+        {activeSubTab === 'filesFolders' ? (
+          /* FILES & FOLDERS TAB — File actions, Extra Required Files (Main Cohort & All City Cohort), and Imported/Required File Metadata */
           <div className="w-full px-6 py-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => replaceFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Choose File
+                </button>
+                <button
+                  type="button"
+                  onClick={onLoadSample}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                  Sample Data
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowRefFiles((v) => !v)}
@@ -692,10 +654,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => replaceFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
                 >
-                  <Upload className="h-3.5 w-3.5" />
-                  Choose Different File
+                  <Upload className="h-3.5 w-3.5 text-[#475569]" />
+                  Choose Different Files
                 </button>
                 <button
                   type="button"
@@ -924,86 +886,126 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </section>
             )}
 
-            {/* Uploaded File Table Card */}
+            {/* Imported & Required Files Metadata Table */}
             <div className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-              <div className="px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between">
+              <div className="px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-between gap-2">
                 <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a]">
-                  Imported Call Details File
+                  Imported &amp; Required Files
                 </h3>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenSubTab('files')}
-                    className="text-xs font-semibold text-[#15803d] hover:underline cursor-pointer"
-                  >
-                    Open Files
-                  </button>
-                  <span className="text-[#cbd5e1]">|</span>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenSubTab('filePreview')}
-                    className="text-xs font-semibold text-[#475569] hover:text-[#0f172a] hover:underline cursor-pointer"
-                  >
-                    Open File Preview
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => handleOpenSubTab('filePreview')}
+                  className="text-xs font-semibold text-[#15803d] hover:underline cursor-pointer"
+                >
+                  Open File Preview
+                </button>
               </div>
 
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="bg-[#f1f5f9] text-[#475569] border-b border-[#e2e8f0]">
-                  <tr>
-                    <th className="px-4 py-2 font-semibold">File Name</th>
-                    <th className="px-4 py-2 font-semibold">Sheet</th>
-                    <th className="px-4 py-2 font-semibold text-right">Rows</th>
-                    <th className="px-4 py-2 font-semibold text-right">Columns</th>
-                    <th className="px-4 py-2 font-semibold text-right">Size</th>
-                    <th className="px-4 py-2 font-semibold text-right">Errors</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr className="hover:bg-[#f8fafc]">
-                    <td className="px-4 py-3 font-medium text-[#0f172a]">
-                      <div className="flex items-center gap-2">
-                        <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                        <span className="truncate max-w-[360px]">{meta.fileName}</span>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-[#475569]">
-                      {meta.sheetNames.length > 1 ? (
-                        <button
-                          type="button"
-                          onClick={onOpenSheetPicker}
-                          className="text-[#15803d] hover:underline font-medium cursor-pointer"
-                        >
-                          {meta.activeSheet}
-                        </button>
-                      ) : (
-                        meta.activeSheet
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#0f172a]">
-                      {meta.rowCount.toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569]">
-                      {columns.length.toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
-                      {formatBytes(meta.fileSize)}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right font-numeric tabular-nums font-semibold ${
-                        singleErrorRowCount > 0 ? 'text-[#dc2626]' : 'text-[#15803d]'
-                      }`}
-                    >
-                      {isScanningSingleErrors
-                        ? `${singleErrorScanPct}%…`
-                        : hasScannedSingleErrors
-                          ? singleErrorRowCount.toLocaleString()
-                          : '—'}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="bg-[#f1f5f9] text-[#475569] border-b border-[#e2e8f0]">
+                    <tr>
+                      <th className="px-4 py-2 font-semibold">File Name</th>
+                      <th className="px-4 py-2 font-semibold">Sheet</th>
+                      <th className="px-4 py-2 font-semibold text-right">Rows</th>
+                      <th className="px-4 py-2 font-semibold text-right">Columns</th>
+                      <th className="px-4 py-2 font-semibold text-right">Size</th>
+                      <th className="px-4 py-2 font-semibold text-right">Errors</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f1f5f9]">
+                    <tr className="hover:bg-[#f8fafc]">
+                      <td className="px-4 py-3 font-medium text-[#0f172a]">
+                        <div className="flex items-center gap-2">
+                          <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
+                          <span className="truncate max-w-[360px]" title={meta.fileName}>
+                            {meta.fileName}
+                          </span>
+                          <span className="rounded bg-[#ecfdf5] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d] whitespace-nowrap">
+                            Call Details
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-[#475569] whitespace-nowrap">
+                        {meta.sheetNames.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={onOpenSheetPicker}
+                            className="text-[#15803d] hover:underline font-medium cursor-pointer"
+                          >
+                            {meta.activeSheet}
+                          </button>
+                        ) : (
+                          meta.activeSheet
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#0f172a]">
+                        {meta.rowCount.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569]">
+                        {columns.length.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
+                        {formatBytes(meta.fileSize)}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right font-numeric tabular-nums font-semibold ${
+                          singleErrorRowCount > 0 ? 'text-[#dc2626]' : 'text-[#15803d]'
+                        }`}
+                      >
+                        {isScanningSingleErrors
+                          ? `${singleErrorScanPct}%…`
+                          : hasScannedSingleErrors
+                            ? singleErrorRowCount.toLocaleString()
+                            : '—'}
+                      </td>
+                    </tr>
+                    {COHORT_SLOTS.map(({ role, title }) => {
+                      const refMeta = referenceFiles[role];
+                      if (!refMeta) return null;
+                      const sheetDisplay =
+                        refMeta.sheetName ||
+                        (refMeta.fileName.toLowerCase().endsWith('.csv') ? 'CSV' : 'Sheet1');
+                      const colCountDisplay =
+                        typeof refMeta.columnCount === 'number' && refMeta.columnCount > 0
+                          ? refMeta.columnCount.toLocaleString()
+                          : refMeta.detectedColumns?.length
+                            ? refMeta.detectedColumns.length.toLocaleString()
+                            : '—';
+                      return (
+                        <tr key={role} className="hover:bg-[#f8fafc]">
+                          <td className="px-4 py-3 font-medium text-[#0f172a]">
+                            <div className="flex items-center gap-2">
+                              <FileSpreadsheet className="h-4 w-4 text-[#0369a1] shrink-0" />
+                              <span className="truncate max-w-[360px]" title={refMeta.fileName}>
+                                {refMeta.fileName}
+                              </span>
+                              <span className="rounded bg-[#f0f9ff] px-1.5 py-0.5 text-[10px] font-semibold text-[#0369a1] whitespace-nowrap">
+                                {title}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-[#475569] whitespace-nowrap">
+                            {sheetDisplay}
+                          </td>
+                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#0f172a]">
+                            {refMeta.totalRows.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569]">
+                            {colCountDisplay}
+                          </td>
+                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
+                            {formatBytes(refMeta.fileSize)}
+                          </td>
+                          <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#64748b]">
+                            —
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         ) : activeSubTab === 'filePreview' ? (
@@ -1053,13 +1055,15 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             isExportingCustomerMapping={isExportingCustomerMapping}
             customerMappingExportProgress={customerMappingExportProgress}
             onBuildCustomerMapping={onBuildCustomerMapping}
+            dateRangeStart={dateRangeStart}
+            dateRangeEnd={dateRangeEnd}
+            onChangeDateRange={onChangeDateRange}
             onRequestCustomerMappingPage={onRequestCustomerMappingPage}
             onExportCustomerMapping={onExportCustomerMapping}
           />
         ) : (
           /* COMBINED SUMMARY TAB */
           <CombinedSummaryPanel
-            variant="organizer"
             fileCount={1}
             totalRows={meta.rowCount}
             totalErrors={singleErrorRowCount}
