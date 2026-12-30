@@ -5829,6 +5829,17 @@ interface CustomerMappingStore {
   dndIdArr: Uint32Array; // index into joinedStrTable
   recentDial: Uint32Array;
   recentAns: Uint32Array;
+  recentMidnight: Uint32Array;
+  recentEarlyMorning: Uint32Array;
+  recentMorning: Uint32Array;
+  recentNoon: Uint32Array;
+  recentAfternoon: Uint32Array;
+  recentEvening: Uint32Array;
+  recentNight: Uint32Array;
+  recentS30: Uint32Array;
+  recentS30Plus: Uint32Array;
+  recentS45Plus: Uint32Array;
+  recentS80Plus: Uint32Array;
   recentRangeLabel: string | null;
 }
 
@@ -6994,6 +7005,59 @@ function customerLevelRank(dialed: number, ans: number): number {
   }
 }
 
+function computeRecentTimePeriod(store: CustomerMappingStore, idx: number): string {
+  const dials = store.recentDial[idx] ?? 0;
+  const ans = store.recentAns[idx] ?? 0;
+  if (dials === 0) return '-';
+  if (ans === 0) {
+    if (dials > 15) return 'Never answered';
+    if (dials === 1) return '1 time dial but not answered';
+    return `${dials} times dials but not answered`;
+  }
+  let bestIdx = 0;
+  let bestVal = store.recentMidnight[idx] ?? 0;
+  const vals = [
+    store.recentEarlyMorning[idx] ?? 0,
+    store.recentMorning[idx] ?? 0,
+    store.recentNoon[idx] ?? 0,
+    store.recentAfternoon[idx] ?? 0,
+    store.recentEvening[idx] ?? 0,
+    store.recentNight[idx] ?? 0,
+  ];
+  for (let i = 0; i < vals.length; i++) {
+    if (vals[i] > bestVal) {
+      bestVal = vals[i];
+      bestIdx = i + 1;
+    }
+  }
+  return TIME_PERIOD_SUMMARY_LABELS[bestIdx] ?? '-';
+}
+
+function computeRecentCategory(store: CustomerMappingStore, idx: number, lifetimeServed: number | null, leadMapping: string): string {
+  const dials = store.recentDial[idx] ?? 0;
+  const ans = store.recentAns[idx] ?? 0;
+  if (dials === 0) return 'No Answer';
+  return computeCustomerLevel(dials, ans, {
+    lifetimeServed,
+    isZeroServeCold: false,
+    leadSourceLabel: leadMapping,
+  });
+}
+
+function computeRecentFinalCallStatus(store: CustomerMappingStore, idx: number): string {
+  const ans = store.recentAns[idx] ?? 0;
+  if (ans <= 0) return '-';
+  const c0 = store.recentS30[idx] ?? 0;
+  const c1 = store.recentS30Plus[idx] ?? 0;
+  const c2 = store.recentS45Plus[idx] ?? 0;
+  const c3 = store.recentS80Plus[idx] ?? 0;
+  if (c3 >= c2 && c3 >= c1 && c3 >= c0 && c3 > 0) return '80+ S';
+  if (c2 >= c1 && c2 >= c0 && c2 > 0) return '45+ S';
+  if (c1 >= c0 && c1 > 0) return '30+ S';
+  if (c0 > 0) return '30S';
+  return 'No Ans';
+}
+
 function materializeCustomerRow(store: CustomerMappingStore, idx: number): CustomerMappingRow {
   const dialed = store.dialed[idx];
   const ans = store.ans[idx];
@@ -7048,6 +7112,9 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
       (store.recentDial[idx] ?? 0) > 0
         ? Number(((store.recentAns[idx] ?? 0) / store.recentDial[idx]).toFixed(6))
         : 0,
+    recentTimePeriod: computeRecentTimePeriod(store, idx),
+    recentCategory: computeRecentCategory(store, idx, joined.lifetimeServed, joined.finalLeadMapping),
+    recentFinalCallStatus: computeRecentFinalCallStatus(store, idx),
   };
 }
 
@@ -7220,23 +7287,43 @@ function extractTrimmedMsisdnKey(raw: string | undefined): string | null {
   if (raw === undefined || raw === null) return null;
   let start = 0;
   let end = raw.length;
-  while (start < end && raw.charCodeAt(start) <= 32) start++;
-  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
+  while (start < end && (raw.charCodeAt(start) <= 32 || raw.charCodeAt(start) === 34 || raw.charCodeAt(start) === 39)) start++;
+  while (end > start && (raw.charCodeAt(end - 1) <= 32 || raw.charCodeAt(end - 1) === 34 || raw.charCodeAt(end - 1) === 39)) end--;
   let dotCheck = end - 1;
   while (dotCheck > start && raw.charCodeAt(dotCheck) === 48) dotCheck--;
   if (dotCheck > start && dotCheck < end - 1 && raw.charCodeAt(dotCheck) === 46) {
     end = dotCheck;
   }
+  if (start < end && raw.charCodeAt(start) === 43) start++;
+  if (end - start >= 14 && raw.slice(start, start + 4) === '0088') start += 4;
+  else if (end - start >= 13 && raw.slice(start, start + 3) === '880') start += 3;
+  else if (end - start >= 12 && raw.slice(start, start + 2) === '88') start += 2;
+  while (end - start > 10 && raw.charCodeAt(start) === 48) start++;
+
   const len = end - start;
   if (len < 10) return null;
-  if (raw.charCodeAt(start) !== 49) return null;
-  const d2 = raw.charCodeAt(start + 1);
-  if (d2 < 51 || d2 > 57) return null;
-  for (let i = start + 2; i < end; i++) {
-    const ch = raw.charCodeAt(i);
-    if (ch < 48 || ch > 57) return null;
+  if (raw.charCodeAt(start) === 49) {
+    const d2 = raw.charCodeAt(start + 1);
+    if (d2 >= 51 && d2 <= 57) {
+      for (let i = start + 2; i < end; i++) {
+        const ch = raw.charCodeAt(i);
+        if (ch < 48 || ch > 57) return null;
+      }
+      return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+    }
   }
-  return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+  let allDigits = true;
+  for (let i = start; i < end; i++) {
+    const ch = raw.charCodeAt(i);
+    if (ch < 48 || ch > 57) {
+      allDigits = false;
+      break;
+    }
+  }
+  if (allDigits && len >= 10 && len <= 15) {
+    return raw.slice(start, end);
+  }
+  return null;
 }
 
 function isStatusAnsweredFast(raw: string): boolean {
@@ -7281,6 +7368,17 @@ interface MutableCustomerBuckets {
   maxObservedDateMs: number;
   recentDial: Uint32Array<ArrayBuffer>;
   recentAns: Uint32Array<ArrayBuffer>;
+  recentMidnight: Uint32Array<ArrayBuffer>;
+  recentEarlyMorning: Uint32Array<ArrayBuffer>;
+  recentMorning: Uint32Array<ArrayBuffer>;
+  recentNoon: Uint32Array<ArrayBuffer>;
+  recentAfternoon: Uint32Array<ArrayBuffer>;
+  recentEvening: Uint32Array<ArrayBuffer>;
+  recentNight: Uint32Array<ArrayBuffer>;
+  recentS30: Uint32Array<ArrayBuffer>;
+  recentS30Plus: Uint32Array<ArrayBuffer>;
+  recentS45Plus: Uint32Array<ArrayBuffer>;
+  recentS80Plus: Uint32Array<ArrayBuffer>;
   fileSets: (Set<number> | undefined)[]; // distinct fileIndices where this customer appeared
 }
 
@@ -7316,6 +7414,17 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     maxObservedDateMs: -Infinity,
     recentDial: new Uint32Array(initialCap),
     recentAns: new Uint32Array(initialCap),
+    recentMidnight: new Uint32Array(initialCap),
+    recentEarlyMorning: new Uint32Array(initialCap),
+    recentMorning: new Uint32Array(initialCap),
+    recentNoon: new Uint32Array(initialCap),
+    recentAfternoon: new Uint32Array(initialCap),
+    recentEvening: new Uint32Array(initialCap),
+    recentNight: new Uint32Array(initialCap),
+    recentS30: new Uint32Array(initialCap),
+    recentS30Plus: new Uint32Array(initialCap),
+    recentS45Plus: new Uint32Array(initialCap),
+    recentS80Plus: new Uint32Array(initialCap),
     fileSets: [],
   };
 }
@@ -7350,6 +7459,17 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   b.maxTalkingDateMs = nextTalk;
   b.recentDial = growUint32(b.recentDial, nextCap);
   b.recentAns = growUint32(b.recentAns, nextCap);
+  b.recentMidnight = growUint32(b.recentMidnight, nextCap);
+  b.recentEarlyMorning = growUint32(b.recentEarlyMorning, nextCap);
+  b.recentMorning = growUint32(b.recentMorning, nextCap);
+  b.recentNoon = growUint32(b.recentNoon, nextCap);
+  b.recentAfternoon = growUint32(b.recentAfternoon, nextCap);
+  b.recentEvening = growUint32(b.recentEvening, nextCap);
+  b.recentNight = growUint32(b.recentNight, nextCap);
+  b.recentS30 = growUint32(b.recentS30, nextCap);
+  b.recentS30Plus = growUint32(b.recentS30Plus, nextCap);
+  b.recentS45Plus = growUint32(b.recentS45Plus, nextCap);
+  b.recentS80Plus = growUint32(b.recentS80Plus, nextCap);
 }
 
 function ensureNumericBucketSlot(b: MutableCustomerBuckets, msisdnNum: number): number {
@@ -7389,32 +7509,55 @@ function ensureStringBucketSlot(b: MutableCustomerBuckets, msisdnKey: string): n
  * or -1 for invalid MSISDN.
  */
 function parseValidMsisdnBytesFast(bytes: Uint8Array, start: number, end: number): number {
-  while (start < end && bytes[start] <= 32) start++;
-  while (end > start && bytes[end - 1] <= 32) end--;
+  while (start < end && (bytes[start] <= 32 || bytes[start] === 34 || bytes[start] === 39)) start++;
+  while (end > start && (bytes[end - 1] <= 32 || bytes[end - 1] === 34 || bytes[end - 1] === 39)) end--;
   let dotCheck = end - 1;
   while (dotCheck > start && bytes[dotCheck] === 48) dotCheck--;
   if (dotCheck > start && dotCheck < end - 1 && bytes[dotCheck] === 46) {
     end = dotCheck;
   }
+  if (start < end && bytes[start] === 43) start++;
+  if (end - start >= 14 && bytes[start] === 48 && bytes[start + 1] === 48 && bytes[start + 2] === 56 && bytes[start + 3] === 56) {
+    start += 4;
+  } else if (end - start >= 13 && bytes[start] === 56 && bytes[start + 1] === 56 && bytes[start + 2] === 48) {
+    start += 3;
+  } else if (end - start >= 12 && bytes[start] === 56 && bytes[start + 1] === 56) {
+    start += 2;
+  }
+  while (end - start > 10 && bytes[start] === 48) {
+    start++;
+  }
   const len = end - start;
   if (len < 10) return -1;
-  if (bytes[start] !== 49) return -1; // '1'
-  const d2 = bytes[start + 1];
-  if (d2 < 51 || d2 > 57) return -1; // '3'..'9'
-  if (len > 15) {
-    for (let i = start + 2; i < end; i++) {
-      const b = bytes[i];
-      if (b < 48 || b > 57) return -1;
+  if (bytes[start] === 49) {
+    const d2 = bytes[start + 1];
+    if (d2 >= 51 && d2 <= 57) {
+      if (len > 15) {
+        for (let i = start + 2; i < end; i++) {
+          const b = bytes[i];
+          if (b < 48 || b > 57) return -1;
+        }
+        return -2;
+      }
+      let num = 10 + (d2 - 48);
+      for (let i = start + 2; i < end; i++) {
+        const d = bytes[i] - 48;
+        if (d < 0 || d > 9) return -1;
+        num = num * 10 + d;
+      }
+      return num;
     }
-    return -2;
   }
-  let num = 10 + (d2 - 48);
-  for (let i = start + 2; i < end; i++) {
-    const d = bytes[i] - 48;
-    if (d < 0 || d > 9) return -1;
-    num = num * 10 + d;
+  if (len <= 15) {
+    let num = 0;
+    for (let i = start; i < end; i++) {
+      const d = bytes[i] - 48;
+      if (d < 0 || d > 9) return -2;
+      num = num * 10 + d;
+    }
+    return num > 0 ? num : -1;
   }
-  return num;
+  return -2;
 }
 
 function hasNonWhitespaceBytes(bytes: Uint8Array, start: number, end: number): boolean {
@@ -7761,6 +7904,32 @@ function incrementPeriodBucket(buckets: MutableCustomerBuckets, slot: number, pe
   }
 }
 
+function incrementRecentPeriodBucket(buckets: MutableCustomerBuckets, slot: number, periodBucket: number) {
+  switch (periodBucket) {
+    case 0:
+      buckets.recentMidnight[slot]++;
+      break;
+    case 1:
+      buckets.recentEarlyMorning[slot]++;
+      break;
+    case 2:
+      buckets.recentMorning[slot]++;
+      break;
+    case 3:
+      buckets.recentNoon[slot]++;
+      break;
+    case 4:
+      buckets.recentAfternoon[slot]++;
+      break;
+    case 5:
+      buckets.recentEvening[slot]++;
+      break;
+    case 6:
+      buckets.recentNight[slot]++;
+      break;
+  }
+}
+
 function incrementWrapupAction(buckets: MutableCustomerBuckets, slot: number, action: number) {
   switch (action) {
     case 0:
@@ -7848,6 +8017,7 @@ async function accumulateCustomerMappingSingleFile(params: {
   const resolveHeaderIndices = (fileHeaders: string[], rawSamples: string[][]) => {
     let msisdnCol = -1;
     let dtCol = -1;
+    let genericDtCol = -1;
     let dateCol = -1;
     let hourCol = -1;
     let statusCol = -1;
@@ -7858,23 +8028,46 @@ async function accumulateCustomerMappingSingleFile(params: {
 
     fileHeaders.forEach((h, i) => {
       const k = normKey(h);
-      if (msisdnCol === -1 && k === 'msisdn') msisdnCol = i;
-      else if (
+      if (
+        msisdnCol === -1 &&
+        (k === 'msisdn' ||
+          k === 'customernumber' ||
+          k === 'phonenumber' ||
+          k === 'phone' ||
+          k === 'mobileno' ||
+          k === 'mobile' ||
+          k === 'callernumber' ||
+          k === 'callingnumber' ||
+          k === 'destinationnumber')
+      ) {
+        msisdnCol = i;
+      } else if (
         dtCol === -1 &&
         (k === 'universaldatetime' ||
           k === 'universaldate' ||
           (k.includes('universal') && (k.includes('date') || k.includes('time'))))
       ) {
         dtCol = i;
+      } else if (
+        genericDtCol === -1 &&
+        (k === 'datetime' ||
+          k === 'calldatetime' ||
+          k === 'timestamp' ||
+          k === 'calltime' ||
+          k === 'startdatetime' ||
+          k === 'starttime' ||
+          k === 'callstart')
+      ) {
+        genericDtCol = i;
       } else if (dateCol === -1 && (k === 'date' || k === 'calldate' || k === 'recorddate')) {
         dateCol = i;
       } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
         hourCol = i;
-      } else if (statusCol === -1 && k === 'status') {
+      } else if (statusCol === -1 && (k === 'status' || k === 'callstatus' || k === 'disposition')) {
         statusCol = i;
-      } else if (talkMapCol === -1 && k === 'talktimemapping') {
+      } else if (talkMapCol === -1 && (k === 'talktimemapping' || k === 'talktimemap')) {
         talkMapCol = i;
-      } else if (periodCol === -1 && k === 'timeperiod') {
+      } else if (periodCol === -1 && (k === 'timeperiod' || k === 'period')) {
         periodCol = i;
       } else if (
         wrapCol === -1 &&
@@ -7889,6 +8082,14 @@ async function accumulateCustomerMappingSingleFile(params: {
       }
     });
 
+    if (dtCol === -1 && genericDtCol >= 0) {
+      dtCol = genericDtCol;
+    }
+    if (dtCol === -1 && dateCol >= 0) {
+      dtCol = dateCol;
+      dateCol = -1;
+    }
+
     const fileColToUnified = fileHeaders.map(
       (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
     );
@@ -7896,6 +8097,37 @@ async function accumulateCustomerMappingSingleFile(params: {
     fileColToUnified.forEach((uIdx, fIdx) => {
       if (uIdx >= 0) unifiedToFileCol.set(uIdx, fIdx);
     });
+
+    if (msisdnCol === -1) {
+      const uMsisdn = unifiedHeaders.findIndex((uh) => {
+        const uk = normKey(uh);
+        return uk === 'msisdn' || uk === 'customernumber' || uk === 'phonenumber' || uk === 'phone';
+      });
+      if (uMsisdn >= 0) {
+        const f = unifiedToFileCol.get(uMsisdn);
+        if (f !== undefined && f >= 0) msisdnCol = f;
+      }
+    }
+    if (dtCol === -1) {
+      const uDt = unifiedHeaders.findIndex((uh) => {
+        const uk = normKey(uh);
+        return uk === 'universaldatetime' || uk === 'universaldate' || uk === 'datetime';
+      });
+      if (uDt >= 0) {
+        const f = unifiedToFileCol.get(uDt);
+        if (f !== undefined && f >= 0) dtCol = f;
+      }
+    }
+    if (dateCol === -1) {
+      const uDate = unifiedHeaders.findIndex((uh) => {
+        const uk = normKey(uh);
+        return uk === 'date' || uk === 'calldate';
+      });
+      if (uDate >= 0) {
+        const f = unifiedToFileCol.get(uDate);
+        if (f !== undefined && f >= 0) dateCol = f;
+      }
+    }
 
     let dtHint: 'DMY' | 'MDY' = 'DMY';
     let expMonthKey: string | null = null;

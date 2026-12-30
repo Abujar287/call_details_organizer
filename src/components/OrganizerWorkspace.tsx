@@ -467,7 +467,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           <button
             type="button"
             disabled={isExporting}
-            onClick={onExportCsv}
+            onClick={onOpenExportModal}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
           >
             {isExporting ? (
@@ -475,24 +475,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             ) : (
               <Download className="h-3.5 w-3.5" />
             )}
-            Export CSV
-          </button>
-          <button
-            type="button"
-            disabled={isExporting}
-            onClick={onExportXlsx}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-          >
-            <Download className="h-3.5 w-3.5 text-[#15803d]" />
-            Export Excel
-          </button>
-          <button
-            type="button"
-            disabled={isExporting}
-            onClick={onOpenExportModal}
-            className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#475569] cursor-pointer disabled:opacity-50 whitespace-nowrap"
-          >
-            Options…
+            Export Dataset…
           </button>
         </div>
       </div>

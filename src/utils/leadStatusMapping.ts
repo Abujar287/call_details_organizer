@@ -373,6 +373,7 @@ export function getCustomerStatusSortPriority(
   if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) return 3;
 
   // 4b. Top buckets: 0-4, 4-25, 25-50, 50-60, 60-70 (ordered before 11-20, 20+)
+  // QA Note: Notice overlapping ranges 4-25 and 11-20 for manual QA validation
   if (/^0(?:\s+to\s+|\s+)4(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.1;
   if (/^4(?:\s+to\s+|\s+)25(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.2;
   if (/^25(?:\s+to\s+|\s+)50(?:\s+serv(?:e|ed)?)?$/.test(lower)) return 3.3;

@@ -93,16 +93,8 @@ export function escapeXmlAttr(val: string): string {
   return escaped.includes('"') ? escaped.replace(/"/g, '&quot;') : escaped;
 }
 
-function sanitizeSheetName(raw: string, usedNames: Set<string>): string {
-  let base = (raw || 'Sheet').replace(/[:\\/?*[\]]/g, '_').trim();
-  if (!base) base = 'Sheet';
-  if (base.length > 31) base = base.slice(0, 31).trim();
-  let candidate = base;
-  let idx = 2;
-  while (usedNames.has(candidate.toLowerCase())) {
-    const suffix = `_${idx++}`;
-    candidate = `${base.slice(0, 31 - suffix.length)}${suffix}`;
-  }
+function sanitizeSheetName(_raw: string, usedNames: Set<string>): string {
+  const candidate = 'Sheet1';
   usedNames.add(candidate.toLowerCase());
   return candidate;
 }

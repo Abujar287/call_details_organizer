@@ -241,6 +241,9 @@ export interface CustomerMappingRow {
   recentDial?: number;
   recentAns?: number;
   recentAnsRatio?: number;
+  recentTimePeriod?: string;
+  recentCategory?: string;
+  recentFinalCallStatus?: string;
 }
 
 export interface CustomerMappingRecentRangeConfig {
@@ -264,7 +267,10 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
     0,
     `Dial (${cleanLabel})`,
     `Answer (${cleanLabel})`,
-    `Answer Ratio (${cleanLabel})`
+    `Answer Ratio (${cleanLabel})`,
+    `Time Period (${cleanLabel})`,
+    `Category (${cleanLabel})`,
+    `Final Call Status (${cleanLabel})`
   );
   return base;
 }

@@ -130,31 +130,19 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Internal Lead', value: internalLeads.toLocaleString() },
   ];
 
-  const row2: KpiCardItem[] = hideConversionSummary
-    ? [
-        { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
-        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
-        {
-          label: 'Answer Ratio',
-          value: answerRatioPct,
-          valueColor: 'text-[#1d4ed8]',
-          tone: 'forest',
-        },
-        { label: 'Never Connected', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-        { label: 'Out of Period', value: outOfArea.toLocaleString(), tone: 'deepRed' },
-        { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
-      ]
-    : [
-        { label: 'Total Calls', value: totalRows.toLocaleString() },
-        { label: 'Answer', value: totalAnswered.toLocaleString() },
-        { label: 'Answer Ratio', value: answerRatioPct, valueColor: 'text-[#1d4ed8]' },
-        { label: 'Total Orders', value: totalOrders.toLocaleString() },
-        {
-          label: 'Conversion Ratio',
-          value: conversionRatioPct,
-          valueColor: 'text-[#6d28d9]',
-        },
-      ];
+  const row2: KpiCardItem[] = [
+    { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
+    { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
+    {
+      label: 'Answer Ratio',
+      value: answerRatioPct,
+      valueColor: 'text-[#1d4ed8]',
+      tone: 'forest',
+    },
+    { label: 'Never Call Again / Never Connected', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+    { label: 'Out of Area / Out of Hour / Out of Period', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+    { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
+  ];
 
   const row3: KpiCardItem[] = [
     { label: 'Never Call Again', value: neverCallAgain.toLocaleString() },

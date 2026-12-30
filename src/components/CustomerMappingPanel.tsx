@@ -480,6 +480,9 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     sortKeyMap[`Dial (${recentRangeLabel})`] = 'recentDial';
                     sortKeyMap[`Answer (${recentRangeLabel})`] = 'recentAns';
                     sortKeyMap[`Answer Ratio (${recentRangeLabel})`] = 'recentAnsRatio';
+                    sortKeyMap[`Time Period (${recentRangeLabel})`] = 'recentTimePeriod';
+                    sortKeyMap[`Category (${recentRangeLabel})`] = 'recentCategory';
+                    sortKeyMap[`Final Call Status (${recentRangeLabel})`] = 'recentFinalCallStatus';
                   }
                   const sortField = sortKeyMap[header];
                   const isStickyMsisdn = header === 'MSISDN';
@@ -491,7 +494,10 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                     header !== 'Final Call Status' &&
                     header !== 'Customer_Status_Details' &&
                     header !== 'Final_DND_Status' &&
-                    header !== 'Final_Lead_Mapping';
+                    header !== 'Final_Lead_Mapping' &&
+                    !header.startsWith('Time Period (') &&
+                    !header.startsWith('Category (') &&
+                    !header.startsWith('Final Call Status (');
 
                   return (
                     <th
@@ -718,6 +724,15 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                           {(row.recentAnsRatio ?? 0) === 0
                             ? '0%'
                             : `${((row.recentAnsRatio ?? 0) * 100).toFixed(2)}%`}
+                        </td>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 text-[#0f172a]">
+                          {row.recentTimePeriod || '-'}
+                        </td>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 font-medium text-[#0f172a]">
+                          {row.recentCategory || '-'}
+                        </td>
+                        <td className="border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] whitespace-nowrap bg-[#f0fdf4]/40 font-medium text-[#0f172a]">
+                          {row.recentFinalCallStatus || '-'}
                         </td>
                       </>
                     )}
