@@ -32,7 +32,10 @@ export interface AllExportFilesPanelProps {
   queuedExportKeys?: AllExportFileKey[];
   allExportProgress?: AllExportProgressState | null;
   rowCounts?: Partial<Record<AllExportFileKey, number>>;
+  totalCombinedRows?: number;
   rawZipStats?: RawZipExportStats | null;
+  hasErrors?: boolean;
+  blockingErrorCount?: number;
   activePreviewKey: AllExportFileKey | null;
   isLoadingPreview: boolean;
   previewData: AllExportPreviewData | null;
@@ -146,7 +149,10 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   queuedExportKeys = [],
   allExportProgress,
   rowCounts,
+  totalCombinedRows = 0,
   rawZipStats,
+  hasErrors = false,
+  blockingErrorCount = 0,
   activePreviewKey,
   isLoadingPreview,
   previewData,
@@ -200,6 +206,20 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   const resolveRowCountDisplay = (spec: ExportFileRowSpec): string => {
     const direct = rowCounts?.[spec.key];
     if (typeof direct === 'number') return direct.toLocaleString();
+    if (spec.key === 'combinedRawZip') {
+      if (rawZipStats && rawZipStats.rowsAfterDedup > 0) {
+        return rawZipStats.rowsAfterDedup.toLocaleString();
+      }
+      if (previewData && previewData.key === 'combinedRawZip' && previewData.totalRows > 0) {
+        return previewData.totalRows.toLocaleString();
+      }
+      if (totalCombinedRows > 0) {
+        return totalCombinedRows.toLocaleString();
+      }
+      if (customerMappingStats && customerMappingStats.totalDialed > 0) {
+        return customerMappingStats.totalDialed.toLocaleString();
+      }
+    }
     if (previewData && previewData.key === spec.key) {
       if (spec.key === 'allOutputData' && previewData.sheets && previewData.sheets.length > 0) {
         return previewData.sheets[0].totalRows.toLocaleString();
@@ -268,7 +288,8 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting}
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting || hasErrors}
+              title={hasErrors ? `Fix ${blockingErrorCount.toLocaleString()} errors before exporting` : undefined}
               onClick={() => onExportWorkbook('all_output_data')}
               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -277,7 +298,8 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             </button>
             <button
               type="button"
-              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting}
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting || hasErrors}
+              title={hasErrors ? `Fix ${blockingErrorCount.toLocaleString()} errors before exporting` : undefined}
               onClick={() => onExportWorkbook('dnd')}
               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -400,7 +422,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                 const previewDisabled =
                   fileCount === 0 || isAnyExporting || isBuildingCustomerMapping || missingCm;
                 const exportDisabled =
-                  fileCount === 0 || isBuildingCustomerMapping || missingCm || isThisExporting || isThisQueued;
+                  fileCount === 0 || isBuildingCustomerMapping || missingCm || isThisExporting || isThisQueued || hasErrors;
                 const IconComp = spec.supportedFormat === 'zip' ? Archive : FileSpreadsheet;
 
                 return (
@@ -561,7 +583,8 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                   return (
                     <button
                       type="button"
-                      disabled={isAnyExporting || isBuildingCustomerMapping}
+                      disabled={isAnyExporting || isBuildingCustomerMapping || hasErrors}
+                      title={hasErrors ? `Fix ${blockingErrorCount.toLocaleString()} errors before exporting` : undefined}
                       onClick={() => onExportFile(previewData.key, 'csv')}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
@@ -574,7 +597,8 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                   return (
                     <button
                       type="button"
-                      disabled={isAnyExporting || isBuildingCustomerMapping}
+                      disabled={isAnyExporting || isBuildingCustomerMapping || hasErrors}
+                      title={hasErrors ? `Fix ${blockingErrorCount.toLocaleString()} errors before exporting` : undefined}
                       onClick={() => onExportFile(previewData.key, 'csv')}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
@@ -586,10 +610,11 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                 return (
                   <button
                     type="button"
-                    disabled={isAnyExporting || isBuildingCustomerMapping}
+                    disabled={isAnyExporting || isBuildingCustomerMapping || hasErrors}
+                    title={hasErrors ? `Fix ${blockingErrorCount.toLocaleString()} errors before exporting` : undefined}
                     onClick={() =>
                       previewData.key === 'allOutputData'
-                        ? onExportWorkbook('all_output_data')
+                        ? onExportFile(previewData.key, 'xlsx')
                         : onExportFile(previewData.key, 'xlsx')
                     }
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"

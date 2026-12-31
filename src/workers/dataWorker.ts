@@ -3276,6 +3276,127 @@ interface RawZipExportConfig {
   emitAllExportKey: AllExportFileKey;
 }
 
+type RawZipCellFormatter = (raw: string) => string;
+
+function pad2Zip(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+function formatRawZipDuration(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (low === 'null' || low === 'nan' || low === 'n/a' || low === 'none' || low === '-') return '';
+  // Already HH:MM:SS or H:MM:SS or MM:SS
+  const colonParts = s.split(':');
+  if (colonParts.length === 3) {
+    const h = Number(colonParts[0]);
+    const m = Number(colonParts[1]);
+    const sec = Number(colonParts[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(sec) && h >= 0 && m >= 0 && sec >= 0) {
+      const total = Math.round(h * 3600 + m * 60 + sec);
+      const fh = Math.floor(total / 3600);
+      const fm = Math.floor((total % 3600) / 60);
+      const fs = total % 60;
+      return `${pad2Zip(fh)}:${pad2Zip(fm)}:${pad2Zip(fs)}`;
+    }
+    return s;
+  }
+  if (colonParts.length === 2) {
+    const m = Number(colonParts[0]);
+    const sec = Number(colonParts[1]);
+    if (Number.isFinite(m) && Number.isFinite(sec) && m >= 0 && sec >= 0) {
+      const total = Math.round(m * 60 + sec);
+      const fh = Math.floor(total / 3600);
+      const fm = Math.floor((total % 3600) / 60);
+      const fs = total % 60;
+      return `${pad2Zip(fh)}:${pad2Zip(fm)}:${pad2Zip(fs)}`;
+    }
+    return s;
+  }
+  // Numeric seconds or Excel day fraction (0 < n < 1 with decimal point)
+  const cleaned = s.replace(/,/g, '');
+  const n = Number(cleaned);
+  if (Number.isFinite(n) && n >= 0) {
+    const total = n > 0 && n < 1 && cleaned.includes('.') ? Math.round(n * 86_400) : Math.round(n);
+    const fh = Math.floor(total / 3600);
+    const fm = Math.floor((total % 3600) / 60);
+    const fs = total % 60;
+    return `${pad2Zip(fh)}:${pad2Zip(fm)}:${pad2Zip(fs)}`;
+  }
+  return s;
+}
+
+function formatRawZipInteger(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const cleaned = s.replace(/,/g, '');
+  const n = Number(cleaned);
+  if (Number.isFinite(n)) return String(Math.trunc(n));
+  return s;
+}
+
+function formatRawZipNumeric(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const cleaned = s.replace(/,/g, '');
+  const n = Number(cleaned);
+  if (Number.isFinite(n)) return Number.isInteger(n) ? String(n) : String(n);
+  return s;
+}
+
+function formatRawZipMsisdn(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  if (/e/i.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n).toFixed(0);
+  }
+  const stripped = s.replace(/\.0+$/, '').replace(/[^\d]/g, '');
+  return stripped || s;
+}
+
+function formatRawZipDateTime(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(s)) return s;
+  const parsed = parseDateTimeTimestampMs(s);
+  if (Number.isFinite(parsed)) {
+    return formatTimestampUtc(parsed);
+  }
+  return s;
+}
+
+function formatRawZipDate(raw: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${pad2Zip(Number(m[2]))}-${pad2Zip(Number(m[3]))}`;
+  const parsed = parseDateTimeTimestampMs(s);
+  if (Number.isFinite(parsed)) {
+    return formatTimestampUtc(parsed).slice(0, 10);
+  }
+  return s;
+}
+
+const formatRawZipString: RawZipCellFormatter = (raw: string) => (raw ?? '').trim();
+
+function buildRawZipColumnFormatters(headers: string[]): RawZipCellFormatter[] {
+  return headers.map((h) => {
+    const k = normKey(h);
+    if (k === 'universaldatetime') return formatRawZipDateTime;
+    if (k === 'hour') return formatRawZipInteger;
+    if (k === 'date' || k === 'dateglobal' || k === 'globaldate') return formatRawZipDate;
+    if (k === 'msisdn') return formatRawZipMsisdn;
+    if (k === 'agentid') return formatRawZipInteger;
+    if (k === 'talktimeinseconds' || k === 'talktimeseconds') return formatRawZipNumeric;
+    if (k === 'talktimesec' || k === 'talktimeinsec' || k === 'talktime') return formatRawZipDuration;
+    // String columns: status, campaignid, agentname, wrapupdescription, talktimemapping, timeperiod, leadstatus, final
+    return formatRawZipString;
+  });
+}
+
 /**
  * Quote-aware CSV line finder so embedded newlines inside quoted fields
  * are never split into broken rows or silently dropped across chunk boundaries.
@@ -3375,6 +3496,10 @@ async function combineMultipleFiles(
         rawZipConfig.startAtUniversalDate
       )
     : null;
+  const rawZipFormatters =
+    rawZipConfig && rawZipKeepIndices
+      ? buildRawZipColumnFormatters(rawZipKeepIndices.map((ci) => columns[ci].name))
+      : null;
   const zipCsvChunks: Uint8Array[] = [];
 
   if (format === 'csv') {
@@ -3826,6 +3951,9 @@ async function combineMultipleFiles(
 
     const seen = new Set<string>();
     for (let r = 0; r < records.length; r++) {
+      if (rawZipConfig && (r & 2047) === 0 && activeExportAbortSignal.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
       const rec = records[r];
       const aligned = JSON.parse(decoder.decode(rec.bytes.subarray(rec.start, rec.end))) as string[];
       const fm = perFileMetas[rec.fileIdx];
@@ -3862,9 +3990,10 @@ async function combineMultipleFiles(
       if (format === 'csv') {
         let line: string;
         if (rawZipKeepIndices && rawZipKeepIndices.length > 0) {
-          line = escapeCsvCell(dedupCells[rawZipKeepIndices[0]] ?? '');
+          const fmts = rawZipFormatters!;
+          line = escapeCsvCell(fmts[0](dedupCells[rawZipKeepIndices[0]] ?? ''));
           for (let c = 1; c < rawZipKeepIndices.length; c++) {
-            line += ',' + escapeCsvCell(dedupCells[rawZipKeepIndices[c]] ?? '');
+            line += ',' + escapeCsvCell(fmts[c](dedupCells[rawZipKeepIndices[c]] ?? ''));
           }
         } else {
           line = escapeCsvCell(dedupCells[0] ?? '');
@@ -3873,7 +4002,7 @@ async function combineMultipleFiles(
           }
         }
         csvBuf.push(line);
-        if (csvBuf.length >= 32_768) {
+        if (csvBuf.length >= 65_536) {
           const joined = csvBuf.join('\r\n') + '\r\n';
           if (rawZipConfig) {
             zipCsvChunks.push(encoder.encode(joined));
@@ -11459,11 +11588,17 @@ async function exportCustomerMapping(
       buf.push(line);
       exportedCount++;
 
-      if (buf.length >= 10_000) {
+      if (buf.length >= 16_384) {
+        if (options?.emitAllExportKey && activeExportAbortSignal.aborted) {
+          throw new DOMException('Export cancelled', 'AbortError');
+        }
         const chunk = encoder.encode(buf.join('\r\n') + '\r\n');
         if (writable) await writable.write(chunk);
         else parts.push(chunk);
         buf = [];
+        if (options?.emitAllExportKey) {
+          await new Promise<void>((res) => setTimeout(res, 0));
+        }
         const now = performance.now();
         if (now - lastEmit > 100) {
           const scanned = pos - exportStart + 1;
@@ -11732,8 +11867,14 @@ async function exportCustomerMapping(
     }
 
     if ((exportedCount & 4095) === 0) {
+      if (options?.emitAllExportKey && activeExportAbortSignal.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
+        if (options?.emitAllExportKey) {
+          await new Promise<void>((res) => setTimeout(res, 0));
+        }
         const scanned = pos - exportStart + 1;
         const pct = Math.min(95, Math.round(((scanned / Math.max(1, scanTotal)) * 95) * 100) / 100);
         if (options?.emitAllExportKey) {
@@ -12505,11 +12646,15 @@ async function exportAllFilesItem(params: {
 
   if (key === 'allOutputData') {
     const blob = await buildAllOutputDataWorkbook();
+    if (activeExportAbortSignal.aborted) {
+      throw new DOMException('Export cancelled', 'AbortError');
+    }
     self.postMessage({
-      type: 'ALL_EXPORT_WORKBOOK_READY',
-      name: 'all_output_data',
+      type: 'ALL_EXPORT_FILES_READY',
+      key: 'allOutputData',
       blob,
       fileName: 'all_output_data.xlsx',
+      splitSheets: 4,
     });
     return;
   }

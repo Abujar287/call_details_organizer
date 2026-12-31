@@ -3591,7 +3591,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               queuedExportKeys={queuedAllExportKeys}
               allExportProgress={allExportProgress}
               rowCounts={allExportRowCounts}
+              totalCombinedRows={totalRows}
               rawZipStats={rawZipStats}
+              hasErrors={totalErrors > 0}
+              blockingErrorCount={totalErrors}
               activePreviewKey={activeAllExportPreviewKey}
               isLoadingPreview={isLoadingAllExportPreview}
               previewData={allExportPreview}
@@ -4151,8 +4154,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   isBuildingCustomerMapping ||
                   isExportingCustomerMapping ||
                   isLoadingCustomerMappingPage ||
+                  totalErrors > 0 ||
                   (cmHasFilter && customerMappingTotalFiltered === 0)
                 }
+                title={totalErrors > 0 ? `Fix ${totalErrors.toLocaleString()} errors before exporting` : undefined}
                 onClick={() => {
                   const base =
                     cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() ||
@@ -4288,7 +4293,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={files.length === 0 || isCombining || isInspecting || isScanningErrors}
+                disabled={files.length === 0 || isCombining || isInspecting || isScanningErrors || totalErrors > 0}
+                title={totalErrors > 0 ? `Fix ${totalErrors.toLocaleString()} errors before exporting` : undefined}
                 onClick={() => {
                   const rawBase = fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim();
                   const safeBase = sanitizeExportBaseName(

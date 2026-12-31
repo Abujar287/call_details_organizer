@@ -1222,7 +1222,13 @@ export default function App() {
           if (msg.blob) {
             triggerDownloadLazy(msg.blob, msg.fileName);
           }
+          activeAllExportKeyRef.current = null;
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
           showToast(`Downloaded ${msg.fileName}`);
+          if (exportQueueRef.current.length > 0) {
+            window.setTimeout(() => startNextAllExportRef.current(), 60);
+          }
           break;
         }
         case 'ALL_EXPORT_FILES_READY': {
@@ -2135,6 +2141,11 @@ export default function App() {
       includeBom: boolean;
     }) => {
       if (!meta) return;
+      if (singleErrorRowCount > 0) {
+        setExportModalFormat(null);
+        showToast(`Error found — fix ${singleErrorRowCount.toLocaleString()} error${singleErrorRowCount === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
       // Close the Rename popup immediately upon confirmation
       setExportModalFormat(null);
       setExportError(null);
@@ -2217,7 +2228,7 @@ export default function App() {
         showToast(message);
       }
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, showToast, ensureWorker]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, singleErrorRowCount, showToast, ensureWorker]
   );
 
   const handleLoadReferenceFile = useCallback(
@@ -3219,6 +3230,10 @@ export default function App() {
         return;
       }
       if (combinerFiles.length === 0) return;
+      if (totalErrors > 0) {
+        showToast(`Error found — fix ${totalErrors.toLocaleString()} error${totalErrors === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
       const worker = ensureWorker();
       const reqId = ++combinerPreviewReqIdRef.current;
       setIsLoadingCombinerPreview(true);
@@ -3727,7 +3742,7 @@ export default function App() {
         autoFix: combinerAutoFixRef.current,
       });
     },
-    [combinerFiles, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]
+    [combinerFiles, totalErrors, globalErrorHandling, combinerOverrides, combinerWrapupMap, showToast, ensureWorker]
   );
 
   const handleChangeCombinerApplyRules = useCallback((val: boolean) => {
@@ -4293,7 +4308,7 @@ export default function App() {
         leadSourceFilter: opts.leadSourceFilter ?? 'all',
       });
     },
-    [customerMappingStats]
+    [customerMappingStats, totalErrors, singleErrorRowCount, showToast]
   );
 
   const handleExportCustomerMapping = useCallback(
@@ -4309,6 +4324,14 @@ export default function App() {
       expectedTotalRows?: number;
     }) => {
       if (!workerRef.current || !customerMappingStats) return;
+      if (activeTabRef.current === 'combiner' && totalErrors > 0) {
+        showToast(`Error found — fix ${totalErrors.toLocaleString()} error${totalErrors === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
+      if (activeTabRef.current === 'organizer' && singleErrorRowCount > 0) {
+        showToast(`Error found — fix ${singleErrorRowCount.toLocaleString()} error${singleErrorRowCount === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
       const finalFileName = getUniqueExportName(opts.fileName, opts.format);
 
       setIsExportingCustomerMapping(true);
@@ -4513,6 +4536,10 @@ export default function App() {
   const handleExportAllFilesItem = useCallback(
     (key: AllExportFileKey, format: ExportFormat) => {
       if (combinerFiles.length === 0) return;
+      if (totalErrors > 0) {
+        showToast(`Error found — fix ${totalErrors.toLocaleString()} error${totalErrors === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
       if (
         activeAllExportKeyRef.current === key ||
         exportQueueRef.current.some((item) => item.key === key)
@@ -4527,11 +4554,15 @@ export default function App() {
       }
       runAllExportItemNow(key, format);
     },
-    [combinerFiles.length, runAllExportItemNow, showToast]
+    [combinerFiles.length, totalErrors, runAllExportItemNow, showToast]
   );
 
   const handleExportWorkbook = useCallback(
     (name: 'all_output_data' | 'dnd') => {
+      if (totalErrors > 0) {
+        showToast(`Error found — fix ${totalErrors.toLocaleString()} error${totalErrors === 1 ? '' : 's'} before exporting.`);
+        return;
+      }
       const worker = ensureWorker();
       setAllExportError(null);
       worker.postMessage({
@@ -4539,7 +4570,7 @@ export default function App() {
         name,
       });
     },
-    [ensureWorker]
+    [ensureWorker, totalErrors, showToast]
   );
 
   const handlePreviewAllFilesItem = useCallback(
@@ -4680,6 +4711,42 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* Blinking Top Error Alert Banner — blocks exports until all errors are fixed */}
+      {((activeTab === 'combiner' && totalErrors > 0) ||
+        (activeTab === 'organizer' && singleErrorRowCount > 0)) && (() => {
+        const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
+        return (
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="w-full shrink-0 border-b-2 border-[#dc2626] bg-[#fef2f2] px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#991b1b]"
+          >
+            <div className="flex items-center gap-2 font-bold">
+              <AlertTriangle className="h-4 w-4 text-[#dc2626] animate-pulse shrink-0" />
+              <span className="animate-pulse">
+                Error found — fix the errors ({blockingCount.toLocaleString()})
+              </span>
+              <span className="font-medium text-[#b91c1c]">
+                · Export is blocked until all errors are resolved.
+              </span>
+            </div>
+            {activeTab === 'organizer' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOrganizerSubTab('filePreview');
+                  setErrorsOnly(true);
+                  setPage(1);
+                }}
+                className="px-2.5 py-0.5 rounded border border-[#f87171] bg-white hover:bg-[#fee2e2] text-[11px] font-bold text-[#dc2626] cursor-pointer shrink-0"
+              >
+                Show Errors
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Persistent Non-Blocking Top Header Export/Combine Progress Strip (visible across all tabs) */}
       {((isExporting && exportProgress) ||

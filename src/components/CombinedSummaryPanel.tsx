@@ -203,32 +203,221 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     ]
   );
 
-  const handleCopyPerformanceSummary = async () => {
-    const lines = [
-      perfTitleLine,
-      perfPeriodLine,
-      'Metric\tValue',
-      ...perfSummaryRows.map((r) => `${r.metric}\t${r.value}`),
-    ];
-    const text = lines.join('\n');
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+  const renderPerfSummaryPngBlob = (): Promise<Blob | null> => {
+    return new Promise((resolve) => {
+      try {
+        const dpr = Math.max(2, Math.min(3, window.devicePixelRatio || 2));
+        const fontFamily =
+          'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        const measureCanvas = document.createElement('canvas');
+        const mCtx = measureCanvas.getContext('2d');
+        if (!mCtx) {
+          resolve(null);
+          return;
+        }
+
+        mCtx.font = `700 13px ${fontFamily}`;
+        const titleW = mCtx.measureText(perfTitleLine).width;
+        mCtx.font = `500 11px ${fontFamily}`;
+        const periodW = mCtx.measureText(perfPeriodLine).width;
+
+        mCtx.font = `600 11.5px ${fontFamily}`;
+        let maxMetricW = mCtx.measureText('Metric').width;
+        let maxValW = mCtx.measureText('Value').width;
+        for (const r of perfSummaryRows) {
+          const mw = mCtx.measureText(r.metric).width;
+          if (mw > maxMetricW) maxMetricW = mw;
+          const vw = mCtx.measureText(r.value).width;
+          if (vw > maxValW) maxValW = vw;
+        }
+
+        const padX = 14;
+        const col1W = Math.ceil(maxMetricW + padX * 2);
+        const col2W = Math.max(92, Math.ceil(maxValW + padX * 2));
+        const minTotalW = Math.ceil(Math.max(titleW, periodW) + 32);
+        const totalW = Math.max(col1W + col2W, minTotalW);
+        const finalCol1W =
+          totalW > col1W + col2W ? col1W + Math.floor((totalW - (col1W + col2W)) * 0.6) : col1W;
+        const finalCol2W = totalW - finalCol1W;
+
+        const bannerH = 44;
+        const theadH = 26;
+        const rowH = 22;
+        const totalH = bannerH + theadH + perfSummaryRows.length * rowH;
+        const outerPad = 8;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = (totalW + outerPad * 2) * dpr;
+        canvas.height = (totalH + outerPad * 2) * dpr;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.scale(dpr, dpr);
+
+        // White sheet backdrop
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, totalW + outerPad * 2, totalH + outerPad * 2);
+
+        const ox = outerPad;
+        const oy = outerPad;
+
+        // Dark banner header
+        const grad = ctx.createLinearGradient(ox, oy, ox + totalW, oy);
+        grad.addColorStop(0, '#0f172a');
+        grad.addColorStop(1, '#1e3a5f');
+        ctx.fillStyle = grad;
+        ctx.fillRect(ox, oy, totalW, bannerH);
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 13px ${fontFamily}`;
+        ctx.fillText(perfTitleLine, ox + totalW / 2, oy + 16);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = `500 11px ${fontFamily}`;
+        ctx.fillText(perfPeriodLine, ox + totalW / 2, oy + 32);
+
+        // Column headers (distinct highlighted colors, centered)
+        const ty = oy + bannerH;
+        ctx.fillStyle = '#1e3a5f';
+        ctx.fillRect(ox, ty, finalCol1W, theadH);
+        ctx.fillStyle = '#15803d';
+        ctx.fillRect(ox + finalCol1W, ty, finalCol2W, theadH);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 11px ${fontFamily}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('METRIC', ox + finalCol1W / 2, ty + theadH / 2);
+        ctx.fillText('VALUE', ox + finalCol1W + finalCol2W / 2, ty + theadH / 2);
+
+        // Header borders
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(ox, ty + 0.5);
+        ctx.lineTo(ox + totalW, ty + 0.5);
+        ctx.moveTo(ox + finalCol1W + 0.5, ty);
+        ctx.lineTo(ox + finalCol1W + 0.5, ty + theadH);
+        ctx.moveTo(ox, ty + theadH + 0.5);
+        ctx.lineTo(ox + totalW, ty + theadH + 0.5);
+        ctx.stroke();
+
+        // Data rows
+        for (let i = 0; i < perfSummaryRows.length; i++) {
+          const row = perfSummaryRows[i];
+          const ry = ty + theadH + i * rowH;
+
+          const labelBg =
+            row.highlight === 'answer'
+              ? '#dbeafe'
+              : row.highlight === 'conversion'
+                ? '#ede9fe'
+                : row.highlight === 'danger'
+                  ? '#fee2e2'
+                  : i % 2 === 0
+                    ? '#f1f5f9'
+                    : '#e2e8f0';
+          const valBg =
+            row.highlight === 'answer'
+              ? '#bfdbfe'
+              : row.highlight === 'conversion'
+                ? '#ddd6fe'
+                : row.highlight === 'danger'
+                  ? '#fecaca'
+                  : i % 2 === 0
+                    ? '#ecfdf5'
+                    : '#dcfce7';
+          const labelColor =
+            row.highlight === 'answer'
+              ? '#1e3a8a'
+              : row.highlight === 'conversion'
+                ? '#4c1d95'
+                : row.highlight === 'danger'
+                  ? '#991b1b'
+                  : '#0f172a';
+          const valColor =
+            row.highlight === 'answer'
+              ? '#1d4ed8'
+              : row.highlight === 'conversion'
+                ? '#6d28d9'
+                : row.highlight === 'danger'
+                  ? '#dc2626'
+                  : '#065f46';
+
+          ctx.fillStyle = labelBg;
+          ctx.fillRect(ox, ry, finalCol1W, rowH);
+          ctx.fillStyle = valBg;
+          ctx.fillRect(ox + finalCol1W, ry, finalCol2W, rowH);
+
+          // Metric label (left-aligned with crisp compact padding)
+          ctx.textAlign = 'left';
+          ctx.fillStyle = labelColor;
+          ctx.font = `${row.highlight ? '700' : '600'} 11.5px ${fontFamily}`;
+          ctx.fillText(row.metric, ox + 10, ry + rowH / 2);
+
+          // Value (center-aligned)
+          ctx.textAlign = 'center';
+          ctx.fillStyle = valColor;
+          ctx.font = `700 11.5px ${fontFamily}`;
+          ctx.fillText(row.value, ox + finalCol1W + finalCol2W / 2, ry + rowH / 2);
+
+          // Full cell grid borders
+          ctx.strokeStyle = '#94a3b8';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(ox, ry + rowH - 0.5);
+          ctx.lineTo(ox + totalW, ry + rowH - 0.5);
+          ctx.moveTo(ox + finalCol1W + 0.5, ry);
+          ctx.lineTo(ox + finalCol1W + 0.5, ry + rowH);
+          ctx.stroke();
+        }
+
+        // Crisp outer reporting border
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(ox + 0.5, oy + 0.5, totalW - 1, totalH - 1);
+
+        canvas.toBlob((blob) => resolve(blob), 'image/png');
+      } catch {
+        resolve(null);
       }
-      setCopiedSummary(true);
-      window.setTimeout(() => setCopiedSummary(false), 2000);
+    });
+  };
+
+  const handleCopyPerformanceSummary = async () => {
+    const blob = await renderPerfSummaryPngBlob();
+    if (!blob) return;
+
+    let copiedAsImage = false;
+    try {
+      if (
+        typeof ClipboardItem !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === 'function'
+      ) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        copiedAsImage = true;
+      }
     } catch {
-      // Ignore clipboard failures in restricted contexts
+      copiedAsImage = false;
     }
+
+    if (!copiedAsImage) {
+      // Fallback: download the crisp PNG screenshot if clipboard image API is blocked
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Telesales_Lead_Performance_Summary.png';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    setCopiedSummary(true);
+    window.setTimeout(() => setCopiedSummary(false), 2000);
   };
   const errorCountDisplay = isScanningErrors
     ? '…'
@@ -602,42 +791,43 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
               {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
               {customerMappingStats && (
-                <div className="w-full max-w-[440px] space-y-1.5">
+                <div className="inline-flex flex-col w-fit max-w-full space-y-1.5">
                   <div className="flex items-center justify-end">
                     <button
                       type="button"
                       onClick={() => void handleCopyPerformanceSummary()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2.5 py-1 text-[11px] font-semibold text-[#0f172a] cursor-pointer shadow-xs transition-colors"
+                      title="Copy summary as PNG screenshot image"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#94a3b8] bg-white hover:bg-[#f1f5f9] px-2.5 py-1 text-[11px] font-semibold text-[#0f172a] cursor-pointer shadow-xs transition-colors"
                     >
                       {copiedSummary ? (
                         <>
                           <Check className="h-3 w-3 text-[#15803d]" />
-                          <span className="text-[#15803d]">Copied</span>
+                          <span className="text-[#15803d]">Copied Image</span>
                         </>
                       ) : (
                         <>
                           <Copy className="h-3 w-3 text-[#475569]" />
-                          <span>Copy</span>
+                          <span>Copy Image</span>
                         </>
                       )}
                     </button>
                   </div>
-                  <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-                    <div className="px-3.5 py-2 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white text-center">
-                      <h3 className="text-[13px] font-bold tracking-tight leading-[1.25]">
+                  <section className="w-fit max-w-full border border-[#475569] bg-white overflow-hidden shadow-xs">
+                    <div className="px-4 py-2 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white text-center border-b border-[#475569]">
+                      <h3 className="text-[13px] font-bold tracking-tight leading-[1.25] whitespace-nowrap">
                         {perfTitleLine}
                       </h3>
-                      <p className="text-[11px] font-medium text-[#cbd5e1] leading-[1.25] mt-0.5">
+                      <p className="text-[11px] font-medium text-[#cbd5e1] leading-[1.25] mt-0.5 whitespace-nowrap">
                         {perfPeriodLine}
                       </p>
                     </div>
                     <table className="w-full border-collapse text-[11.5px] leading-[1.25]">
                       <thead>
-                        <tr className="bg-[#e2e8f0] text-[#0f172a]">
-                          <th className="border-b border-r border-[#cbd5e1] px-3 py-1.5 text-left text-[11px] font-bold uppercase tracking-wide text-[#334155]">
+                        <tr>
+                          <th className="border-b border-r border-[#64748b] bg-[#1e3a5f] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
                             Metric
                           </th>
-                          <th className="w-32 border-b border-[#cbd5e1] px-3 py-1.5 text-right text-[11px] font-bold uppercase tracking-wide text-[#0f172a] bg-[#dbeafe]/45">
+                          <th className="min-w-[96px] border-b border-[#64748b] bg-[#15803d] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
                             Value
                           </th>
                         </tr>
@@ -646,49 +836,49 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                         {perfSummaryRows.map((row, idx) => {
                           const labelBg =
                             row.highlight === 'answer'
-                              ? 'bg-[#eff6ff]'
+                              ? 'bg-[#dbeafe]'
                               : row.highlight === 'conversion'
-                                ? 'bg-[#f5f3ff]'
+                                ? 'bg-[#ede9fe]'
                                 : row.highlight === 'danger'
-                                  ? 'bg-[#fef2f2]/70'
+                                  ? 'bg-[#fee2e2]'
                                   : idx % 2 === 0
-                                    ? 'bg-white'
-                                    : 'bg-[#f8fafc]';
+                                    ? 'bg-[#f1f5f9]'
+                                    : 'bg-[#e2e8f0]';
                           const valBg =
                             row.highlight === 'answer'
-                              ? 'bg-[#dbeafe]/55'
+                              ? 'bg-[#bfdbfe]'
                               : row.highlight === 'conversion'
-                                ? 'bg-[#ede9fe]/60'
+                                ? 'bg-[#ddd6fe]'
                                 : row.highlight === 'danger'
-                                  ? 'bg-[#fee2e2]/45'
+                                  ? 'bg-[#fecaca]'
                                   : idx % 2 === 0
-                                    ? 'bg-[#f8fafc]'
-                                    : 'bg-[#f1f5f9]/75';
+                                    ? 'bg-[#ecfdf5]'
+                                    : 'bg-[#dcfce7]';
                           const labelColor =
                             row.highlight === 'answer'
-                              ? 'text-[#1e40af] font-bold'
+                              ? 'text-[#1e3a8a] font-bold'
                               : row.highlight === 'conversion'
-                                ? 'text-[#5b21b6] font-bold'
+                                ? 'text-[#4c1d95] font-bold'
                                 : row.highlight === 'danger'
-                                  ? 'text-[#991b1b] font-semibold'
-                                  : 'text-[#334155] font-medium';
+                                  ? 'text-[#991b1b] font-bold'
+                                  : 'text-[#0f172a] font-semibold';
                           const valColor =
                             row.highlight === 'answer'
                               ? 'text-[#1d4ed8] font-bold'
                               : row.highlight === 'conversion'
-                                ? 'text-[#7c3aed] font-bold'
+                                ? 'text-[#6d28d9] font-bold'
                                 : row.highlight === 'danger'
                                   ? 'text-[#dc2626] font-bold'
-                                  : 'text-[#0f172a] font-bold';
+                                  : 'text-[#065f46] font-bold';
                           return (
                             <tr key={row.metric}>
                               <td
-                                className={`border-b border-r border-[#cbd5e1] px-3 py-1 ${labelBg} ${labelColor}`}
+                                className={`border-b border-r border-[#94a3b8] px-3 py-1 text-left whitespace-nowrap ${labelBg} ${labelColor}`}
                               >
                                 {row.metric}
                               </td>
                               <td
-                                className={`border-b border-[#e2e8f0] px-3 py-1 text-right font-numeric tabular-nums ${valBg} ${valColor}`}
+                                className={`border-b border-[#94a3b8] px-3 py-1 text-center font-numeric tabular-nums whitespace-nowrap ${valBg} ${valColor}`}
                               >
                                 {row.value}
                               </td>

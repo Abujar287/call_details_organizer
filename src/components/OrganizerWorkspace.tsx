@@ -505,7 +505,12 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isExporting}
+              disabled={isExporting || singleErrorRowCount > 0}
+              title={
+                singleErrorRowCount > 0
+                  ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
+                  : undefined
+              }
               onClick={onExportCsv}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -518,7 +523,12 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             </button>
             <button
               type="button"
-              disabled={isExporting}
+              disabled={isExporting || singleErrorRowCount > 0}
+              title={
+                singleErrorRowCount > 0
+                  ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
+                  : undefined
+              }
               onClick={onExportXlsx}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
