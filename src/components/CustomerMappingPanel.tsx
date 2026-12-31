@@ -26,6 +26,7 @@ import {
 import type { LeadSourceFilterKey } from '../utils/customerMappingConstants';
 import {
   formatDuration,
+  formatProgressPct,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
@@ -442,7 +443,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               </span>
               <PanelElapsedTimer startedAt={customerMappingProgress.startedAt} />
               <span className="font-bold text-[#15803d]">
-                {customerMappingProgress.percent}%
+                {formatProgressPct(customerMappingProgress.percent)}
               </span>
             </div>
           </div>
@@ -868,7 +869,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span className="font-mono tabular-nums">
-                    {`Downloading… ${customerMappingExportProgress?.percent ?? 0}%`}
+                    {`Downloading… ${formatProgressPct(customerMappingExportProgress?.percent)}`}
                   </span>
                 </>
               ) : (

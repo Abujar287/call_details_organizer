@@ -20,6 +20,7 @@ import type {
   RawZipExportStats,
   ReferenceFilesMetaMap,
 } from '../types/schema';
+import { formatProgressPct } from '../utils/formatters';
 
 export interface AllExportFilesPanelProps {
   fileCount: number;
@@ -28,6 +29,7 @@ export interface AllExportFilesPanelProps {
   customerMappingStale: boolean;
   isBuildingCustomerMapping: boolean;
   activeExportKey: AllExportFileKey | null;
+  queuedExportKeys?: AllExportFileKey[];
   allExportProgress?: AllExportProgressState | null;
   rowCounts?: Partial<Record<AllExportFileKey, number>>;
   rawZipStats?: RawZipExportStats | null;
@@ -141,6 +143,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   customerMappingStale,
   isBuildingCustomerMapping,
   activeExportKey,
+  queuedExportKeys = [],
   allExportProgress,
   rowCounts,
   rawZipStats,
@@ -157,6 +160,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   onDismissError,
 }) => {
   const isAnyExporting = activeExportKey !== null;
+  const queuedSet = React.useMemo(() => new Set(queuedExportKeys), [queuedExportKeys]);
   const hasCustomerMapping = Boolean(customerMappingStats && !customerMappingStale);
 
   const refStatus = [
@@ -324,9 +328,10 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                     : allExportProgress.rowsDone !== undefined
                       ? `${allExportProgress.rowsDone.toLocaleString()} rows`
                       : ''}
+                  {queuedExportKeys.length > 0 ? ` · ${queuedExportKeys.length} queued` : ''}
                 </span>
                 <span className="text-xs font-mono font-bold tabular-nums text-[#15803d]">
-                  {allExportProgress.percent ?? 0}%
+                  {formatProgressPct(allExportProgress.percent)}
                 </span>
                 {onCancelExport && (
                   <button
@@ -335,7 +340,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                     className="inline-flex items-center gap-1 rounded border border-[#fca5a5] bg-white hover:bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#b91c1c] cursor-pointer"
                   >
                     <X className="h-3 w-3" />
-                    <span>Cancel</span>
+                    <span>Cancel{queuedExportKeys.length > 0 ? ' All' : ''}</span>
                   </button>
                 )}
               </div>
@@ -388,11 +393,14 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             <tbody className="divide-y divide-[#e2e8f0]">
               {EXPORT_FILE_SPECS.map((spec) => {
                 const isThisExporting = activeExportKey === spec.key;
+                const isThisQueued = queuedSet.has(spec.key);
                 const isThisPreviewActive = activePreviewKey === spec.key;
                 const isThisPreviewLoading = isLoadingPreview && activePreviewKey === spec.key;
                 const missingCm = spec.requiresCustomerMapping && !customerMappingStats;
-                const actionDisabled =
+                const previewDisabled =
                   fileCount === 0 || isAnyExporting || isBuildingCustomerMapping || missingCm;
+                const exportDisabled =
+                  fileCount === 0 || isBuildingCustomerMapping || missingCm || isThisExporting || isThisQueued;
                 const IconComp = spec.supportedFormat === 'zip' ? Archive : FileSpreadsheet;
 
                 return (
@@ -442,7 +450,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                     <td className="px-2 py-1.5 text-center whitespace-nowrap">
                       <button
                         type="button"
-                        disabled={actionDisabled || isLoadingPreview}
+                        disabled={previewDisabled || isLoadingPreview}
                         onClick={() => onPreviewFile(spec.key)}
                         className={`inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                           isThisPreviewActive
@@ -462,16 +470,16 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       {spec.supportedFormat === 'csv' ? (
                         <button
                           type="button"
-                          disabled={actionDisabled}
+                          disabled={exportDisabled}
                           onClick={() => onExportFile(spec.key, 'csv')}
-                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
                         >
                           {isThisExporting ? (
                             <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
-                          ) : (
+                          ) : !isThisQueued ? (
                             <Download className="h-3 w-3 text-[#15803d]" />
-                          )}
-                          <span>CSV</span>
+                          ) : null}
+                          <span>{isThisQueued ? 'Queued' : 'CSV'}</span>
                         </button>
                       ) : (
                         <span className="text-[11px] text-[#cbd5e1]">—</span>
@@ -481,20 +489,20 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       {spec.supportedFormat === 'xlsx' ? (
                         <button
                           type="button"
-                          disabled={actionDisabled}
+                          disabled={exportDisabled}
                           onClick={() =>
                             spec.key === 'allOutputData'
-                              ? onExportWorkbook('all_output_data')
+                              ? onExportFile(spec.key, 'xlsx')
                               : onExportFile(spec.key, 'xlsx')
                           }
-                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
                         >
                           {isThisExporting ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
+                          ) : !isThisQueued ? (
                             <Download className="h-3 w-3" />
-                          )}
-                          <span>Excel</span>
+                          ) : null}
+                          <span>{isThisQueued ? 'Queued' : 'Excel'}</span>
                         </button>
                       ) : (
                         <span className="text-[11px] text-[#cbd5e1]">—</span>
@@ -504,16 +512,16 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       {spec.supportedFormat === 'zip' ? (
                         <button
                           type="button"
-                          disabled={actionDisabled}
+                          disabled={exportDisabled}
                           onClick={() => onExportFile(spec.key, 'csv')}
-                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#0f766e] hover:bg-[#115e59] text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#0f766e] hover:bg-[#115e59] text-white transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
                         >
                           {isThisExporting ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
+                          ) : !isThisQueued ? (
                             <Download className="h-3 w-3" />
-                          )}
-                          <span>ZIP</span>
+                          ) : null}
+                          <span>{isThisQueued ? 'Queued' : 'ZIP'}</span>
                         </button>
                       ) : (
                         <span className="text-[11px] text-[#cbd5e1]">—</span>

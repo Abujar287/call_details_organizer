@@ -437,6 +437,7 @@ export interface SummaryBreakdownItem {
 
 export interface CustomerMappingCombinedSummary {
   neverAnswer: number;
+  neverAnswerFromTimePeriod?: number;
   finalCallStatus30s: number;
   finalCallStatus30Plus: number;
   finalCallStatus45Plus: number;
@@ -447,6 +448,10 @@ export interface CustomerMappingCombinedSummary {
   notRequiredNowCustomers: number;
   outOfArea: number;
   neverCallAgain: number;
+  outOfAreaSum?: number;
+  neverCallAgainSum?: number;
+  outOfAreaUnique?: number;
+  neverCallAgainUnique?: number;
   totalS30?: number;
   totalS30Plus?: number;
   totalS45Plus?: number;

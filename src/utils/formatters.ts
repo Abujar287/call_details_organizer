@@ -433,3 +433,10 @@ export function buildCustomRangeConfig(
     label,
   };
 }
+
+export function formatProgressPct(value?: number | null): string {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const clamped = Math.min(100, Math.max(0, num));
+  return `${clamped.toFixed(2)}%`;
+}
+

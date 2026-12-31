@@ -68,6 +68,7 @@ import {
   buildCustomRangeConfig,
   formatBytes,
   formatDuration,
+  formatProgressPct,
   getUniqueExportName,
   normalizeHeaderKey,
   sanitizeExportBaseName,
@@ -358,6 +359,10 @@ export default function App() {
   const [customerMappingExportProgress, setCustomerMappingExportProgress] =
     useState<CustomerMappingExportProgressState | null>(null);
   const [activeAllExportKey, setActiveAllExportKey] = useState<AllExportFileKey | null>(null);
+  const [queuedAllExportKeys, setQueuedAllExportKeys] = useState<AllExportFileKey[]>([]);
+  const activeAllExportKeyRef = useRef<AllExportFileKey | null>(null);
+  const exportQueueRef = useRef<Array<{ key: AllExportFileKey; format: ExportFormat }>>([]);
+  const startNextAllExportRef = useRef<() => void>(() => {});
   const [allExportProgress, setAllExportProgress] = useState<AllExportProgressState | null>(null);
   const [allExportError, setAllExportError] = useState<string | null>(null);
   const [allExportRowCounts, setAllExportRowCounts] = useState<
@@ -1228,6 +1233,7 @@ export default function App() {
           if (readyKey && typeof msg.totalRows === 'number') {
             setAllExportRowCounts((prev) => ({ ...prev, [readyKey]: msg.totalRows }));
           }
+          activeAllExportKeyRef.current = null;
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           setAllExportError(null);
@@ -1236,12 +1242,19 @@ export default function App() {
               ? `Downloaded ${msg.fileName} (${msg.splitSheets} sheets)`
               : `Downloaded ${msg.fileName} (${(msg.totalRows ?? 0).toLocaleString()} rows)`
           );
+          if (exportQueueRef.current.length > 0) {
+            window.setTimeout(() => startNextAllExportRef.current(), 60);
+          }
           break;
         }
         case 'ALL_EXPORT_FILES_CANCELLED': {
+          activeAllExportKeyRef.current = null;
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           showToast('Export cancelled');
+          if (exportQueueRef.current.length > 0) {
+            window.setTimeout(() => startNextAllExportRef.current(), 60);
+          }
           break;
         }
         case 'ALL_OUTPUT_COUNTS_READY': {
@@ -1330,11 +1343,15 @@ export default function App() {
         }
         case 'ALL_EXPORT_FILES_ERROR': {
           const message = msg.message || 'Could not export file.';
+          activeAllExportKeyRef.current = null;
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           setIsLoadingAllExportPreview(false);
           setAllExportError(message);
           showToast(message);
+          if (exportQueueRef.current.length > 0) {
+            window.setTimeout(() => startNextAllExportRef.current(), 60);
+          }
           break;
         }
         case 'REFERENCE_FILE_PROGRESS': {
@@ -1522,6 +1539,9 @@ export default function App() {
           setIsLoadingCustomerMappingPage(false);
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
+          activeAllExportKeyRef.current = null;
+          exportQueueRef.current = [];
+          setQueuedAllExportKeys([]);
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           setIsLoadingAllExportPreview(false);
@@ -1630,6 +1650,9 @@ export default function App() {
       setIsLoadingCustomerMappingPage(false);
       setIsExportingCustomerMapping(false);
       setCustomerMappingExportProgress(null);
+      activeAllExportKeyRef.current = null;
+      exportQueueRef.current = [];
+      setQueuedAllExportKeys([]);
       setActiveAllExportKey(null);
       setAllExportProgress(null);
       setIsLoadingAllExportPreview(false);
@@ -3063,6 +3086,9 @@ export default function App() {
     setIsLoadingCustomerMappingPage(false);
     setIsExportingCustomerMapping(false);
     setCustomerMappingExportProgress(null);
+    activeAllExportKeyRef.current = null;
+    exportQueueRef.current = [];
+    setQueuedAllExportKeys([]);
     setActiveAllExportKey(null);
     setAllExportProgress(null);
     setAllExportError(null);
@@ -4324,6 +4350,9 @@ export default function App() {
   );
 
   const handleCancelAllExport = useCallback(() => {
+    exportQueueRef.current = [];
+    setQueuedAllExportKeys([]);
+    activeAllExportKeyRef.current = null;
     if (rawZipWorkerRef.current) {
       rawZipWorkerRef.current.terminate();
       rawZipWorkerRef.current = null;
@@ -4337,16 +4366,17 @@ export default function App() {
     showToast('Export cancelled');
   }, [showToast]);
 
-  const handleExportAllFilesItem = useCallback(
+  const runAllExportItemNow = useCallback(
     (key: AllExportFileKey, format: ExportFormat) => {
       if (combinerFiles.length === 0) return;
       const customCols = combinerColumnsRef.current;
       setAllExportError(null);
+      activeAllExportKeyRef.current = key;
       setActiveAllExportKey(key);
       setAllExportProgress({
         key,
         phase: 'Preparing export…',
-        percent: 2,
+        percent: 0,
       });
 
       const payload = {
@@ -4360,6 +4390,15 @@ export default function App() {
         wrapupMap: combinerWrapupMap,
         customColumns: customCols.length > 0 ? customCols : undefined,
         autoFix: combinerAutoFixRef.current,
+      };
+
+      const finishAndDrainQueue = () => {
+        activeAllExportKeyRef.current = null;
+        setActiveAllExportKey(null);
+        setAllExportProgress(null);
+        if (exportQueueRef.current.length > 0) {
+          window.setTimeout(() => startNextAllExportRef.current(), 60);
+        }
       };
 
       if (key === 'combinedRawZip') {
@@ -4416,8 +4455,6 @@ export default function App() {
               maxDateTime: msg.maxDate ?? null,
             };
             setRawZipExportStats(nextStats);
-            setActiveAllExportKey(null);
-            setAllExportProgress(null);
             setAllExportError(null);
             showToast(
               `Downloaded ${msg.fileName} · ${nextStats.sourceFileCount}/${nextStats.expectedFileCount} files · ${nextStats.rowsBeforeDedup.toLocaleString()} → ${nextStats.rowsAfterDedup.toLocaleString()} rows${
@@ -4426,27 +4463,25 @@ export default function App() {
                   : ''
               }`
             );
+            finishAndDrainQueue();
           } else if (msg.type === 'ALL_EXPORT_FILES_CANCELLED') {
             cleanupZipWorker();
-            setActiveAllExportKey(null);
-            setAllExportProgress(null);
             showToast('Export cancelled');
+            finishAndDrainQueue();
           } else if (msg.type === 'ALL_EXPORT_FILES_ERROR') {
             cleanupZipWorker();
             const message = msg.message || 'Could not export Combined Raw Data ZIP.';
-            setActiveAllExportKey(null);
-            setAllExportProgress(null);
             setAllExportError(message);
             showToast(message);
+            finishAndDrainQueue();
           }
         };
         zipWorker.onerror = (ev) => {
           cleanupZipWorker();
           const message = ev.message || 'Combined Raw Data ZIP worker failed.';
-          setActiveAllExportKey(null);
-          setAllExportProgress(null);
           setAllExportError(message);
           showToast(message);
+          finishAndDrainQueue();
         };
         zipWorker.postMessage(payload);
         return;
@@ -4464,6 +4499,35 @@ export default function App() {
       ensureWorker,
       showToast,
     ]
+  );
+
+  startNextAllExportRef.current = () => {
+    if (activeAllExportKeyRef.current !== null) return;
+    const next = exportQueueRef.current.shift();
+    setQueuedAllExportKeys(exportQueueRef.current.map((item) => item.key));
+    if (next) {
+      runAllExportItemNow(next.key, next.format);
+    }
+  };
+
+  const handleExportAllFilesItem = useCallback(
+    (key: AllExportFileKey, format: ExportFormat) => {
+      if (combinerFiles.length === 0) return;
+      if (
+        activeAllExportKeyRef.current === key ||
+        exportQueueRef.current.some((item) => item.key === key)
+      ) {
+        return;
+      }
+      if (activeAllExportKeyRef.current !== null) {
+        exportQueueRef.current.push({ key, format });
+        setQueuedAllExportKeys(exportQueueRef.current.map((item) => item.key));
+        showToast(`Queued export (${exportQueueRef.current.length} waiting)`);
+        return;
+      }
+      runAllExportItemNow(key, format);
+    },
+    [combinerFiles.length, runAllExportItemNow, showToast]
   );
 
   const handleExportWorkbook = useCallback(
@@ -4617,6 +4681,94 @@ export default function App() {
         </div>
       </header>
 
+      {/* Persistent Non-Blocking Top Header Export/Combine Progress Strip (visible across all tabs) */}
+      {((isExporting && exportProgress) ||
+        (isCombining && combineProgress) ||
+        (isExportingCustomerMapping && customerMappingExportProgress) ||
+        Boolean(activeAllExportKey && allExportProgress)) && (() => {
+        const isAllExp = Boolean(activeAllExportKey && allExportProgress);
+        const isCmExp = Boolean(isExportingCustomerMapping && customerMappingExportProgress);
+        const isComb = Boolean(isCombining && combineProgress);
+
+        const phaseLabel = isComb
+          ? combineProgress!.phase || 'Combining files…'
+          : isCmExp
+            ? customerMappingExportProgress!.phase || 'Exporting Customer Mapping…'
+            : isAllExp
+              ? allExportProgress!.phase || 'Preparing export…'
+              : exportProgress!.phase || 'Exporting file…';
+
+        const pctVal = isComb
+          ? combineProgress!.percent ?? 0
+          : isCmExp
+            ? customerMappingExportProgress!.percent ?? 0
+            : isAllExp
+              ? allExportProgress!.percent ?? 0
+              : exportProgress!.percent ?? 0;
+
+        const rowsText = isComb
+          ? `${combineProgress!.rowsCombined.toLocaleString()} rows · ${combineProgress!.fileIndex}/${combineProgress!.totalFiles} files`
+          : isCmExp
+            ? customerMappingExportProgress!.totalRows !== undefined
+              ? `${(customerMappingExportProgress!.rowsDone ?? 0).toLocaleString()} / ${customerMappingExportProgress!.totalRows.toLocaleString()} rows`
+              : `${(customerMappingExportProgress!.rowsDone ?? 0).toLocaleString()} rows`
+            : isAllExp
+              ? allExportProgress!.totalRows !== undefined
+                ? `${(allExportProgress!.rowsDone ?? 0).toLocaleString()} / ${allExportProgress!.totalRows.toLocaleString()} rows`
+                : allExportProgress!.rowsDone !== undefined
+                  ? `${allExportProgress!.rowsDone.toLocaleString()} rows`
+                  : ''
+              : `${(exportProgress!.rowsLoaded ?? 0).toLocaleString()} / ${(meta?.rowCount ?? 0).toLocaleString()} rows`;
+
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className="w-full shrink-0 border-b border-[#bbf7d0] bg-[#f0fdf4]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-1.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="relative flex h-2 w-2 shrink-0">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-[#15803d]" />
+                </span>
+                <span className="font-semibold text-[#0f172a] truncate">{phaseLabel}</span>
+                {isAllExp && queuedAllExportKeys.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#dcfce7] border border-[#bbf7d0] text-[10px] font-semibold text-[#166534] whitespace-nowrap shrink-0">
+                    +{queuedAllExportKeys.length} queued
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {rowsText && (
+                  <span className="font-mono text-[11px] tabular-nums text-[#334155]">
+                    {rowsText}
+                  </span>
+                )}
+                <span className="font-mono text-xs font-bold tabular-nums text-[#15803d]">
+                  {formatProgressPct(pctVal)}
+                </span>
+                {isAllExp && (
+                  <button
+                    type="button"
+                    onClick={handleCancelAllExport}
+                    className="px-2 py-0.5 rounded border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[11px] font-semibold text-[#b91c1c] transition-colors cursor-pointer shrink-0"
+                  >
+                    Cancel{queuedAllExportKeys.length > 0 ? ' All' : ''}
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="w-full h-1 bg-[#dcfce7] overflow-hidden">
+              <div
+                className="h-full bg-[#15803d] transition-all duration-150 ease-out"
+                style={{ width: `${Math.min(100, Math.max(1.5, pctVal))}%` }}
+              />
+            </div>
+          </div>
+        );
+      })()}
+
       {activeTab === 'combiner' ? (
         <Suspense
           fallback={
@@ -4706,6 +4858,7 @@ export default function App() {
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
             activeAllExportKey={activeAllExportKey}
+            queuedAllExportKeys={queuedAllExportKeys}
             allExportProgress={allExportProgress}
             allExportRowCounts={allExportRowCounts}
             rawZipStats={rawZipExportStats}
@@ -4943,149 +5096,7 @@ export default function App() {
           </Suspense>
       )}
 
-      {/* Live Export Progress Banner for Organizer, Combiner, and Customer Mapping downloads */}
-      {((isExporting && exportProgress) ||
-        (isCombining && combineProgress) ||
-        (isExportingCustomerMapping && customerMappingExportProgress) ||
-        Boolean(activeAllExportKey && allExportProgress)) && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed top-16 right-5 z-50 w-84 sm:w-96 rounded-xl border border-[#bbf7d0] bg-white p-4 shadow-2xl animate-in fade-in slide-in-from-top-3 duration-200"
-        >
-          {isCombining && combineProgress ? (
-            <>
-              <div className="flex items-center justify-between gap-3 mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
-                  </span>
-                  <span className="text-xs font-semibold text-[#0f172a] truncate">
-                    {combineProgress.phase || 'Combining files…'}
-                  </span>
-                </div>
-                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
-                  {combineProgress.percent ?? 0}%
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
-                  style={{ width: `${Math.min(100, Math.max(3, combineProgress.percent ?? 0))}%` }}
-                />
-              </div>
-              <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
-                <span className="font-mono tabular-nums">
-                  {combineProgress.rowsCombined.toLocaleString()} rows · {combineProgress.fileIndex}/{combineProgress.totalFiles} files
-                </span>
-                <span className="text-[#15803d] font-medium">Preparing download</span>
-              </div>
-            </>
-          ) : isExportingCustomerMapping && customerMappingExportProgress ? (
-            <>
-              <div className="flex items-center justify-between gap-3 mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
-                  </span>
-                  <span className="text-xs font-semibold text-[#0f172a] truncate">
-                    {customerMappingExportProgress.phase || 'Exporting Customer Mapping…'}
-                  </span>
-                </div>
-                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
-                  {customerMappingExportProgress.percent ?? 0}%
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
-                  style={{
-                    width: `${Math.min(100, Math.max(3, customerMappingExportProgress.percent ?? 0))}%`,
-                  }}
-                />
-              </div>
-              <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
-                <span className="font-mono tabular-nums">
-                  {customerMappingExportProgress.totalRows !== undefined
-                    ? `${(customerMappingExportProgress.rowsDone ?? 0).toLocaleString()} / ${customerMappingExportProgress.totalRows.toLocaleString()} rows`
-                    : 'Customer Mapping export'}
-                </span>
-                <span className="text-[#15803d] font-medium">Preparing download</span>
-              </div>
-            </>
-          ) : activeAllExportKey && allExportProgress ? (
-            <>
-              <div className="flex items-center justify-between gap-3 mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
-                  </span>
-                  <span className="text-xs font-semibold text-[#0f172a] truncate">
-                    {allExportProgress.phase || 'Preparing export…'}
-                  </span>
-                </div>
-                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
-                  {allExportProgress.percent ?? 0}%
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
-                  style={{
-                    width: `${Math.min(100, Math.max(3, allExportProgress.percent ?? 0))}%`,
-                  }}
-                />
-              </div>
-              <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-[#64748b]">
-                <span className="font-mono tabular-nums">
-                  {allExportProgress.totalRows !== undefined
-                    ? `${(allExportProgress.rowsDone ?? 0).toLocaleString()} / ${allExportProgress.totalRows.toLocaleString()} rows`
-                    : 'All Export Files'}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCancelAllExport}
-                  className="px-2 py-0.5 rounded-md border border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2] font-semibold transition-colors cursor-pointer shrink-0"
-                >
-                  Cancel
-                </button>
-              </div>
-            </>
-          ) : exportProgress ? (
-            <>
-              <div className="flex items-center justify-between gap-3 mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="relative flex h-2.5 w-2.5 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#15803d]" />
-                  </span>
-                  <span className="text-xs font-semibold text-[#0f172a] truncate">
-                    {exportProgress.phase || 'Exporting file…'}
-                  </span>
-                </div>
-                <span className="font-mono text-sm font-bold text-[#15803d] tabular-nums shrink-0">
-                  {exportProgress.percent ?? 0}%
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
-                <div
-                  className="h-full bg-[#15803d] transition-all duration-200 ease-out rounded-full"
-                  style={{ width: `${Math.min(100, Math.max(3, exportProgress.percent ?? 0))}%` }}
-                />
-              </div>
-              <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
-                <span className="font-mono tabular-nums">
-                  {(exportProgress.rowsLoaded ?? 0).toLocaleString()} / {meta?.rowCount.toLocaleString()} rows
-                </span>
-                <span className="text-[#15803d] font-medium">Downloading to your folder</span>
-              </div>
-            </>
-          ) : null}
-        </div>
-      )}
+
 
       {wrapupModal.isOpen && (
         <Suspense fallback={null}>

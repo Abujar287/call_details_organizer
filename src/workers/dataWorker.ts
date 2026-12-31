@@ -974,7 +974,7 @@ async function indexCsvInBackground(file: File, startByte: number, sessionId: nu
       self.postMessage({
         type: 'ROW_COUNT_UPDATE',
         rowCount: validRows,
-        percent: Math.min(99, Math.round((byteOffset / Math.max(1, file.size)) * 100)),
+        percent: Math.min(99, Math.round(((byteOffset / Math.max(1, file.size)) * 100) * 100) / 100),
       });
     },
     () => sessionId !== csvCountSessionId
@@ -3595,7 +3595,7 @@ async function combineMultipleFiles(
           byteOffset = end;
           const now = performance.now();
           if (now - lastEmit > 140) {
-            const pct = 5 + Math.round(((completedCombineBytes + byteOffset) / totalCombineBytes) * 55);
+            const pct = Math.round((5 + ((completedCombineBytes + byteOffset) / totalCombineBytes) * 55) * 100) / 100;
             const phaseMsg = `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`;
             if (rawZipConfig) {
               self.postMessage({
@@ -3603,7 +3603,7 @@ async function combineMultipleFiles(
                 key: rawZipConfig.emitAllExportKey,
                 phase: phaseMsg,
                 rowsDone: totalInputValidRows,
-                percent: Math.min(56, Math.max(8, Math.round(8 + ((pct - 5) / 55) * 48))),
+                percent: Math.min(56, Math.max(8, Math.round((8 + ((pct - 5) / 55) * 48) * 100) / 100)),
               });
             } else {
               self.postMessage({
@@ -3624,7 +3624,7 @@ async function combineMultipleFiles(
         }
         completedCombineBytes += file.size;
       } else {
-        const startPct = 5 + Math.round((completedCombineBytes / totalCombineBytes) * 55);
+        const startPct = Math.round((5 + (completedCombineBytes / totalCombineBytes) * 55) * 100) / 100;
         const startPhase = `Reading Excel (${f + 1}/${files.length}): ${file.name}`;
         if (rawZipConfig) {
           self.postMessage({
@@ -3632,7 +3632,7 @@ async function combineMultipleFiles(
             key: rawZipConfig.emitAllExportKey,
             phase: startPhase,
             rowsDone: totalInputValidRows,
-            percent: Math.min(56, Math.max(8, Math.round(8 + ((startPct - 5) / 55) * 48))),
+            percent: Math.min(56, Math.max(8, Math.round((8 + ((startPct - 5) / 55) * 48) * 100) / 100)),
           });
         } else {
           self.postMessage({
@@ -3927,10 +3927,10 @@ async function combineMultipleFiles(
           phase: phaseMsg,
           rowsDone: totalCombinedRows,
           totalRows: totalInputValidRows,
-          percent: Math.min(86, 56 + Math.round(ratio * 30)),
+          percent: Math.min(86, Math.round((56 + ratio * 30) * 100) / 100),
         });
       } else {
-        const pct = 61 + Math.round(ratio * (format === 'xlsx' ? 33 : 37));
+        const pct = Math.round((61 + ratio * (format === 'xlsx' ? 33 : 37)) * 100) / 100;
         self.postMessage({
           type: 'COMBINE_PROGRESS',
           phase: phaseMsg,
@@ -3985,7 +3985,7 @@ async function combineMultipleFiles(
               type: 'ALL_EXPORT_FILES_PROGRESS',
               key: rawZipConfig.emitAllExportKey,
               phase: `Checksumming ${rawZipConfig.innerFileName}…`,
-              percent: Math.min(91, 87 + Math.round(frac * 4)),
+              percent: Math.min(91, Math.round((87 + frac * 4) * 100) / 100),
               rowsDone: totalCombinedRows,
               totalRows: totalCombinedRows,
             });
@@ -3994,7 +3994,7 @@ async function combineMultipleFiles(
               type: 'ALL_EXPORT_FILES_PROGRESS',
               key: rawZipConfig.emitAllExportKey,
               phase: `Compressing ${rawZipConfig.zipFileName}…`,
-              percent: Math.min(98, 91 + Math.round(frac * 7)),
+              percent: Math.min(98, Math.round((91 + frac * 7) * 100) / 100),
               rowsDone: totalCombinedRows,
               totalRows: totalCombinedRows,
             });
@@ -6674,6 +6674,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   };
 
   let neverAnswerCount = 0;
+  let neverAnswerFromTimePeriod = 0;
   let finalCallStatus30s = 0;
   let finalCallStatus30Plus = 0;
   let finalCallStatus45Plus = 0;
@@ -6693,6 +6694,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   let totalEvening = 0;
   let outOfAreaCount = 0;
   let neverCallAgainCount = 0;
+  let outOfAreaSum = 0;
+  let neverCallAgainSum = 0;
+  let outOfAreaUnique = 0;
+  let neverCallAgainUnique = 0;
 
   // Single-pass breakdown accumulators for Combined Summary tables (no Final Lead summary)
   const timePeriodMap = new Map<string, number>();
@@ -7075,6 +7080,16 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       totalNotRequiredNow += nrnCount;
       notRequiredNowCustomers++;
     }
+    const ooaVal = store.outOfArea[i];
+    if (ooaVal > 0) {
+      outOfAreaSum += ooaVal;
+      outOfAreaUnique++;
+    }
+    const ncaVal = store.neverCallAgain[i];
+    if (ncaVal > 0) {
+      neverCallAgainSum += ncaVal;
+      neverCallAgainUnique++;
+    }
     let dndKind = dndKindCache.get(finalDnd);
     if (dndKind === undefined) {
       const dndNorm = finalDnd.trim().toLowerCase().replace(/[\s_-]+/g, '_');
@@ -7148,6 +7163,14 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     // Breakdown counters (single pass)
     const tpLabel = computeTimePeriodSummary(store, i) || 'Unknown';
     timePeriodMap.set(tpLabel, (timePeriodMap.get(tpLabel) ?? 0) + 1);
+    // Source Never Answer directly from time_period enforcing dials > 15 && answer_count == 0
+    if (
+      ans === 0 &&
+      dialed > 15 &&
+      (tpLabel.toLowerCase() === 'never answered' || tpLabel.toLowerCase() === 'never answer')
+    ) {
+      neverAnswerFromTimePeriod++;
+    }
 
     ansRatioBuckets[getAnswerRatioBucketIndex(dialed, ans)]++;
 
@@ -7288,7 +7311,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
   store.stats.leadSourceCounts = leadSourceCounts;
   store.stats.summary = {
-    neverAnswer: neverAnswerCount,
+    neverAnswer: neverAnswerFromTimePeriod,
+    neverAnswerFromTimePeriod,
     finalCallStatus30s,
     finalCallStatus30Plus,
     finalCallStatus45Plus,
@@ -7297,8 +7321,12 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     totalTsOrder,
     totalNotRequiredNow,
     notRequiredNowCustomers,
-    outOfArea: outOfAreaCount,
-    neverCallAgain: neverCallAgainCount,
+    outOfArea: outOfAreaUnique,
+    neverCallAgain: neverCallAgainUnique,
+    outOfAreaSum,
+    neverCallAgainSum,
+    outOfAreaUnique,
+    neverCallAgainUnique,
     totalS30,
     totalS30Plus,
     totalS45Plus,
@@ -9807,7 +9835,8 @@ function finalizeCustomerStoreFromBuckets(
   } else {
     totalDays = 105;
   }
-  const neverAnswerThreshold = Math.max(1, Math.floor(totalDays / 7));
+  // Enforce explicit Never Answer rule: dials > 15 (16+) with answer_count == 0
+  const neverAnswerThreshold = 16;
 
   const rc = options?.recentRangeConfig ?? null;
   const recentRangeLabel = rc?.label && rc.label.trim() ? rc.label.trim() : null;
@@ -10924,7 +10953,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
         self.postMessage({
           type: 'REFERENCE_FILE_PROGRESS',
           role,
-          percent: Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100)),
+          percent: Math.min(99, Math.round(((offset / Math.max(1, file.size)) * 100) * 100) / 100),
           rowsLoaded: totalRows,
           bytesRead: offset,
           totalBytes: file.size,
@@ -11438,7 +11467,7 @@ async function exportCustomerMapping(
         const now = performance.now();
         if (now - lastEmit > 100) {
           const scanned = pos - exportStart + 1;
-          const pct = Math.min(97, Math.round((scanned / Math.max(1, scanTotal)) * 97));
+          const pct = Math.min(97, Math.round(((scanned / Math.max(1, scanTotal)) * 97) * 100) / 100);
           if (options?.emitAllExportKey) {
             self.postMessage({
               type: 'ALL_EXPORT_FILES_PROGRESS',
@@ -11706,7 +11735,7 @@ async function exportCustomerMapping(
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
         const scanned = pos - exportStart + 1;
-        const pct = Math.min(95, Math.round((scanned / Math.max(1, scanTotal)) * 95));
+        const pct = Math.min(95, Math.round(((scanned / Math.max(1, scanTotal)) * 95) * 100) / 100);
         if (options?.emitAllExportKey) {
           self.postMessage({
             type: 'ALL_EXPORT_FILES_PROGRESS',
@@ -12091,7 +12120,7 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
             type: 'ALL_EXPORT_FILES_PROGRESS',
             key,
             phase: `${phasePrefix} (${f + 1}/${files.length}): ${file.name}`,
-            percent: Math.min(92, Math.round(((completedBytes + byteOffset) / totalBytes) * 90)),
+            percent: Math.min(92, Math.round((((completedBytes + byteOffset) / totalBytes) * 90) * 100) / 100),
             rowsDone: rowsProcessed,
           });
           lastEmit = now;
@@ -12123,7 +12152,7 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
       type: 'ALL_EXPORT_FILES_PROGRESS',
       key,
       phase: `${phasePrefix} (${f + 1}/${files.length}): ${file.name}`,
-      percent: Math.min(92, Math.round((completedBytes / totalBytes) * 90)),
+      percent: Math.min(92, Math.round(((completedBytes / totalBytes) * 90) * 100) / 100),
       rowsDone: rowsProcessed,
     });
   }
@@ -12592,7 +12621,7 @@ async function exportAllFilesItem(params: {
             type: 'ALL_EXPORT_FILES_PROGRESS',
             key,
             phase: 'Cross-checking MSISDNs by DND priority…',
-            percent: Math.min(70, 10 + Math.round((i / Math.max(1, store.count)) * 60)),
+            percent: Math.min(70, Math.round((10 + (i / Math.max(1, store.count)) * 60) * 100) / 100),
             rowsDone: i,
             totalRows: store.count,
           });

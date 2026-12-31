@@ -106,6 +106,7 @@ import {
 import {
   formatBytes,
   formatDuration,
+  formatProgressPct,
   normalizeHeaderKey,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
@@ -350,6 +351,7 @@ interface CombinerViewProps {
   onOpenLeadStatusMapping?: () => void;
   // All Export Files (4 independent exports)
   activeAllExportKey?: AllExportFileKey | null;
+  queuedAllExportKeys?: AllExportFileKey[];
   allExportProgress?: AllExportProgressState | null;
   allExportRowCounts?: Partial<Record<AllExportFileKey, number>>;
   rawZipStats?: RawZipExportStats | null;
@@ -737,6 +739,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onApplyLeadStatusMapping,
   onOpenLeadStatusMapping,
   activeAllExportKey = null,
+  queuedAllExportKeys = [],
   allExportProgress = null,
   allExportRowCounts,
   rawZipStats = null,
@@ -2052,7 +2055,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         )}
                         <span>
                           {isPreCombining
-                            ? `Combining ${Math.round(combineAllProgress?.percent ?? 0)}%`
+                            ? `Combining ${formatProgressPct(combineAllProgress?.percent)}`
                             : isAllDataCombined
                               ? 'All Data Combined'
                               : 'Combine All Data'}
@@ -2110,7 +2113,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     )}
                     <LiveElapsedTimer startedAt={combineAllProgress.startedAt} />
                     <span className="font-bold text-[#15803d]">
-                      {Math.min(100, Math.max(0, Math.round(combineAllProgress.percent)))}%
+                      {formatProgressPct(combineAllProgress.percent)}
                     </span>
                   </div>
                 </div>
@@ -2224,7 +2227,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     <span>{inspectBatchProgress.rowsLoaded.toLocaleString()} rows</span>
                     <LiveElapsedTimer startedAt={inspectBatchProgress.startedAt} />
                     <span className="font-bold text-[#15803d]">
-                      {inspectBatchProgress.percent}%
+                      {formatProgressPct(inspectBatchProgress.percent)}
                     </span>
                   </div>
                 </div>
@@ -2915,7 +2918,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     {combinePreviewProgress.phase}
                   </span>
                   <span className="font-mono font-bold tabular-nums text-[#15803d]">
-                    {combinePreviewProgress.percent}%
+                    {formatProgressPct(combinePreviewProgress.percent)}
                   </span>
                 </div>
                 <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
@@ -3291,7 +3294,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </span>
                     <LiveElapsedTimer startedAt={customerMappingProgress.startedAt} />
                     <span className="font-bold text-[#15803d]">
-                      {customerMappingProgress.percent}%
+                      {formatProgressPct(customerMappingProgress.percent)}
                     </span>
                   </div>
                 </div>
@@ -3585,6 +3588,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               customerMappingStale={customerMappingStale}
               isBuildingCustomerMapping={isBuildingCustomerMapping}
               activeExportKey={activeAllExportKey}
+              queuedExportKeys={queuedAllExportKeys}
               allExportProgress={allExportProgress}
               rowCounts={allExportRowCounts}
               rawZipStats={rawZipStats}
@@ -3747,7 +3751,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </span>
                     <LiveElapsedTimer startedAt={errorScanProgress.startedAt} />
                     <span className={`font-bold ${isFixingErrors ? 'text-[#15803d]' : 'text-[#b45309]'}`}>
-                      {errorScanProgress.percent}%
+                      {formatProgressPct(errorScanProgress.percent)}
                     </span>
                   </div>
                 </div>
@@ -4174,7 +4178,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span className="font-mono tabular-nums">
-                      {`Downloading… ${customerMappingExportProgress?.percent ?? 0}%`}
+                      {`Downloading… ${formatProgressPct(customerMappingExportProgress?.percent)}`}
                     </span>
                   </>
                 ) : (
@@ -4304,7 +4308,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span className="font-mono tabular-nums">
-                      {`Downloading… ${combineProgress?.percent ?? 0}%`}
+                      {`Downloading… ${formatProgressPct(combineProgress?.percent)}`}
                     </span>
                   </>
                 ) : (

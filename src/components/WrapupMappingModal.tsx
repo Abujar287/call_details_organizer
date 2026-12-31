@@ -19,6 +19,7 @@ import {
 import { FastXlsxWriter } from '../utils/fastXlsx';
 import { triggerBlobDownload } from '../utils/saveFile';
 import { buildAutoWrapupMapping } from '../utils/typeEngine';
+import { formatProgressPct } from '../utils/formatters';
 
 export interface WrapupMappingPanelProps {
   columnName: string;
@@ -411,7 +412,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                 ) : null}
                 {progress?.percent !== undefined && (
                   <span className="rounded bg-[#ecfdf5] border border-[#bbf7d0] px-2 py-0.5 font-bold text-[#15803d]">
-                    {progress.percent}%
+                    {formatProgressPct(progress.percent)}
                   </span>
                 )}
               </div>

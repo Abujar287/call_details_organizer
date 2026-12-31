@@ -368,7 +368,7 @@ export async function runPooledInspect(
       bytesSum += fileBytesDone[i];
       rowsSum += fileRowsCount[i];
     }
-    const rawPct = Math.round((bytesSum / totalBytes) * 100);
+    const rawPct = Math.round(((bytesSum / totalBytes) * 100) * 100) / 100;
     const pct = completedFiles >= items.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
     maxPct = pct;
 
@@ -686,7 +686,7 @@ export async function runPooledCustomerMapping(params: {
         bytesSum += taskBytesDone[i];
         rowsSum += taskRowsDone[i];
       }
-      const rawPct = 3 + Math.round((bytesSum / totalTaskBytes) * 91);
+      const rawPct = Math.round((3 + (bytesSum / totalTaskBytes) * 91) * 100) / 100;
       const pct = Math.min(95, Math.max(maxPct, rawPct));
       maxPct = pct;
 
@@ -982,7 +982,7 @@ export async function runPooledScanErrors(params: {
       rowsSum += fileRowsDone[i];
       errSum += fileErrsDone[i];
     }
-    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const rawPct = Math.round((3 + (bytesSum / totalBytes) * 96) * 100) / 100;
     const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
     maxPct = pct;
 
@@ -1286,7 +1286,7 @@ export async function runPooledFixAllErrors(params: {
       rowsSum += fileRowsDone[i];
       fixedSum += fileFixedDone[i];
     }
-    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const rawPct = Math.round((3 + (bytesSum / totalBytes) * 96) * 100) / 100;
     const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
     maxPct = pct;
 
@@ -1578,7 +1578,7 @@ export async function runPooledWrapups(params: {
       bytesSum += fileBytesDone[i];
       rowsSum += fileRowsDone[i];
     }
-    const rawPct = 3 + Math.round((bytesSum / totalBytes) * 96);
+    const rawPct = Math.round((3 + (bytesSum / totalBytes) * 96) * 100) / 100;
     const pct = filesDone >= files.length ? 100 : Math.min(99, Math.max(maxPct, rawPct));
     maxPct = pct;
 
@@ -1925,7 +1925,7 @@ export async function runPooledCombineCsv(params: {
       bytesSum += taskBytesDone[i];
       rowsSum += taskRowsDone[i];
     }
-    const rawPct = 4 + Math.round((bytesSum / totalBytes) * 68);
+    const rawPct = Math.round((4 + (bytesSum / totalBytes) * 68) * 100) / 100;
     const pct = Math.min(72, Math.max(maxPct, rawPct));
     maxPct = pct;
 
@@ -2161,7 +2161,7 @@ export async function runPooledCombineCsv(params: {
         lastEmit = now;
         const pct = Math.min(
           98,
-          Math.max(maxPct, 72 + Math.round((processedScanned / Math.max(1, totalValidScanned)) * 26))
+          Math.max(maxPct, Math.round((72 + (processedScanned / Math.max(1, totalValidScanned)) * 26) * 100) / 100)
         );
         maxPct = pct;
         onProgress({
@@ -2357,7 +2357,7 @@ export async function runPooledSingleCsvExport(params: {
         bytesSum += taskBytesDone[i];
         rowsSum += taskRowsDone[i];
       }
-      const rawPct = 4 + Math.round((bytesSum / totalBytes) * 94);
+      const rawPct = Math.round((4 + (bytesSum / totalBytes) * 94) * 100) / 100;
       const pct = nextToWrite >= ranges.length ? 99 : Math.min(98, Math.max(maxPct, rawPct));
       maxPct = pct;
 

@@ -5,7 +5,7 @@ import {
   getCustomerStatusSortPriority,
   type LeadStatusMapping,
 } from '../utils/leadStatusMapping';
-import { formatDuration } from '../utils/formatters';
+import { formatDuration, formatProgressPct } from '../utils/formatters';
 
 export interface CombinedSummaryProgress {
   phase: string;
@@ -118,27 +118,39 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
       ? `${((recentAnsCount / recentDialCount) * 100).toFixed(2)}%`
       : '';
   const sum = customerMappingStats?.summary;
-  const neverCallAgain = sum?.neverCallAgain ?? 0;
-  const outOfArea = sum?.outOfArea ?? 0;
-  const neverAnswered = sum?.neverAnswer ?? 0;
+
+  // --- Upper Summary (sum/total aggregation) ---
+  const neverCallAgainTotal = sum?.neverCallAgainSum ?? sum?.neverCallAgain ?? 0;
+  const outOfAreaTotal = sum?.outOfAreaSum ?? sum?.outOfArea ?? 0;
+  // Never Answer sourced from time_period enforcing dials > 15 && answer_count == 0
+  const neverAnsweredTotal = sum?.neverAnswerFromTimePeriod ?? sum?.neverAnswer ?? 0;
   const totalOrders = sum?.totalTsOrder ?? 0;
   const conversionRatioPct =
     totalAnswered > 0 ? `${((totalOrders / totalAnswered) * 100).toFixed(2)}%` : '0.00%';
   const [copiedSummary, setCopiedSummary] = useState(false);
 
+  // --- Lower "Telesales Lead Performance Summary" (separate logic using UNIQUE counts) ---
   const perfEndLabel = formatMonthYearFromIsoDate(customerMappingStats?.recentRangeMaxDate);
-  const perfHeader = perfEndLabel
-    ? `Telesales Lead Performance Summary (December 2023 to ${perfEndLabel})`
-    : 'Telesales Lead Performance Summary (December 2023)';
+  const perfTitleLine = 'Telesales Lead Performance Summary';
+  const perfPeriodLine = perfEndLabel
+    ? `December 2023 to ${perfEndLabel}`
+    : 'December 2023';
 
-  // Count "Not Record Now" as 1 per customer only if its value is > 0 (1, 2, 3 all count as 1)
-  const notRecordNowCount = sum?.notRequiredNowCustomers ?? 0;
-  const notRecordNowRatioPct =
-    uniqueCustomers > 0 ? `${((notRecordNowCount / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
-  const outOfAreaRatioPct =
-    uniqueCustomers > 0 ? `${((outOfArea / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
-  const neverCallAgainRatioPct =
-    uniqueCustomers > 0 ? `${((neverCallAgain / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
+  const perfNotRecordNowUnique = sum?.notRequiredNowCustomers ?? 0;
+  const perfOutOfAreaUnique = sum?.outOfAreaUnique ?? sum?.outOfArea ?? 0;
+  const perfNeverCallAgainUnique = sum?.neverCallAgainUnique ?? sum?.neverCallAgain ?? 0;
+  const perfNotRecordNowRatioPct =
+    uniqueCustomers > 0
+      ? `${((perfNotRecordNowUnique / uniqueCustomers) * 100).toFixed(2)}%`
+      : '0.00%';
+  const perfOutOfAreaRatioPct =
+    uniqueCustomers > 0
+      ? `${((perfOutOfAreaUnique / uniqueCustomers) * 100).toFixed(2)}%`
+      : '0.00%';
+  const perfNeverCallAgainRatioPct =
+    uniqueCustomers > 0
+      ? `${((perfNeverCallAgainUnique / uniqueCustomers) * 100).toFixed(2)}%`
+      : '0.00%';
 
   type PerfRow = {
     metric: string;
@@ -148,7 +160,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
   const perfSummaryRows = useMemo<PerfRow[]>(
     () => [
-      { metric: 'Total Unique Customer Leads', value: uniqueCustomers.toLocaleString() },
+      { metric: 'Total Unique Customer Calls', value: uniqueCustomers.toLocaleString() },
       { metric: 'Total Dials', value: dialDenominator.toLocaleString() },
       { metric: 'Total Answered', value: totalAnswered.toLocaleString() },
       { metric: 'Answer Ratio', value: answerRatioPct, highlight: 'answer' },
@@ -161,12 +173,12 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
       { metric: 'Order Count', value: (sum?.totalOrderCount ?? 0).toLocaleString() },
       { metric: 'TS Order Total', value: totalOrders.toLocaleString() },
       { metric: 'Conversion Ratio', value: conversionRatioPct, highlight: 'conversion' },
-      { metric: 'Not Record Now', value: notRecordNowCount.toLocaleString() },
-      { metric: 'Not Record Now Ratio', value: notRecordNowRatioPct },
-      { metric: 'Out of Area', value: outOfArea.toLocaleString(), highlight: 'danger' },
-      { metric: 'Out of Area Ratio', value: outOfAreaRatioPct, highlight: 'danger' },
-      { metric: 'Never Call Again', value: neverCallAgain.toLocaleString(), highlight: 'danger' },
-      { metric: 'Never Call Again Ratio', value: neverCallAgainRatioPct, highlight: 'danger' },
+      { metric: 'Not Record Now', value: perfNotRecordNowUnique.toLocaleString() },
+      { metric: 'Not Record Now Ratio', value: perfNotRecordNowRatioPct },
+      { metric: 'Out of Area', value: perfOutOfAreaUnique.toLocaleString(), highlight: 'danger' },
+      { metric: 'Out of Area Ratio', value: perfOutOfAreaRatioPct, highlight: 'danger' },
+      { metric: 'Never Call Again', value: perfNeverCallAgainUnique.toLocaleString(), highlight: 'danger' },
+      { metric: 'Never Call Again Ratio', value: perfNeverCallAgainRatioPct, highlight: 'danger' },
     ],
     [
       uniqueCustomers,
@@ -182,18 +194,19 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
       sum?.totalOrderCount,
       totalOrders,
       conversionRatioPct,
-      notRecordNowCount,
-      notRecordNowRatioPct,
-      outOfArea,
-      outOfAreaRatioPct,
-      neverCallAgain,
-      neverCallAgainRatioPct,
+      perfNotRecordNowUnique,
+      perfNotRecordNowRatioPct,
+      perfOutOfAreaUnique,
+      perfOutOfAreaRatioPct,
+      perfNeverCallAgainUnique,
+      perfNeverCallAgainRatioPct,
     ]
   );
 
   const handleCopyPerformanceSummary = async () => {
     const lines = [
-      perfHeader,
+      perfTitleLine,
+      perfPeriodLine,
       'Metric\tValue',
       ...perfSummaryRows.map((r) => `${r.metric}\t${r.value}`),
     ];
@@ -234,7 +247,6 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
   const row1: KpiCardItem[] = [
     { label: 'Total Files', value: fileCount.toLocaleString() },
-    { label: 'Total Rows', value: totalRows.toLocaleString() },
     {
       label: 'Total Error Count',
       value: errorCountDisplay,
@@ -255,9 +267,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
         { label: 'Answered', value: totalAnswered.toLocaleString(), tone: 'forest' },
         { label: 'Answer Ratio', value: answerRatioPct, tone: 'answerBlue' },
-        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
-        { label: 'Never Answered', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Call Again', value: neverCallAgainTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Area', value: outOfAreaTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Answered', value: neverAnsweredTotal.toLocaleString(), tone: 'deepRed' },
       ]
     : [
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
@@ -265,9 +277,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
         { label: 'Answer Ratio', value: answerRatioPct, tone: 'answerBlue' },
         { label: 'Total Orders', value: totalOrders.toLocaleString(), tone: 'forest' },
         { label: 'Conversion Ratio', value: conversionRatioPct, tone: 'conversionPurple' },
-        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
-        { label: 'Never Answered', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Call Again', value: neverCallAgainTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Area', value: outOfAreaTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Answered', value: neverAnsweredTotal.toLocaleString(), tone: 'deepRed' },
       ];
 
   const renderRowCard = (
@@ -450,14 +462,14 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
               </span>
               <SummaryElapsedTimer startedAt={customerMappingProgress.startedAt} />
               <span className="font-bold text-[#15803d]">
-                {customerMappingProgress.percent}%
+                {formatProgressPct(customerMappingProgress.percent)}
               </span>
             </div>
           </div>
           <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
             <div
               className="h-full bg-[#15803d] transition-all duration-150"
-              style={{ width: `${Math.max(3, customerMappingProgress.percent)}%` }}
+              style={{ width: `${Math.min(100, Math.max(2, customerMappingProgress.percent))}%` }}
             />
           </div>
         </div>
@@ -508,9 +520,21 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {topKpiBar.map((card) => renderRowCard(card, 'forest', true))}
               </div>
 
-              {/* Files, Duplicates & Leads Overview (Neutral Slate Tint) */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+              {/* Lower Overview Row aligned directly under first 6 columns of 8-col upper bar (last 2 slots empty) */}
+              <div
+                className={`grid gap-2.5 ${
+                  hideConversionSummary
+                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
+                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-8'
+                }`}
+              >
                 {row1.map((card) => renderRowCard(card, 'slate', true))}
+                {!hideConversionSummary && (
+                  <>
+                    <div aria-hidden="true" className="hidden lg:block" />
+                    <div aria-hidden="true" className="hidden lg:block" />
+                  </>
+                )}
               </div>
 
               {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
@@ -578,86 +602,103 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
               {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
               {customerMappingStats && (
-                <section className="w-full max-w-[560px] rounded-xl border-2 border-[#0f172a] bg-white overflow-hidden shadow-sm">
-                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white">
-                    <h3 className="text-xs sm:text-sm font-bold tracking-tight leading-[1.3]">
-                      {perfHeader}
-                    </h3>
+                <div className="w-full max-w-[440px] space-y-1.5">
+                  <div className="flex items-center justify-end">
                     <button
                       type="button"
                       onClick={() => void handleCopyPerformanceSummary()}
-                      className="inline-flex items-center gap-1 rounded-md border border-white/30 bg-white/15 hover:bg-white/25 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer shrink-0 transition-colors"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2.5 py-1 text-[11px] font-semibold text-[#0f172a] cursor-pointer shadow-xs transition-colors"
                     >
                       {copiedSummary ? (
                         <>
-                          <Check className="h-3 w-3 text-[#86efac]" />
-                          <span>Copied</span>
+                          <Check className="h-3 w-3 text-[#15803d]" />
+                          <span className="text-[#15803d]">Copied</span>
                         </>
                       ) : (
                         <>
-                          <Copy className="h-3 w-3" />
+                          <Copy className="h-3 w-3 text-[#475569]" />
                           <span>Copy</span>
                         </>
                       )}
                     </button>
                   </div>
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-[#e2e8f0] text-[#0f172a]">
-                        <th className="border-b border-r border-[#cbd5e1] px-3.5 py-1.5 text-left font-bold">
-                          Metric
-                        </th>
-                        <th className="w-40 border-b border-[#cbd5e1] px-3.5 py-1.5 text-right font-bold">
-                          Value
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {perfSummaryRows.map((row, idx) => {
-                        const rowBg =
-                          row.highlight === 'answer'
-                            ? 'bg-[#eff6ff]'
-                            : row.highlight === 'conversion'
-                              ? 'bg-[#f5f3ff]'
-                              : row.highlight === 'danger'
-                                ? 'bg-[#fef2f2]/60'
-                                : idx % 2 === 0
-                                  ? 'bg-white'
-                                  : 'bg-[#f8fafc]';
-                        const labelColor =
-                          row.highlight === 'answer'
-                            ? 'text-[#1e40af] font-bold'
-                            : row.highlight === 'conversion'
-                              ? 'text-[#5b21b6] font-bold'
-                              : row.highlight === 'danger'
-                                ? 'text-[#991b1b] font-medium'
-                                : 'text-[#0f172a] font-medium';
-                        const valColor =
-                          row.highlight === 'answer'
-                            ? 'text-[#1d4ed8] font-bold'
-                            : row.highlight === 'conversion'
-                              ? 'text-[#7c3aed] font-bold'
-                              : row.highlight === 'danger'
-                                ? 'text-[#dc2626] font-bold'
-                                : 'text-[#0f172a] font-semibold';
-                        return (
-                          <tr key={row.metric} className={rowBg}>
-                            <td
-                              className={`border-b border-r border-[#e2e8f0] px-3.5 py-1.5 ${labelColor}`}
-                            >
-                              {row.metric}
-                            </td>
-                            <td
-                              className={`border-b border-[#e2e8f0] px-3.5 py-1.5 text-right font-numeric tabular-nums ${valColor}`}
-                            >
-                              {row.value}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </section>
+                  <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+                    <div className="px-3.5 py-2 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white text-center">
+                      <h3 className="text-[13px] font-bold tracking-tight leading-[1.25]">
+                        {perfTitleLine}
+                      </h3>
+                      <p className="text-[11px] font-medium text-[#cbd5e1] leading-[1.25] mt-0.5">
+                        {perfPeriodLine}
+                      </p>
+                    </div>
+                    <table className="w-full border-collapse text-[11.5px] leading-[1.25]">
+                      <thead>
+                        <tr className="bg-[#e2e8f0] text-[#0f172a]">
+                          <th className="border-b border-r border-[#cbd5e1] px-3 py-1.5 text-left text-[11px] font-bold uppercase tracking-wide text-[#334155]">
+                            Metric
+                          </th>
+                          <th className="w-32 border-b border-[#cbd5e1] px-3 py-1.5 text-right text-[11px] font-bold uppercase tracking-wide text-[#0f172a] bg-[#dbeafe]/45">
+                            Value
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {perfSummaryRows.map((row, idx) => {
+                          const labelBg =
+                            row.highlight === 'answer'
+                              ? 'bg-[#eff6ff]'
+                              : row.highlight === 'conversion'
+                                ? 'bg-[#f5f3ff]'
+                                : row.highlight === 'danger'
+                                  ? 'bg-[#fef2f2]/70'
+                                  : idx % 2 === 0
+                                    ? 'bg-white'
+                                    : 'bg-[#f8fafc]';
+                          const valBg =
+                            row.highlight === 'answer'
+                              ? 'bg-[#dbeafe]/55'
+                              : row.highlight === 'conversion'
+                                ? 'bg-[#ede9fe]/60'
+                                : row.highlight === 'danger'
+                                  ? 'bg-[#fee2e2]/45'
+                                  : idx % 2 === 0
+                                    ? 'bg-[#f8fafc]'
+                                    : 'bg-[#f1f5f9]/75';
+                          const labelColor =
+                            row.highlight === 'answer'
+                              ? 'text-[#1e40af] font-bold'
+                              : row.highlight === 'conversion'
+                                ? 'text-[#5b21b6] font-bold'
+                                : row.highlight === 'danger'
+                                  ? 'text-[#991b1b] font-semibold'
+                                  : 'text-[#334155] font-medium';
+                          const valColor =
+                            row.highlight === 'answer'
+                              ? 'text-[#1d4ed8] font-bold'
+                              : row.highlight === 'conversion'
+                                ? 'text-[#7c3aed] font-bold'
+                                : row.highlight === 'danger'
+                                  ? 'text-[#dc2626] font-bold'
+                                  : 'text-[#0f172a] font-bold';
+                          return (
+                            <tr key={row.metric}>
+                              <td
+                                className={`border-b border-r border-[#cbd5e1] px-3 py-1 ${labelBg} ${labelColor}`}
+                              >
+                                {row.metric}
+                              </td>
+                              <td
+                                className={`border-b border-[#e2e8f0] px-3 py-1 text-right font-numeric tabular-nums ${valBg} ${valColor}`}
+                              >
+                                {row.value}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </section>
+                </div>
               )}
 
               {/* Lifetime / Total Date Range Section */}
