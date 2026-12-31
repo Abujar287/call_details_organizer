@@ -534,7 +534,7 @@ export default function App() {
     isLoading: boolean;
     progress: ParseProgress | null;
   }>({
-    columnName: 'Wrap-up Description',
+    columnName: 'Disposition',
     totalRows: 0,
     items: [],
     isLoading: false,
@@ -547,7 +547,7 @@ export default function App() {
     isLoading: boolean;
     progress: ParseProgress | null;
   }>({
-    columnName: 'Wrap-up Description',
+    columnName: 'Disposition',
     totalRows: 0,
     items: [],
     isLoading: false,
@@ -564,7 +564,7 @@ export default function App() {
   }>({
     isOpen: false,
     scope: 'organizer',
-    columnName: 'Wrap-up Description',
+    columnName: 'Disposition',
     totalRows: 0,
     items: [],
     isLoading: false,
@@ -642,7 +642,7 @@ export default function App() {
           const scope = msg.scope ?? 'combiner';
           if (scope === 'combiner') {
             setCombinerWrapupData({
-              columnName: msg.columnName || 'Wrap-up Description',
+              columnName: msg.columnName || 'Disposition',
               totalRows: msg.totalRows ?? 0,
               items: msg.items ?? [],
               isLoading: false,
@@ -650,7 +650,7 @@ export default function App() {
             });
           } else {
             setSingleWrapupData({
-              columnName: msg.columnName || 'Wrap-up Description',
+              columnName: msg.columnName || 'Disposition',
               totalRows: msg.totalRows ?? 0,
               items: msg.items ?? [],
               isLoading: false,
@@ -660,7 +660,7 @@ export default function App() {
           setWrapupModal((prev) => ({
             ...prev,
             scope: msg.scope ?? prev.scope,
-            columnName: msg.columnName || 'Wrap-up Description',
+            columnName: msg.columnName || 'Disposition',
             totalRows: msg.totalRows ?? 0,
             items: msg.items ?? [],
             isLoading: false,
@@ -697,7 +697,7 @@ export default function App() {
             setExportModalFormat(null);
             lastExportOptsRef.current = null;
             setSingleWrapupData({
-              columnName: 'Wrap-up Description',
+              columnName: 'Disposition',
               totalRows: nextMeta.rowCount,
               items: [],
               isLoading: false,
@@ -1847,8 +1847,7 @@ export default function App() {
       const unifiedHeaders = te.canonicalizeUnifiedHeaders(rawCollected);
       const unifiedKeyMap = new Map<string, number>();
       unifiedHeaders.forEach((h, idx) => {
-        const k = normalizeHeaderKey(h) || h.toLowerCase();
-        if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+        te.registerUnifiedHeaderKey(unifiedKeyMap, h, idx);
       });
 
       let alignedSamples: string[][] = [];
@@ -2014,7 +2013,7 @@ export default function App() {
     setOrganizerSubTab('filesFolders');
     setLastOrganizerExport(null);
     setSingleWrapupData({
-      columnName: 'Wrap-up Description',
+      columnName: 'Disposition',
       totalRows: 0,
       items: [],
       isLoading: false,
@@ -3124,7 +3123,7 @@ export default function App() {
     setCombinerOverrides({});
     setCombinerOverridesVersion((v) => v + 1);
     setCombinerWrapupData({
-      columnName: 'Wrap-up Description',
+      columnName: 'Disposition',
       totalRows: 0,
       items: [],
       isLoading: false,
@@ -3211,8 +3210,7 @@ export default function App() {
       const unifiedHeaders = te.canonicalizeUnifiedHeaders(rawCollected);
       const unifiedKeyMap = new Map<string, number>();
       unifiedHeaders.forEach((h, idx) => {
-        const k = normalizeHeaderKey(h) || h.toLowerCase();
-        if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+        te.registerUnifiedHeaderKey(unifiedKeyMap, h, idx);
       });
       let alignedSamples: string[][] = [];
       if (sampleRows.length > 0 && sampleHeaders.length > 0) {
@@ -3657,21 +3655,21 @@ export default function App() {
       if (!meta) return;
       const worker = ensureWorker();
       setSingleWrapupData({
-        columnName: 'Wrap-up Description',
+        columnName: 'Disposition',
         totalRows: meta.rowCount,
         items: [],
         isLoading: true,
-        progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
+        progress: { phase: 'Scanning unique Disposition values…', rowsLoaded: 0, percent: 5 },
       });
       if (openModal) {
         setWrapupModal({
           isOpen: true,
           scope: 'organizer',
-          columnName: 'Wrap-up Description',
+          columnName: 'Disposition',
           totalRows: meta.rowCount,
           items: [],
           isLoading: true,
-          progress: { phase: 'Scanning unique Wrap-up values…', rowsLoaded: 0, percent: 5 },
+          progress: { phase: 'Scanning unique Disposition values…', rowsLoaded: 0, percent: 5 },
         });
       }
       worker.postMessage({
@@ -3706,7 +3704,7 @@ export default function App() {
         setWrapupModal({
           isOpen: true,
           scope: 'combiner',
-          columnName: 'Wrap-up Description',
+          columnName: 'Disposition',
           totalRows: 0,
           items: [],
           isLoading: true,
@@ -4772,7 +4770,12 @@ export default function App() {
       columns.some((col) => {
         if (col.index < 0) return false;
         const k = normalizeHeaderKey(col.name);
-        return k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup';
+        return (
+          k === 'wrapupdescription' ||
+          k === 'wrapupdesc' ||
+          k === 'wrapup' ||
+          k === 'disposition'
+        );
       }),
     [columns]
   );

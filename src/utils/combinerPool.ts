@@ -1498,7 +1498,7 @@ export async function runPooledWrapups(params: {
   if (files.length === 0) {
     onComplete({
       scope: 'combiner',
-      columnName: 'Wrap-up Description',
+      columnName: 'Disposition',
       totalRows: 0,
       items: [],
     });
@@ -1518,11 +1518,14 @@ export async function runPooledWrapups(params: {
   let unifiedWrapIdx = -1;
   let unifiedTalkIdx = -1;
   let unifiedMsisdnIdx = -1;
-  let wrapColName = 'Wrap-up Description';
+  let wrapColName = 'Disposition';
 
   for (let i = 0; i < unifiedHeaders.length; i++) {
     const k = normalizeHeaderKey(unifiedHeaders[i]);
-    if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+    if (
+      unifiedWrapIdx === -1 &&
+      (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup' || k === 'disposition')
+    ) {
       unifiedWrapIdx = i;
       wrapColName = unifiedHeaders[i];
     } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {

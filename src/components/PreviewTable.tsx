@@ -265,7 +265,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
               }`}
             >
               <Tag className="h-3.5 w-3.5 text-[#15803d]" />
-              <span>Wrap-up Unique</span>
+              <span>Disposition</span>
               {wrapupMappedCount > 0 && (
                 <span className="font-mono text-[11px]">({wrapupMappedCount})</span>
               )}

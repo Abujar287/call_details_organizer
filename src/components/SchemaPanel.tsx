@@ -240,7 +240,8 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                     col.index >= 0 &&
                     (normName === 'wrapupdescription' ||
                       normName === 'wrapupdesc' ||
-                      normName === 'wrapup');
+                      normName === 'wrapup' ||
+                      normName === 'disposition');
                   const mismatchReason = getExpectedFormatMismatch(col, fmtVal);
                   const isMismatch = Boolean(mismatchReason);
 
@@ -475,7 +476,8 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                   col.index >= 0 &&
                   (normName === 'wrapupdescription' ||
                     normName === 'wrapupdesc' ||
-                    normName === 'wrapup');
+                    normName === 'wrapup' ||
+                    normName === 'disposition');
                 const isMapped = col.index >= 0 || col.isComputed;
                 const isUnmatched = col.index < 0 && !col.isComputed && !isAutoComputedCol;
 

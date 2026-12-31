@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -34,6 +35,7 @@ import {
   saveGlobalColumnFormats,
   type CombinedSheetData,
   type TsColumnFormat,
+  type TsFileProcessStatus,
   type TsProcessProgress,
 } from '../utils/tsCallDetailsCombiner';
 
@@ -99,6 +101,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [processProgress, setProcessProgress] = useState<TsProcessProgress | null>(null);
+  const [fileProcessMap, setFileProcessMap] = useState<Record<string, TsFileProcessStatus>>({});
   const [error, setError] = useState<string | null>(null);
 
   const [globalFormats, setGlobalFormats] = useState<Record<string, TsColumnFormat>>(() =>
@@ -134,6 +137,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setSelectedSheetKey('');
       setError(null);
       setProcessProgress(null);
+      setFileProcessMap({});
       setSearchQuery('');
       setColumnSearch('');
       setPage(1);
@@ -287,6 +291,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setRawFiles(arr);
     setFileRowCounts({});
     setCountingIds({});
+    setFileProcessMap({});
     countingActiveRef.current.clear();
 
     if (isFolder) {
@@ -337,6 +342,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
 
     setIsProcessing(true);
+    const initialMap: Record<string, TsFileProcessStatus> = {};
+    for (const f of inRangeFiles) {
+      initialMap[f.id] = { percent: 0, status: 'pending' };
+    }
+    setFileProcessMap(initialMap);
     setProcessProgress({
       phase: 'Starting…',
       fileIndex: 0,
@@ -350,7 +360,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       const { sheets, fileRowCounts: exactCounts } = await processAndCombineTsWorkbooks(
         inRangeFiles,
         globalFormats,
-        setProcessProgress
+        setProcessProgress,
+        (fileId, st) => {
+          setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
+        }
       );
       if (sheets.length === 0) {
         setError('Matched files did not contain any readable sheets with data.');
@@ -884,12 +897,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       <th className="px-4 py-2 whitespace-nowrap">Type</th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Row Count</th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
+                      <th className="px-4 py-2 whitespace-nowrap min-w-[140px]">Process</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
                     {inRangeFiles.map((f) => {
                       const rc = fileRowCounts[f.id];
                       const isCounting = Boolean(countingIds[f.id]);
+                      const fp = fileProcessMap[f.id];
                       return (
                         <tr key={f.id} className="hover:bg-[#f0fdf4]/60">
                           <td className="px-4 py-2 font-medium text-[#0f172a] whitespace-nowrap">
@@ -913,6 +928,36 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                           </td>
                           <td className="px-4 py-2 font-mono tabular-nums text-right text-[#475569] whitespace-nowrap">
                             {formatBytes(f.size)}
+                          </td>
+                          <td className="px-4 py-2 whitespace-nowrap">
+                            {!fp ? (
+                              <span className="text-[11px] text-[#94a3b8]">Ready</span>
+                            ) : fp.status === 'done' ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                <span className="font-mono tabular-nums">100%</span>
+                              </span>
+                            ) : fp.status === 'error' ? (
+                              <span className="text-[11px] font-semibold text-[#dc2626]">
+                                Failed
+                              </span>
+                            ) : fp.status === 'processing' ? (
+                              <div className="flex items-center gap-2 min-w-[116px]">
+                                <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#15803d] transition-all duration-150"
+                                    style={{ width: `${Math.max(8, fp.percent)}%` }}
+                                  />
+                                </div>
+                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-8 text-right">
+                                  {fp.percent}%
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
+                                0%
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );

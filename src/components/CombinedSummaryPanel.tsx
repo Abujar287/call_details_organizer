@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Check, Copy, Loader2, RefreshCw } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, Check, Copy, Download, Filter, Loader2, RefreshCw, X } from 'lucide-react';
 import type { CustomerMappingSummaryStats } from '../types/schema';
+import { extractDateOnly } from '../utils/dateOnly';
 import {
   getCustomerStatusSortPriority,
   type LeadStatusMapping,
@@ -77,6 +78,373 @@ function formatMonthYearFromIsoDate(raw?: string | null): string | null {
   if (monthIdx < 0 || monthIdx > 11) return raw.trim() || null;
   return `${MONTH_NAMES[monthIdx]} ${year}`;
 }
+
+function isoDateToExcelSerial(isoDate: string): number | null {
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return null;
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  const d = Number(parts[2]);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  const utcMs = Date.UTC(y, m - 1, d);
+  return Number.isFinite(utcMs) ? utcMs / 86_400_000 + 25569 : null;
+}
+
+interface BreakdownSummaryTableProps {
+  title: string;
+  dimensionHeader: string;
+  rows: Array<{ label: string; count: number }>;
+  emptyNote: string;
+}
+
+const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
+  title,
+  dimensionHeader,
+  rows,
+  emptyNote,
+}) => {
+  const [selectedLabels, setSelectedLabels] = useState<Set<string> | null>(null);
+  const [selectedCounts, setSelectedCounts] = useState<Set<number> | null>(null);
+  const [openCol, setOpenCol] = useState<'label' | 'count' | null>(null);
+  const [filterSearch, setFilterSearch] = useState('');
+  const [isExporting, setIsExporting] = useState(false);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openCol) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setOpenCol(null);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [openCol]);
+
+  const uniqueLabels = useMemo(
+    () => Array.from(new Set(rows.map((r) => r.label))).sort((a, b) => a.localeCompare(b)),
+    [rows]
+  );
+  const uniqueCounts = useMemo(
+    () => Array.from(new Set(rows.map((r) => r.count))).sort((a, b) => b - a),
+    [rows]
+  );
+
+  const filteredRows = useMemo(() => {
+    return rows.filter((r) => {
+      if (selectedLabels !== null && !selectedLabels.has(r.label)) return false;
+      if (selectedCounts !== null && !selectedCounts.has(r.count)) return false;
+      return true;
+    });
+  }, [rows, selectedLabels, selectedCounts]);
+
+  const hasFilter = selectedLabels !== null || selectedCounts !== null;
+  const totalSourceCount = useMemo(() => rows.reduce((acc, r) => acc + r.count, 0), [rows]);
+  const totalFilteredCount = useMemo(
+    () => filteredRows.reduce((acc, r) => acc + r.count, 0),
+    [filteredRows]
+  );
+
+  const toggleLabel = (val: string) => {
+    setSelectedLabels((prev) => {
+      const next = new Set(prev ?? uniqueLabels);
+      if (next.has(val)) next.delete(val);
+      else next.add(val);
+      return next.size === uniqueLabels.length ? null : next;
+    });
+  };
+
+  const toggleCount = (val: number) => {
+    setSelectedCounts((prev) => {
+      const next = new Set(prev ?? uniqueCounts);
+      if (next.has(val)) next.delete(val);
+      else next.add(val);
+      return next.size === uniqueCounts.length ? null : next;
+    });
+  };
+
+  const handleExportFilteredXlsx = async () => {
+    if (filteredRows.length === 0 || isExporting) return;
+    setIsExporting(true);
+    try {
+      const [{ FastXlsxWriter, estimateHeaderColWidth }, { triggerBlobDownload }] =
+        await Promise.all([import('../utils/fastXlsx'), import('../utils/saveFile')]);
+      const writer = new FastXlsxWriter();
+      const textStyle = writer.registerStyle('@');
+      const intStyle = writer.registerStyle('#,##0');
+      const pctStyle = writer.registerStyle('0.00%');
+      const dateStyle = writer.registerStyle('dd-mmm-yyyy');
+
+      const headers = [dimensionHeader, 'Customer Count', 'Ratio'];
+      const colWidths = [
+        Math.max(24, estimateHeaderColWidth(dimensionHeader)),
+        18,
+        14,
+      ];
+      writer.beginSheet(title.slice(0, 31), headers, colWidths);
+
+      const denom = totalFilteredCount > 0 ? totalFilteredCount : 1;
+      for (const item of filteredRows) {
+        const isoDate = extractDateOnly(item.label, 'DMY');
+        const dateSerial = isoDate && /^\d{4}-\d{2}-\d{2}$/.test(item.label.trim())
+          ? isoDateToExcelSerial(isoDate)
+          : isoDate && /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.test(item.label.trim())
+            ? isoDateToExcelSerial(isoDate)
+            : null;
+        const r = writer.getNextRowNum();
+        const labelXml =
+          dateSerial !== null
+            ? FastXlsxWriter.cellNumber(0, r, dateSerial, dateStyle)
+            : FastXlsxWriter.cellString(0, r, item.label, textStyle);
+        writer.appendRawRow(
+          labelXml +
+            FastXlsxWriter.cellNumber(1, r, Math.round(item.count), intStyle) +
+            FastXlsxWriter.cellNumber(2, r, totalFilteredCount > 0 ? item.count / denom : 0, pctStyle)
+        );
+      }
+
+      const tr = writer.getNextRowNum();
+      writer.appendRawRow(
+        FastXlsxWriter.cellString(0, tr, 'Total', textStyle) +
+          FastXlsxWriter.cellNumber(1, tr, Math.round(totalFilteredCount), intStyle) +
+          FastXlsxWriter.cellNumber(2, tr, totalFilteredCount > 0 ? 1 : 0, pctStyle)
+      );
+
+      await writer.finishSheet();
+      const blob = await writer.buildBlob();
+      const safeName = title
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'status_summary';
+      triggerBlobDownload(blob, `${safeName}${hasFilter ? '_filtered' : ''}.xlsx`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const renderFilterPopover = (col: 'label' | 'count') => {
+    const q = filterSearch.trim().toLowerCase();
+    const labelItems = uniqueLabels.filter((v) => !q || v.toLowerCase().includes(q));
+    const countItems = uniqueCounts.filter((v) => !q || String(v).includes(q));
+    return (
+      <div
+        ref={popoverRef}
+        onClick={(e) => e.stopPropagation()}
+        className="absolute right-0 top-full mt-1 z-30 w-56 rounded-lg border border-[#cbd5e1] bg-white shadow-lg p-2 text-left font-normal text-[#0f172a]"
+      >
+        <input
+          type="text"
+          value={filterSearch}
+          onChange={(e) => setFilterSearch(e.target.value)}
+          placeholder="Search values…"
+          className="w-full h-7 px-2 mb-1.5 rounded border border-[#cbd5e1] text-[11px] focus:outline-none focus:border-[#15803d]"
+        />
+        <div className="flex items-center justify-between gap-1 mb-1.5 text-[10.5px]">
+          <button
+            type="button"
+            onClick={() => (col === 'label' ? setSelectedLabels(null) : setSelectedCounts(null))}
+            className="text-[#15803d] font-semibold hover:underline cursor-pointer"
+          >
+            Select All
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              col === 'label' ? setSelectedLabels(new Set()) : setSelectedCounts(new Set())
+            }
+            className="text-[#dc2626] font-semibold hover:underline cursor-pointer"
+          >
+            Clear
+          </button>
+        </div>
+        <div className="max-h-44 overflow-y-auto divide-y divide-[#f1f5f9]">
+          {col === 'label'
+            ? labelItems.map((val) => {
+                const checked = selectedLabels === null || selectedLabels.has(val);
+                return (
+                  <label
+                    key={val}
+                    className="flex items-center gap-2 px-1 py-1 hover:bg-[#f8fafc] cursor-pointer text-[11px]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleLabel(val)}
+                      className="h-3.5 w-3.5 accent-[#15803d] shrink-0"
+                    />
+                    <span className="truncate" title={val}>
+                      {val}
+                    </span>
+                  </label>
+                );
+              })
+            : countItems.map((val) => {
+                const checked = selectedCounts === null || selectedCounts.has(val);
+                return (
+                  <label
+                    key={val}
+                    className="flex items-center gap-2 px-1 py-1 hover:bg-[#f8fafc] cursor-pointer text-[11px] font-numeric tabular-nums"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCount(val)}
+                      className="h-3.5 w-3.5 accent-[#15803d] shrink-0"
+                    />
+                    <span>{val.toLocaleString()}</span>
+                  </label>
+                );
+              })}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section className="rounded-xl border border-[#94a3b8] bg-white overflow-hidden flex flex-col shadow-xs">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-[#cbd5e1] bg-[#f1f5f9] shrink-0">
+        <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] leading-[1.35] truncate">
+          {title}
+        </h3>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {hasFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedLabels(null);
+                setSelectedCounts(null);
+              }}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#fecaca] bg-[#fef2f2] text-[10.5px] font-semibold text-[#dc2626] hover:bg-[#fee2e2] cursor-pointer"
+              title="Clear table filters"
+            >
+              <X className="h-2.5 w-2.5" />
+              Clear
+            </button>
+          )}
+          <span className="font-numeric tabular-nums text-[11px] font-medium text-[#475569]">
+            {hasFilter
+              ? `${filteredRows.length}/${rows.length}`
+              : `${rows.length.toLocaleString()} group`}
+          </span>
+          {rows.length > 0 && (
+            <button
+              type="button"
+              disabled={filteredRows.length === 0 || isExporting}
+              onClick={() => void handleExportFilteredXlsx()}
+              title={hasFilter ? 'Export filtered rows (.xlsx)' : 'Export table (.xlsx)'}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#bbf7d0] bg-[#ecfdf5] hover:bg-[#dcfce7] text-[10.5px] font-semibold text-[#15803d] disabled:opacity-45 cursor-pointer"
+            >
+              <Download className="h-2.5 w-2.5" />
+              <span>Export</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {rows.length === 0 || totalSourceCount === 0 ? (
+        <div className="px-4 py-8 text-center text-xs text-[#64748b]">{emptyNote}</div>
+      ) : (
+        <div className="overflow-auto max-h-[340px]">
+          <table className="w-full border-collapse text-xs">
+            <thead className="sticky top-0 z-10 bg-[#e2e8f0] text-[#0f172a]">
+              <tr>
+                <th className="relative border-b border-r border-[#cbd5e1] px-2.5 py-2 text-center font-semibold whitespace-nowrap">
+                  <div className="flex items-center justify-center gap-1.5">
+                    <span>{dimensionHeader}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterSearch('');
+                        setOpenCol((c) => (c === 'label' ? null : 'label'));
+                      }}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        selectedLabels !== null
+                          ? 'bg-[#15803d] text-white'
+                          : 'text-[#475569] hover:bg-[#cbd5e1]/70'
+                      }`}
+                      aria-label={`Filter ${dimensionHeader}`}
+                    >
+                      <Filter className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {openCol === 'label' && renderFilterPopover('label')}
+                </th>
+                <th className="relative w-32 border-b border-r border-[#cbd5e1] px-2.5 py-2 text-center font-semibold whitespace-nowrap">
+                  <div className="flex items-center justify-center gap-1.5">
+                    <span>Customer Count</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterSearch('');
+                        setOpenCol((c) => (c === 'count' ? null : 'count'));
+                      }}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        selectedCounts !== null
+                          ? 'bg-[#15803d] text-white'
+                          : 'text-[#475569] hover:bg-[#cbd5e1]/70'
+                      }`}
+                      aria-label="Filter Customer Count"
+                    >
+                      <Filter className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {openCol === 'count' && renderFilterPopover('count')}
+                </th>
+                <th className="w-24 border-b border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
+                  Ratio
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={3} className="px-4 py-6 text-center text-xs text-[#64748b]">
+                    No rows match active filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredRows.map((item) => {
+                  const pct =
+                    totalFilteredCount > 0
+                      ? `${((item.count / totalFilteredCount) * 100).toFixed(2)}%`
+                      : '0.00%';
+                  return (
+                    <tr key={item.label} className="hover:bg-[#f8fafc] transition-colors">
+                      <td
+                        title={item.label}
+                        className="border-b border-r border-[#cbd5e1] px-3 py-2 text-left font-medium text-[#0f172a] leading-[1.45] max-w-[260px] truncate"
+                      >
+                        {item.label}
+                      </td>
+                      <td className="border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums font-medium text-[#0f172a] whitespace-nowrap">
+                        {item.count.toLocaleString()}
+                      </td>
+                      <td className="border-b border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums text-[#334155] whitespace-nowrap">
+                        {pct}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            <tfoot className="sticky bottom-0 bg-[#ecfdf5] text-[#064e3b]">
+              <tr>
+                <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-left font-bold">
+                  Total{hasFilter ? ' (Filtered)' : ''}
+                </td>
+                <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
+                  {totalFilteredCount.toLocaleString()}
+                </td>
+                <td className="border-t-2 border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
+                  {totalFilteredCount > 0 ? '100.00%' : '0.00%'}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+};
 
 export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   fileCount,
@@ -559,85 +927,15 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     dimensionHeader: string,
     rows: Array<{ label: string; count: number }>,
     emptyNote: string
-  ) => {
-    const totalCount = rows.reduce((acc, r) => acc + r.count, 0);
-    return (
-      <section
-        key={title}
-        className="rounded-xl border border-[#94a3b8] bg-white overflow-hidden flex flex-col shadow-xs"
-      >
-        <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#cbd5e1] bg-[#f1f5f9] shrink-0">
-          <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] leading-[1.4]">
-            {title}
-          </h3>
-          <span className="font-numeric tabular-nums text-[11px] font-medium text-[#475569]">
-            {rows.length.toLocaleString()} group
-          </span>
-        </div>
-
-        {rows.length === 0 || totalCount === 0 ? (
-          <div className="px-4 py-8 text-center text-xs text-[#64748b]">
-            {emptyNote}
-          </div>
-        ) : (
-          <div className="overflow-auto max-h-[340px]">
-            <table className="w-full border-collapse text-xs">
-              <thead className="sticky top-0 z-10 bg-[#e2e8f0] text-[#0f172a]">
-                <tr>
-                  <th className="border-b border-r border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
-                    {dimensionHeader}
-                  </th>
-                  <th className="w-32 border-b border-r border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
-                    Customer Count
-                  </th>
-                  <th className="w-24 border-b border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
-                    Ratio
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((item) => {
-                  const pct =
-                    totalCount > 0
-                      ? `${((item.count / totalCount) * 100).toFixed(2)}%`
-                      : '0%';
-                  return (
-                    <tr key={item.label} className="hover:bg-[#f8fafc] transition-colors">
-                      <td
-                        title={item.label}
-                        className="border-b border-r border-[#cbd5e1] px-3 py-2 text-left font-medium text-[#0f172a] leading-[1.45] max-w-[260px] truncate"
-                      >
-                        {item.label}
-                      </td>
-                      <td className="border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums font-medium text-[#0f172a] whitespace-nowrap">
-                        {item.count.toLocaleString()}
-                      </td>
-                      <td className="border-b border-[#cbd5e1] px-3 py-2 text-right font-numeric tabular-nums text-[#334155] whitespace-nowrap">
-                        {pct}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-              <tfoot className="sticky bottom-0 bg-[#ecfdf5] text-[#064e3b]">
-                <tr>
-                  <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-left font-bold">
-                    Total
-                  </td>
-                  <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
-                    {totalCount.toLocaleString()}
-                  </td>
-                  <td className="border-t-2 border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold">
-                    100.00%
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        )}
-      </section>
-    );
-  };
+  ) => (
+    <BreakdownSummaryTable
+      key={title}
+      title={title}
+      dimensionHeader={dimensionHeader}
+      rows={rows}
+      emptyNote={emptyNote}
+    />
+  );
 
   return (
     <div className="w-full h-full flex flex-col min-h-0">

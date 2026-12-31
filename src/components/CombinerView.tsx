@@ -689,7 +689,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   wrapupMappedCount = 0,
   onOpenWrapupMapping,
   combinerWrapupMap = {},
-  wrapupColumnName = 'Wrap-up Description',
+  wrapupColumnName = 'Disposition',
   wrapupTotalRows = 0,
   wrapupItems = [],
   isLoadingWrapups = false,

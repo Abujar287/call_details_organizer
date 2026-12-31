@@ -547,7 +547,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
             <div className="flex-1 overflow-y-auto min-h-0 bg-white">
               {filteredItems.length === 0 ? (
                 <div className="py-12 text-center text-xs text-[#64748b]">
-                  No Wrap-up Description values match your filter.
+                  No Disposition values match your filter.
                 </div>
               ) : (
                 <table className="w-auto border-collapse text-left text-xs">

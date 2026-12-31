@@ -67,6 +67,7 @@ import {
   isNullLikeWrapup,
   isValidMsisdn,
   normalizeHeaderKey,
+  registerUnifiedHeaderKey,
   parseDateTimeTimestampMs,
   parseHourValue,
   prepareExcelColumns,
@@ -2246,11 +2247,7 @@ async function buildUnifiedSchema(files: CombinerFileInput[]): Promise<{
   const unifiedHeaders = canonicalizeUnifiedHeaders(rawCollected);
   const unifiedKeyMap = new Map<string, number>();
   for (let i = 0; i < unifiedHeaders.length; i++) {
-    const h = unifiedHeaders[i];
-    const k = normKey(h) || h.toLowerCase();
-    if (!unifiedKeyMap.has(k)) {
-      unifiedKeyMap.set(k, i);
-    }
+    registerUnifiedHeaderKey(unifiedKeyMap, unifiedHeaders[i], i);
   }
 
   let alignedFirstSamples = firstSamples;
@@ -4285,14 +4282,14 @@ async function getUniqueWrapupsSingle(columns: ColumnConfig[], overrides?: RowOv
     self.postMessage({
       type: 'UNIQUE_WRAPUPS_READY',
       scope: 'organizer',
-      columnName: 'Wrap-up Description',
+      columnName: 'Disposition',
       totalRows: 0,
       items: [],
     });
     return;
   }
 
-  const colName = columns.find((c) => c.index === wrapIdx)?.name || 'Wrap-up Description';
+  const colName = columns.find((c) => c.index === wrapIdx)?.name || 'Disposition';
   const counts = new Map<string, number>();
   let totalRows = 0;
   const MAX_KEYS = 10_000;
@@ -4509,7 +4506,7 @@ async function getCombinedUniqueWrapups(
     self.postMessage({
       type: 'UNIQUE_WRAPUPS_READY',
       scope: 'combiner',
-      columnName: 'Wrap-up Description',
+      columnName: 'Disposition',
       totalRows: 0,
       items: [],
     });
@@ -4519,11 +4516,14 @@ async function getCombinedUniqueWrapups(
   const { unifiedHeaders, unifiedKeyMap } = await buildUnifiedSchema(files);
   let unifiedWrapIdx = -1;
   let unifiedTalkIdx = -1;
-  let wrapColName = 'Wrap-up Description';
+  let wrapColName = 'Disposition';
 
   for (let i = 0; i < unifiedHeaders.length; i++) {
     const k = normKey(unifiedHeaders[i]);
-    if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+    if (
+      unifiedWrapIdx === -1 &&
+      (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup' || k === 'disposition')
+    ) {
       unifiedWrapIdx = i;
       wrapColName = unifiedHeaders[i];
     } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
@@ -5485,8 +5485,7 @@ async function getCombinerPreviewPage(params: {
     const unifiedHeaders = canonicalizeUnifiedHeaders(rawCollected);
     const unifiedKeyMap = new Map<string, number>();
     unifiedHeaders.forEach((h, idx) => {
-      const k = normKey(h) || h.toLowerCase();
-      if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, idx);
+      registerUnifiedHeaderKey(unifiedKeyMap, h, idx);
     });
 
     const rawFirstSamples = metas[0]?.sampleRows ?? [];
@@ -9015,7 +9014,7 @@ async function accumulateCustomerMappingSingleFile(params: {
         dateCol = i;
       } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
         hourCol = i;
-      } else if (statusCol === -1 && (k === 'status' || k === 'callstatus' || k === 'disposition')) {
+      } else if (statusCol === -1 && (k === 'status' || k === 'callstatus')) {
         statusCol = i;
       } else if (talkMapCol === -1 && (k === 'talktimemapping' || k === 'talktimemap')) {
         talkMapCol = i;
@@ -9023,7 +9022,7 @@ async function accumulateCustomerMappingSingleFile(params: {
         periodCol = i;
       } else if (
         wrapCol === -1 &&
-        (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')
+        (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup' || k === 'disposition')
       ) {
         wrapCol = i;
       } else if (
@@ -11825,7 +11824,7 @@ async function exportCustomerMapping(
   const intStyle = writer.registerStyle('0');
   const dec2Style = writer.registerStyle('0.00');
   const pctStyle = writer.registerStyle('0.00%');
-  const dateStyle = writer.registerStyle('yyyy-mm-dd');
+  const dateStyle = writer.registerStyle('dd-mmm-yyyy');
   const durationStyle = writer.registerStyle('[h]:mm:ss');
   const colWidths = exportHeaders.map((h) => estimateHeaderColWidth(h));
   let sheetIdx = 1;
@@ -12264,7 +12263,10 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
   let unifiedTalkIdx = -1;
   for (let i = 0; i < unifiedHeaders.length; i++) {
     const k = normKey(unifiedHeaders[i]);
-    if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+    if (
+      unifiedWrapIdx === -1 &&
+      (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup' || k === 'disposition')
+    ) {
       unifiedWrapIdx = i;
     } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
       unifiedTalkIdx = i;
@@ -12744,7 +12746,10 @@ async function computeWrapupDispositionCounts(params: {
     let unifiedMsisdnIdx = -1;
     for (let i = 0; i < plan.unifiedHeaders.length; i++) {
       const k = normKey(plan.unifiedHeaders[i]);
-      if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+      if (
+        unifiedWrapIdx === -1 &&
+        (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup' || k === 'disposition')
+      ) {
         unifiedWrapIdx = i;
       } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
         unifiedTalkIdx = i;
@@ -13101,7 +13106,7 @@ async function buildAllOutputDataWorkbook(): Promise<Blob> {
 
   // Sheet 2: disposition_wise
   const dispWiseRows = cached.dispositionWise;
-  writer.beginSheet('disposition_wise', ['Wrap-up (Unique)', 'Count'], [40, 16]);
+  writer.beginSheet('disposition_wise', ['Disposition', 'Count'], [40, 16]);
   for (let i = 0; i < dispWiseRows.length; i++) {
     const [label, count] = dispWiseRows[i];
     const r = writer.getNextRowNum();
@@ -13114,7 +13119,7 @@ async function buildAllOutputDataWorkbook(): Promise<Blob> {
 
   // Sheet 3: unique_disposition
   const uniqueDispRows = cached.uniqueDisposition;
-  writer.beginSheet('unique_disposition', ['Wrap-up (Unique)'], [42]);
+  writer.beginSheet('unique_disposition', ['Disposition'], [42]);
   for (let i = 0; i < uniqueDispRows.length; i++) {
     const label = uniqueDispRows[i];
     const r = writer.getNextRowNum();
@@ -13474,7 +13479,7 @@ async function exportAllFilesItem(params: {
       overrides,
       wrapupMap,
       key,
-      phasePrefix: 'Aggregating Wrap-Up Descriptions',
+      phasePrefix: 'Aggregating Dispositions',
     });
 
     if (key === 'dispositionWise') {
@@ -13482,7 +13487,7 @@ async function exportAllFilesItem(params: {
         key,
         format,
         fileBaseName: 'Disposition_Wise',
-        headers: ['Wrap-up (Unique)', 'Count'],
+        headers: ['Disposition', 'Count'],
         colWidths: [40, 16],
         sheetName: 'Disposition Wise',
         totalEstimate: sorted.length,
@@ -13507,7 +13512,7 @@ async function exportAllFilesItem(params: {
         key,
         format,
         fileBaseName: 'Unique_Disposition',
-        headers: ['Wrap-up (Unique)'],
+        headers: ['Disposition'],
         colWidths: [42],
         sheetName: 'Unique Disposition',
         totalEstimate: sorted.length,
@@ -13953,13 +13958,13 @@ async function previewAllFilesItem(params: {
         },
         {
           sheetName: 'disposition_wise',
-          headers: ['Wrap-up (Unique)', 'Count'],
+          headers: ['Disposition', 'Count'],
           rows: dispWiseSlice.map(([label, count]) => [label, count.toLocaleString()]),
           totalRows: dispWise.length,
         },
         {
           sheetName: 'unique_disposition',
-          headers: ['Wrap-up (Unique)'],
+          headers: ['Disposition'],
           rows: uniqueDispSlice.map((label) => [label]),
           totalRows: uniqueDisp.length,
         },
@@ -14008,7 +14013,7 @@ async function previewAllFilesItem(params: {
       overrides,
       wrapupMap,
       key,
-      phasePrefix: 'Loading Wrap-Up Description preview',
+      phasePrefix: 'Loading Disposition preview',
     });
     const { safePage, start, end, truncated } = getSliceRange(sorted.length);
     const slice = sorted.slice(start, end);
@@ -14019,7 +14024,7 @@ async function previewAllFilesItem(params: {
         key,
         title: 'Disposition Wise',
         fileBaseName: 'Disposition_Wise',
-        headers: ['Wrap-up (Unique)', 'Count'],
+        headers: ['Disposition', 'Count'],
         rows: slice.map(([label, count]) => [label, count.toLocaleString()]),
         totalRows: sorted.length,
         page: safePage,
@@ -14032,7 +14037,7 @@ async function previewAllFilesItem(params: {
         key,
         title: 'Unique Disposition',
         fileBaseName: 'Unique_Disposition',
-        headers: ['Wrap-up (Unique)'],
+        headers: ['Disposition'],
         rows: slice.map(([label]) => [label]),
         totalRows: sorted.length,
         page: safePage,
@@ -14772,8 +14777,7 @@ self.onmessage = async (e: MessageEvent) => {
         try {
           const unifiedKeyMap = new Map<string, number>();
           unifiedHeaders.forEach((h, i) => {
-            const k = normKey(h) || h.toLowerCase();
-            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+            registerUnifiedHeaderKey(unifiedKeyMap, h, i);
           });
 
           const buckets = createMutableCustomerBuckets(32_768);
@@ -14932,8 +14936,7 @@ self.onmessage = async (e: MessageEvent) => {
         try {
           const unifiedKeyMap = new Map<string, number>();
           (unifiedHeaders as string[]).forEach((h, i) => {
-            const k = normKey(h) || h.toLowerCase();
-            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+            registerUnifiedHeaderKey(unifiedKeyMap, h, i);
           });
 
           const res = await scanErrorsForSingleFile({
@@ -15000,8 +15003,7 @@ self.onmessage = async (e: MessageEvent) => {
         try {
           const unifiedKeyMap = new Map<string, number>();
           (unifiedHeaders as string[]).forEach((h, i) => {
-            const k = normKey(h) || h.toLowerCase();
-            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+            registerUnifiedHeaderKey(unifiedKeyMap, h, i);
           });
 
           const res = await fixErrorsForSingleFile({
@@ -15065,8 +15067,7 @@ self.onmessage = async (e: MessageEvent) => {
         try {
           const unifiedKeyMap = new Map<string, number>();
           (unifiedHeaders as string[]).forEach((h, i) => {
-            const k = normKey(h) || h.toLowerCase();
-            if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+            registerUnifiedHeaderKey(unifiedKeyMap, h, i);
           });
 
           const res = await scanWrapupsForSingleFile({
@@ -15150,8 +15151,7 @@ self.onmessage = async (e: MessageEvent) => {
           const unifiedKeyMap = new Map<string, number>();
           if (!hasOverrideColumns) {
             unifiedHeaders.forEach((h, i) => {
-              const k = normKey(h) || h.toLowerCase();
-              if (!unifiedKeyMap.has(k)) unifiedKeyMap.set(k, i);
+              registerUnifiedHeaderKey(unifiedKeyMap, h, i);
             });
           }
 

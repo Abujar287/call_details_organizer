@@ -243,6 +243,7 @@ const EXACT_COLUMN_PRESETS: Record<string, ColumnPreset> = {
   agentname: { type: 'string' },
   talktimeinsec: { type: 'integer' },
   wrapupdescription: { type: 'string' },
+  disposition: { type: 'string' },
   talktimemapping: { type: 'talktime_mapping' },
   timeperiod: { type: 'time_period' },
   talktimehis: { type: 'duration', durationFormat: 'HH:mm:ss' },
@@ -768,7 +769,10 @@ export function buildTimeRuleContext(
       talktimeHisCol = col;
     } else if (!statusCol && key === 'status') {
       statusCol = col;
-    } else if (!wrapupCol && (key === 'wrapupdescription' || key === 'wrapupdesc' || key === 'wrapup')) {
+    } else if (
+      !wrapupCol &&
+      (key === 'wrapupdescription' || key === 'wrapupdesc' || key === 'wrapup' || key === 'disposition')
+    ) {
       wrapupCol = col;
     } else if (!periodCol && (key === 'timeperiod' || col.type === 'time_period')) {
       periodCol = col;
@@ -2833,6 +2837,7 @@ const DEFAULT_ORGANIZER_ALIASES: Record<string, string[]> = {
   campaignid: ['campaign'],
   agentid: ['agentcode'],
   talktimeinsec: ['talktimesec', 'talktimeseconds', 'talktime'],
+  disposition: ['wrapupdescription', 'wrapupdesc', 'wrapup'],
   wrapupdescription: ['wrapupdesc', 'wrapup', 'disposition'],
   talktimehis: ['talktimehms', 'duration'],
 };
@@ -2943,7 +2948,7 @@ export const STANDARD_ORGANIZED_SCHEMA: readonly StandardSchemaField[] = [
   { name: 'Agent Id', key: 'agentid', expectedTypeLabel: 'int', kind: 'int' },
   { name: 'Agent Name', key: 'agentname', expectedTypeLabel: 'str', kind: 'str' },
   { name: 'Talktime_In_Sec', key: 'talktimeinsec', expectedTypeLabel: 'int', kind: 'int' },
-  { name: 'Wrap-up Description', key: 'wrapupdescription', expectedTypeLabel: 'str', kind: 'str' },
+  { name: 'Disposition', key: 'disposition', expectedTypeLabel: 'str', kind: 'str' },
   { name: 'talktime_mapping', key: 'talktimemapping', expectedTypeLabel: 'str', kind: 'str' },
   { name: 'Time_Period', key: 'timeperiod', expectedTypeLabel: 'str', kind: 'str' },
   { name: 'Talk Time (H:i:s)', key: 'talktimehis', expectedTypeLabel: 'duration', kind: 'duration' },
@@ -2952,6 +2957,34 @@ export const STANDARD_ORGANIZED_SCHEMA: readonly StandardSchemaField[] = [
 ];
 
 const STANDARD_SCHEMA_KEYS = new Set(STANDARD_ORGANIZED_SCHEMA.map((f) => f.key));
+
+/** Returns true if a normalized header key represents the Wrap-Up / Disposition column. */
+export function isWrapupOrDispositionKey(key: string): boolean {
+  return (
+    key === 'wrapupdescription' ||
+    key === 'wrapupdesc' ||
+    key === 'wrapup' ||
+    key === 'disposition'
+  );
+}
+
+/**
+ * Registers a header key inside a unifiedKeyMap, aliasing legacy Wrap-up Description
+ * header keys to the canonical Disposition column index (and vice-versa).
+ */
+export function registerUnifiedHeaderKey(
+  map: Map<string, number>,
+  rawHeader: string,
+  index: number
+): void {
+  const k = normalizeHeaderKey(rawHeader) || rawHeader.toLowerCase();
+  if (!map.has(k)) map.set(k, index);
+  if (isWrapupOrDispositionKey(k)) {
+    for (const alias of ['disposition', 'wrapupdescription', 'wrapupdesc', 'wrapup']) {
+      if (!map.has(alias)) map.set(alias, index);
+    }
+  }
+}
 
 /**
  * Enforces canonical 15-column order and exact header naming whenever the combined
@@ -2965,10 +2998,11 @@ export function canonicalizeUnifiedHeaders(rawHeaders: string[]): string[] {
 
   for (let i = 0; i < rawHeaders.length; i++) {
     const h = rawHeaders[i];
-    const k = normalizeHeaderKey(h) || h.toLowerCase();
+    const rawK = normalizeHeaderKey(h) || h.toLowerCase();
+    const k = isWrapupOrDispositionKey(rawK) ? 'disposition' : rawK;
     if (!seenKeys.has(k)) {
       seenKeys.add(k);
-      deduped.push(h);
+      deduped.push(k === 'disposition' ? 'Disposition' : h);
       if (STANDARD_SCHEMA_KEYS.has(k)) standardMatches++;
     }
   }
@@ -2982,7 +3016,8 @@ export function canonicalizeUnifiedHeaders(rawHeaders: string[]): string[] {
   const ordered = STANDARD_ORGANIZED_SCHEMA.map((f) => f.name);
   for (let i = 0; i < deduped.length; i++) {
     const h = deduped[i];
-    const k = normalizeHeaderKey(h) || h.toLowerCase();
+    const rawK = normalizeHeaderKey(h) || h.toLowerCase();
+    const k = isWrapupOrDispositionKey(rawK) ? 'disposition' : rawK;
     if (!STANDARD_SCHEMA_KEYS.has(k)) {
       ordered.push(h);
     }
