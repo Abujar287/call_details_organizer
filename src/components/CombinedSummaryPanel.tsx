@@ -702,25 +702,66 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             </div>
           ) : (
             <div className="w-full space-y-5">
-              {/* Lower Overview Row: Total Files, Error, Duplicate, Regular, External, Internal */}
-              <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-3 lg:grid-cols-6">
-                {row1.map((card) => renderRowCard(card, 'slate', true))}
-              </div>
+              {/* Left-aligned stacked top summary metrics + Telesales Lead Performance Summary */}
+              <div className="flex flex-wrap items-start justify-start gap-5">
+                <section className="w-fit max-w-full min-w-[260px] rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+                  <div className="px-3.5 py-2 bg-[#f1f5f9] border-b border-[#cbd5e1] text-[11px] font-bold uppercase tracking-wide text-[#334155]">
+                    Summary Overview
+                  </div>
+                  <div className="divide-y divide-[#e2e8f0]">
+                    {[...row1, ...topKpiBar].map((card) => {
+                      const tone = card.tone ?? 'slate';
+                      const rowBg =
+                        tone === 'answerBlue'
+                          ? 'bg-[#eff6ff]'
+                          : tone === 'conversionPurple'
+                            ? 'bg-[#f5f3ff]'
+                            : tone === 'deepRed'
+                              ? 'bg-[#fef2f2]'
+                              : tone === 'forest'
+                                ? 'bg-[#ecfdf5]/70'
+                                : 'bg-white';
+                      const labelClass =
+                        tone === 'answerBlue'
+                          ? 'text-[#1e40af]'
+                          : tone === 'conversionPurple'
+                            ? 'text-[#5b21b6]'
+                            : tone === 'deepRed'
+                              ? 'text-[#991b1b]'
+                              : tone === 'forest'
+                                ? 'text-[#065f46]'
+                                : 'text-[#475569]';
+                      const valClass =
+                        card.valueColor ??
+                        (tone === 'answerBlue'
+                          ? 'text-[#1d4ed8]'
+                          : tone === 'conversionPurple'
+                            ? 'text-[#7c3aed]'
+                            : tone === 'deepRed'
+                              ? 'text-[#dc2626]'
+                              : tone === 'forest'
+                                ? 'text-[#064e3b]'
+                                : 'text-[#0f172a]');
+                      return (
+                        <div
+                          key={card.label}
+                          className={`flex items-center justify-between gap-6 px-3.5 py-1.5 ${rowBg}`}
+                        >
+                          <span className={`text-[11.5px] font-semibold whitespace-nowrap ${labelClass}`}>
+                            {card.label}
+                          </span>
+                          <span className={`font-numeric tabular-nums text-[12px] font-bold whitespace-nowrap ${valClass}`}>
+                            {card.value}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
 
-              {/* Single-Row Top KPI Bar */}
-              <div
-                className={`grid gap-2.5 ${
-                  hideConversionSummary
-                    ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-7'
-                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-9'
-                }`}
-              >
-                {topKpiBar.map((card) => renderRowCard(card, 'forest', true))}
-              </div>
-
-              {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
-              {customerMappingStats && (
-                <div className="inline-flex flex-col w-fit max-w-full space-y-1.5">
+                {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
+                {customerMappingStats && (
+                  <div className="inline-flex flex-col w-fit max-w-full space-y-1.5">
                   <div className="flex items-center justify-end">
                     <button
                       type="button"
@@ -818,7 +859,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                     </table>
                   </section>
                 </div>
-              )}
+                )}
+              </div>
 
               {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
               {(() => {

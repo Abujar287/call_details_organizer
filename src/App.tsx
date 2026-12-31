@@ -495,18 +495,22 @@ export default function App() {
     }
     return {};
   });
-  useEffect(() => {
-    if (hasSavedWrapupRef.current) return;
-    let active = true;
-    void import('./utils/defaultWrapupMapping').then((mod) => {
-      if (!active || userEditedWrapupRef.current) return;
-      setWrapupMapState((prev) =>
-        Object.keys(prev).length === 0 ? { ...mod.DEFAULT_WRAPUP_MAPPING } : prev
-      );
-    });
-    return () => {
-      active = false;
-    };
+  const defaultWrapupLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const ensureDefaultWrapupMappingLoaded = useCallback(() => {
+    if (hasSavedWrapupRef.current || userEditedWrapupRef.current) return Promise.resolve();
+    if (!defaultWrapupLoadPromiseRef.current) {
+      defaultWrapupLoadPromiseRef.current = import('./utils/defaultWrapupMapping')
+        .then((mod) => {
+          if (userEditedWrapupRef.current) return;
+          setWrapupMapState((prev) =>
+            Object.keys(prev).length === 0 ? { ...mod.DEFAULT_WRAPUP_MAPPING } : prev
+          );
+        })
+        .catch(() => {
+          defaultWrapupLoadPromiseRef.current = null;
+        });
+    }
+    return defaultWrapupLoadPromiseRef.current;
   }, []);
   const setSharedWrapupMap = useCallback((nextMap: WrapupMapping) => {
     userEditedWrapupRef.current = true;
@@ -598,6 +602,7 @@ export default function App() {
 
   // Create dedicated Web Worker lazily on first use (or when a saved reference file exists)
   const ensureWorker = useCallback((): Worker => {
+    void ensureDefaultWrapupMappingLoaded();
     if (workerRef.current) return workerRef.current;
 
     const worker = new Worker(new URL('./workers/dataWorker.ts', import.meta.url), {
@@ -1746,14 +1751,14 @@ export default function App() {
     };
     const warmup = () => {
       prefetchOrganizerChunks();
-      prefetchCombinerChunks();
+      void ensureDefaultWrapupMappingLoaded();
     };
     let idleId: number | undefined;
     let timerId: number | undefined;
     if (typeof idleWin.requestIdleCallback === 'function') {
-      idleId = idleWin.requestIdleCallback(warmup, { timeout: 1500 });
+      idleId = idleWin.requestIdleCallback(warmup, { timeout: 2000 });
     } else {
-      timerId = window.setTimeout(warmup, 250);
+      timerId = window.setTimeout(warmup, 600);
     }
     return () => {
       if (idleId !== undefined && typeof idleWin.cancelIdleCallback === 'function') {
@@ -3470,20 +3475,23 @@ export default function App() {
             }),
           onComplete: (res) => {
             const fixElapsed = Math.max(0, performance.now() - errorScanStartRef.current);
-            setCombinerOverrides((prev) => {
-              if (res.overridesByFile.length === 0) return prev;
-              const next: RowOverrideMap = { ...prev };
+            const nextOverrides: RowOverrideMap =
+              res.overridesByFile.length === 0
+                ? combinerOverridesRef.current
+                : { ...combinerOverridesRef.current };
+            if (res.overridesByFile.length > 0) {
               for (const fEntry of res.overridesByFile) {
                 for (const [rowIdx, colIdx, val] of fEntry.patches) {
                   const key = `${fEntry.fileId}:${rowIdx}`;
-                  next[key] = {
-                    ...(next[key] ?? {}),
+                  nextOverrides[key] = {
+                    ...(nextOverrides[key] ?? {}),
                     [colIdx]: val,
                   };
                 }
               }
-              return next;
-            });
+            }
+            combinerOverridesRef.current = nextOverrides;
+            setCombinerOverrides(nextOverrides);
             setCombinerOverridesVersion((v) => v + 1);
             const resetFix: CombinedAutoFixOptions = {
               fixDateFromUniversal: false,
@@ -3493,7 +3501,17 @@ export default function App() {
             combinerAutoFixRef.current = resetFix;
             setCombinerAutoFix(resetFix);
             setCustomerMappingStale(true);
+            setCombinerColUniqueValues({});
             workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+            if (combinerFilesRef.current.length > 0 && workerRef.current) {
+              workerRef.current.postMessage({
+                type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+                files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+                applyRules: combinerApplyRulesRef.current,
+                overrides: nextOverrides,
+                wrapupMap: combinerWrapupMapRef.current,
+              });
+            }
 
             if (initialCombinerErrorCountRef.current === null) {
               const snapshot = res.totalErrors + (res.summary?.fixedCellsCount ?? 0);
@@ -3553,15 +3571,27 @@ export default function App() {
     (rowKey: string, colIndex: number, value: string) => {
       setCustomerMappingStale(true);
       setLastFixSummary(null);
-      setCombinerOverrides((prev) => ({
-        ...prev,
+      setCombinerColUniqueValues({});
+      const nextOverrides: RowOverrideMap = {
+        ...combinerOverridesRef.current,
         [rowKey]: {
-          ...(prev[rowKey] ?? {}),
+          ...(combinerOverridesRef.current[rowKey] ?? {}),
           [colIndex]: value,
         },
-      }));
+      };
+      combinerOverridesRef.current = nextOverrides;
+      setCombinerOverrides(nextOverrides);
       setCombinerOverridesVersion((v) => v + 1);
       workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+      if (combinerFilesRef.current.length > 0 && workerRef.current) {
+        workerRef.current.postMessage({
+          type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+          files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+          applyRules: combinerApplyRulesRef.current,
+          overrides: nextOverrides,
+          wrapupMap: combinerWrapupMapRef.current,
+        });
+      }
     },
     []
   );
@@ -3570,18 +3600,27 @@ export default function App() {
     (updates: { rowKey: string; colIndex: number; value: string }[]) => {
       setCustomerMappingStale(true);
       setLastFixSummary(null);
-      setCombinerOverrides((prev) => {
-        const next: RowOverrideMap = { ...prev };
-        for (const u of updates) {
-          next[u.rowKey] = {
-            ...(next[u.rowKey] ?? {}),
-            [u.colIndex]: u.value,
-          };
-        }
-        return next;
-      });
+      setCombinerColUniqueValues({});
+      const nextOverrides: RowOverrideMap = { ...combinerOverridesRef.current };
+      for (const u of updates) {
+        nextOverrides[u.rowKey] = {
+          ...(nextOverrides[u.rowKey] ?? {}),
+          [u.colIndex]: u.value,
+        };
+      }
+      combinerOverridesRef.current = nextOverrides;
+      setCombinerOverrides(nextOverrides);
       setCombinerOverridesVersion((v) => v + 1);
       workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+      if (combinerFilesRef.current.length > 0 && workerRef.current) {
+        workerRef.current.postMessage({
+          type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+          files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+          applyRules: combinerApplyRulesRef.current,
+          overrides: nextOverrides,
+          wrapupMap: combinerWrapupMapRef.current,
+        });
+      }
       showToast(`Fixed ${updates.length} cell${updates.length === 1 ? '' : 's'}`);
     },
     [showToast]
@@ -3590,9 +3629,20 @@ export default function App() {
   const handleClearCombinerOverrides = useCallback(() => {
     setCustomerMappingStale(true);
     setLastFixSummary(null);
+    setCombinerColUniqueValues({});
+    combinerOverridesRef.current = {};
     setCombinerOverrides({});
     setCombinerOverridesVersion((v) => v + 1);
     workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+    if (combinerFilesRef.current.length > 0 && workerRef.current) {
+      workerRef.current.postMessage({
+        type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+        files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+        applyRules: combinerApplyRulesRef.current,
+        overrides: {},
+        wrapupMap: combinerWrapupMapRef.current,
+      });
+    }
     showToast('Edits reset');
   }, [showToast]);
 
@@ -4250,6 +4300,17 @@ export default function App() {
           });
           combineAllPreviewRangeRef.current = null;
           if (token !== combineAllTokenRef.current) return;
+        }
+
+        // Eagerly precompute All Export Files counts & caches after both mapping & preview plan exist
+        if (combinerFiles.length > 0 && token === combineAllTokenRef.current) {
+          worker.postMessage({
+            type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+            files: combinerFiles.map((it) => ({ id: it.id, file: it.file })),
+            applyRules: combinerApplyRules,
+            overrides: combinerOverrides,
+            wrapupMap: combinerWrapupMap,
+          });
         }
 
         setCombineAllProgress({

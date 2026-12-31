@@ -68,6 +68,10 @@ export default defineConfig(({ command }) => {
                 name: 'vendor-papaparse',
                 test: /node_modules[\\/]papaparse[\\/]/,
               },
+              {
+                name: 'date-only',
+                test: /src[\\/]utils[\\/]dateOnly\.ts$/,
+              },
             ],
           },
         },

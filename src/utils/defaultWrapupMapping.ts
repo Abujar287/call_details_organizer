@@ -1,4 +1,4 @@
-import type { WrapupMapping } from '../types/schema';
+import type { UniqueWrapupItem, WrapupMapping } from '../types/schema';
 
 /**
  * Standardized Wrap-up Description mapping loaded from user-provided wrapup_mapping CSV.
@@ -645,3 +645,85 @@ export function saveWrapupMapping(map: WrapupMapping): void {
     // Ignore storage quota errors
   }
 }
+
+function toTitleCaseClean(input: string): string {
+  return input
+    .trim()
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .map((word) => {
+      if (!word) return word;
+      if (word.includes('-')) {
+        return word
+          .split('-')
+          .map((part) => (part ? part[0].toUpperCase() + part.slice(1).toLowerCase() : part))
+          .join('-');
+      }
+      return word[0].toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(' ');
+}
+
+/**
+ * Automatically builds a Wrap-up Description standardization mapping from unique values.
+ * Groups case/spacing/hyphen variants together and picks the cleanest canonical label.
+ */
+export function buildAutoWrapupMapping(items: UniqueWrapupItem[]): WrapupMapping {
+  const nextMap: WrapupMapping = {};
+  const groups = new Map<string, UniqueWrapupItem[]>();
+
+  for (const item of items) {
+    if (!item.value) continue;
+    const defaultTarget = getDefaultWrapupTarget(item.value);
+    if (defaultTarget !== undefined) {
+      if (defaultTarget !== item.value) {
+        nextMap[item.value] = defaultTarget;
+      }
+      continue;
+    }
+    if (item.value === 'Wrap-up Missing') continue;
+    const key = item.value
+      .trim()
+      .replace(/[\s_-]+/g, ' ')
+      .toLowerCase();
+    if (!key) continue;
+    const list = groups.get(key);
+    if (list) list.push(item);
+    else groups.set(key, [item]);
+  }
+
+  groups.forEach((variants) => {
+    // Pick best representative label: prefer mixed/Title Case without extra spaces, then highest count
+    let best = variants[0];
+    let bestScore = -1;
+    for (const v of variants) {
+      const clean = v.value.trim().replace(/\s+/g, ' ');
+      const hasUpper = /[A-Z]/.test(clean);
+      const hasLower = /[a-z]/.test(clean);
+      const isMixedCase = hasUpper && hasLower;
+      const hasCleanSpacing = v.value === clean;
+      const score =
+        (isMixedCase ? 1_000_000 : 0) +
+        (hasCleanSpacing ? 100_000 : 0) +
+        v.count;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+
+    const cleanBest = best.value.trim().replace(/\s+/g, ' ');
+    const isAllUpperOrLower =
+      cleanBest === cleanBest.toUpperCase() || cleanBest === cleanBest.toLowerCase();
+    const canonical = isAllUpperOrLower ? toTitleCaseClean(cleanBest) : cleanBest;
+
+    for (const v of variants) {
+      if (v.value !== canonical) {
+        nextMap[v.value] = canonical;
+      }
+    }
+  });
+
+  return nextMap;
+}
+

@@ -104,7 +104,7 @@ import {
 } from '../utils/customerMappingConstants';
 import {
   extractDateOnly,
-} from '../utils/typeEngine';
+} from '../utils/dateOnly';
 import {
   formatBytes,
   formatDuration,
@@ -2677,10 +2677,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             )}
           </div>
         ) : subTab === 'mapping' ? (
-          /* MAPPING TAB — Compact Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
-          <div className="w-full h-full bg-[#f8fafc] p-2.5 overflow-auto lg:overflow-hidden">
-            <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-2.5 min-h-0">
-              <div className="min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
+          /* MAPPING TAB — Content-Fit 2-Panel Layout (no wasted right-side space) */
+          <div className="w-full h-full bg-[#f8fafc] p-2.5 overflow-auto">
+            <div className="inline-flex flex-wrap items-stretch justify-start gap-3 max-w-full min-h-0 xl:h-full">
+              <div className="w-fit max-w-full min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
                 <Suspense fallback={CombinerPanelFallback}>
                   <WrapupMappingPanel
                     inline
@@ -2696,7 +2696,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   />
                 </Suspense>
               </div>
-              <div className="min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
+              <div className="w-fit max-w-full min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
                 <Suspense fallback={CombinerPanelFallback}>
                   <LeadStatusMappingPanel
                     inline
@@ -2981,11 +2981,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
                 <span className="font-mono tabular-nums text-[#64748b] whitespace-nowrap">
                   {activePreviewData.totalFiltered === 0
-                    ? '0 rows'
+                    ? activePreviewData.totalRows > 0
+                      ? `0 of ${activePreviewData.totalRows.toLocaleString()} rows`
+                      : '0 rows'
                     : `Showing ${((previewPage - 1) * previewPageSize + 1).toLocaleString()}–${Math.min(
                         previewPage * previewPageSize,
                         activePreviewData.totalFiltered
-                      ).toLocaleString()} of ${activePreviewData.totalFiltered.toLocaleString()}`}
+                      ).toLocaleString()} of ${activePreviewData.totalFiltered.toLocaleString()}${
+                        activePreviewData.totalFiltered !== activePreviewData.totalRows
+                          ? ` (filtered from ${activePreviewData.totalRows.toLocaleString()})`
+                          : ''
+                      }`}
                 </span>
 
                 <select

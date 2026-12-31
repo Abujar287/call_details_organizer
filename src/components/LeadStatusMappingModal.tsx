@@ -216,7 +216,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
     <div
       className={
         inline
-          ? 'w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
+          ? 'w-fit max-w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
           : 'w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden'
       }
       onClick={inline ? undefined : (e) => e.stopPropagation()}

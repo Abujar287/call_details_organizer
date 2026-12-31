@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import Papa from 'papaparse';
+import type PapaTypes from 'papaparse';
 import type * as XLSXTypes from 'xlsx';
 import {
   CUSTOMER_MAPPING_HEADERS,
@@ -95,6 +95,21 @@ async function ensureXlsx(): Promise<typeof XLSXTypes> {
     });
   }
   return xlsxLoadPromise;
+}
+
+let Papa!: typeof PapaTypes;
+let papaLoadPromise: Promise<typeof PapaTypes> | null = null;
+
+async function ensurePapa(): Promise<typeof PapaTypes> {
+  if (Papa) return Papa;
+  if (!papaLoadPromise) {
+    papaLoadPromise = import('papaparse').then((m) => {
+      const mod = m as unknown as { parse?: typeof PapaTypes.parse; default?: typeof PapaTypes };
+      Papa = typeof mod.parse === 'function' ? (m as unknown as typeof PapaTypes) : (mod.default ?? (m as unknown as typeof PapaTypes));
+      return Papa;
+    });
+  }
+  return papaLoadPromise;
 }
 
 function getDenseRows(sheet: XLSXTypes.WorkSheet | undefined): (XLSXTypes.CellObject | undefined)[][] {
@@ -995,6 +1010,7 @@ async function indexCsvInBackground(file: File, startByte: number, sessionId: nu
 }
 
 async function parseCsvInstant(file: File) {
+  await ensurePapa();
   sourceMode = 'csv';
   csvFile = file;
   excelWorkbook = null;
@@ -1781,6 +1797,7 @@ function normKey(name: string): string {
 async function readFileHeaderFast(file: File): Promise<{ headers: string[]; delimiter: string; headerEndByte: number; sampleRows: string[][] }> {
   const isCsv = file.name.toLowerCase().endsWith('.csv');
   if (isCsv) {
+    await ensurePapa();
     const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
     const buf = await file.slice(0, headSize).arrayBuffer();
     const bytes = new Uint8Array(buf);
@@ -1844,6 +1861,7 @@ async function inspectSingleFileWithProgress(
   const isCsv = file.name.toLowerCase().endsWith('.csv');
 
   if (isCsv) {
+    await ensurePapa();
     self.postMessage({ type: 'FILE_INSPECT_PROGRESS', id, status: 'reading', progress: 5 });
     const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
     const buf = await file.slice(0, headSize).arrayBuffer();
@@ -2171,6 +2189,7 @@ async function getCombinerCsvMetaFast(
       sampleRows: cached.sampleRows,
     };
   }
+  await ensurePapa();
   const headSize = Math.min(file.size, CSV_INITIAL_SAMPLE_BYTES);
   const headBuf = await file.slice(0, headSize).arrayBuffer();
   const headBytes = new Uint8Array(headBuf);
@@ -11082,6 +11101,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
   const refExcelSheets: ReferencePreviewExcelSheet[] = [];
 
   if (isCsv) {
+    await ensurePapa();
     // True chunked byte-slice streaming CSV loader: safe for 1GB+ files with low RAM
     const headProbeBuf = await file.slice(0, Math.min(file.size, 65_536)).arrayBuffer();
     refHeaderEndByte = findHeaderEndAndBom(new Uint8Array(headProbeBuf)).headerEndByte;

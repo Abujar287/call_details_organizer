@@ -13,12 +13,10 @@ import {
 } from 'lucide-react';
 import { ParseProgress, UniqueWrapupItem, WrapupMapping } from '../types/schema';
 import {
+  buildAutoWrapupMapping,
   DEFAULT_WRAPUP_CANONICAL_RULES,
   DEFAULT_WRAPUP_MAPPING,
 } from '../utils/defaultWrapupMapping';
-import { FastXlsxWriter } from '../utils/fastXlsx';
-import { triggerBlobDownload } from '../utils/saveFile';
-import { buildAutoWrapupMapping } from '../utils/typeEngine';
 import { formatProgressPct } from '../utils/formatters';
 
 export interface WrapupMappingPanelProps {
@@ -251,7 +249,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
 
   const canExport = effectiveItems.length > 0 && !isLoading && !isExporting;
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
     const rows = buildExportRows();
     if (rows.length === 0) return;
     setExportMenuOpen(false);
@@ -266,6 +264,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
     const blob = new Blob(['\uFEFF', lines.join('\r\n')], {
       type: 'text/csv;charset=utf-8;',
     });
+    const { triggerBlobDownload } = await import('../utils/saveFile');
     triggerBlobDownload(blob, 'wrapup_mapping.csv');
   };
 
@@ -275,6 +274,10 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
     setExportMenuOpen(false);
     setIsExporting(true);
     try {
+      const [{ FastXlsxWriter }, { triggerBlobDownload }] = await Promise.all([
+        import('../utils/fastXlsx'),
+        import('../utils/saveFile'),
+      ]);
       const writer = new FastXlsxWriter();
       writer.beginSheet(
         'Sheet1',
@@ -304,7 +307,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
     <div
       className={
         inline
-          ? 'w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
+          ? 'w-fit max-w-full h-full flex flex-col rounded-xl border border-[#e2e8f0] bg-white overflow-hidden min-h-0'
           : 'w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-[#e2e8f0] bg-white shadow-2xl overflow-hidden'
       }
       onClick={inline ? undefined : (e) => e.stopPropagation()}
@@ -316,38 +319,38 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
         </datalist>
 
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-[#e2e8f0] px-2.5 py-1.5 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
-              <Tag className="h-3 w-3" />
+        <div className="flex flex-wrap items-center gap-2 border-b border-[#e2e8f0] px-2 py-1 shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex h-5 w-5 items-center justify-center rounded bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+              <Tag className="h-2.5 w-2.5" />
             </div>
             <div className="min-w-0 leading-tight">
               <h2
                 id={inline ? undefined : 'wrapup-modal-title'}
-                className="text-[12px] font-semibold text-[#0f172a] truncate"
+                className="text-[11.5px] font-semibold text-[#0f172a] whitespace-nowrap"
               >
                 {inline ? 'Wrap Up Mapping' : `${columnName} · Unique Values & Mapping`}
               </h2>
-              <p className="text-[10.5px] font-numeric tabular-nums text-[#64748b] truncate">
+              <p className="text-[10px] font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
                 {isLoading
                   ? 'Scanning unique values…'
                   : items.length > 0
                     ? `${items.length.toLocaleString()} unique · ${totalRows.toLocaleString()} rows · ${changedCount.toLocaleString()} mapped`
-                    : `${effectiveItems.length.toLocaleString()} default rules applied · ${changedCount.toLocaleString()} mapped`}
+                    : `${effectiveItems.length.toLocaleString()} default rules · ${changedCount.toLocaleString()} mapped`}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 ml-auto shrink-0">
             <div className="relative" ref={exportMenuRef}>
               <button
                 type="button"
                 disabled={!canExport}
                 onClick={() => setExportMenuOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1 rounded-md border border-[#86efac] bg-[#ecfdf5] hover:bg-[#dcfce7] px-2 py-1 text-[11px] font-semibold text-[#15803d] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 rounded border border-[#86efac] bg-[#ecfdf5] hover:bg-[#dcfce7] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#15803d] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
                 title="Export Wrap-up Mapping only"
               >
-                <Download className="h-3 w-3" />
+                <Download className="h-2.5 w-2.5" />
                 {isExporting ? 'Exporting…' : 'Export'}
               </button>
               {exportMenuOpen && (
@@ -378,9 +381,9 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                   type="button"
                   disabled={!hasFiles || isLoading}
                   onClick={onReload}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2 py-1 text-[11px] font-semibold text-[#334155] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#334155] disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <RotateCcw className={`h-3 w-3 text-[#15803d] ${isLoading ? 'animate-spin' : ''}`} />
+                  <RotateCcw className={`h-2.5 w-2.5 text-[#15803d] ${isLoading ? 'animate-spin' : ''}`} />
                   {items.length > 0 ? 'Rescan' : 'Scan Values'}
                 </button>
               ) : null
@@ -427,34 +430,34 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
         ) : (
           <>
             {/* Top Controls: Search, Filter Tabs, Auto Map & All Same */}
-            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1.5 shrink-0">
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] px-2 py-1 shrink-0">
+              <div className="flex flex-wrap items-center gap-1">
                 <div className="relative">
-                  <Search className="pointer-events-none h-3 w-3 text-[#64748b] absolute left-2 top-1/2 -translate-y-1/2" />
+                  <Search className="pointer-events-none h-2.5 w-2.5 text-[#64748b] absolute left-1.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder="Filter values…"
-                    className="w-36 sm:w-40 rounded-md border border-[#cbd5e1] bg-white pl-6 pr-5 py-0.5 text-[11px] text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                    className="w-32 rounded border border-[#cbd5e1] bg-white pl-5 pr-4 py-0.5 text-[10.5px] text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
                   />
                   {search && (
                     <button
                       type="button"
                       onClick={() => setSearch('')}
                       aria-label="Clear search"
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+                      className="absolute right-1 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
                     >
-                      <X className="h-3 w-3" />
+                      <X className="h-2.5 w-2.5" />
                     </button>
                   )}
                 </div>
 
-                <div className="flex items-center rounded-md border border-[#cbd5e1] bg-white p-0.5 text-[11px]">
+                <div className="flex items-center rounded border border-[#cbd5e1] bg-white p-0.5 text-[10.5px]">
                   <button
                     type="button"
                     onClick={() => setFilterMode('all')}
-                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                       filterMode === 'all'
                         ? 'bg-[#0f172a] text-white'
                         : 'text-[#64748b] hover:text-[#0f172a]'
@@ -465,7 +468,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => setFilterMode('changed')}
-                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                       filterMode === 'changed'
                         ? 'bg-[#15803d] text-white'
                         : 'text-[#64748b] hover:text-[#0f172a]'
@@ -476,7 +479,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => setFilterMode('same')}
-                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                       filterMode === 'same'
                         ? 'bg-[#334155] text-white'
                         : 'text-[#64748b] hover:text-[#0f172a]'
@@ -487,21 +490,21 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 ml-auto shrink-0">
                 <button
                   type="button"
                   onClick={handleAutoMap}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Sparkles className="h-3 w-3" />
+                  <Sparkles className="h-2.5 w-2.5" />
                   Auto Map
                 </button>
                 <button
                   type="button"
                   onClick={handleAllSame}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-medium rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <RotateCcw className="h-3 w-3 text-[#64748b]" />
+                  <RotateCcw className="h-2.5 w-2.5 text-[#64748b]" />
                   All Same
                 </button>
               </div>
