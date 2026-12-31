@@ -15,7 +15,6 @@ import {
   Loader2,
   Play,
   RotateCcw,
-  Search,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
@@ -24,6 +23,7 @@ import {
   countFileDataRows,
   DEFAULT_GLOBAL_COLUMN_FORMATS,
   discoverTsCallDetailsFilesWithSummary,
+  ensureGlobalFormatsForSheets,
   exportCombinedSheetCsv,
   exportCombinedSheetsXlsx,
   formatCellForDisplay,
@@ -62,28 +62,19 @@ const FORMAT_OPTIONS: { value: TsColumnFormat; label: string }[] = [
   { value: 'str', label: 'str (text)' },
   { value: 'int', label: 'int (integer)' },
   { value: 'number', label: 'number (decimal)' },
+  { value: 'percentage', label: 'percentage (0.00%)' },
   { value: 'date', label: 'date (YYYY-MM-DD)' },
   { value: 'datetime64', label: 'datetime64' },
   { value: 'duration', label: 'duration (HH:MM:SS)' },
   { value: 'currency', label: 'currency' },
-  { value: 'boolean', label: 'boolean' },
+  { value: 'boolean', label: 'boolean (TRUE/FALSE)' },
 ];
-
-const FORMAT_SHORT_LABEL: Record<TsColumnFormat, string> = {
-  str: 'str',
-  int: 'int',
-  number: 'number',
-  date: 'date',
-  datetime64: 'datetime64',
-  duration: 'duration',
-  currency: 'currency',
-  boolean: 'boolean',
-};
 
 const FORMAT_BADGE_CLASS: Record<TsColumnFormat, string> = {
   str: 'bg-[#f1f5f9] text-[#334155] border-[#cbd5e1]',
   int: 'bg-[#eff6ff] text-[#1d4ed8] border-[#bfdbfe]',
   number: 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]',
+  percentage: 'bg-[#f0fdfa] text-[#0f766e] border-[#99f6e4]',
   date: 'bg-[#fef3c7] text-[#92400e] border-[#fde68a]',
   datetime64: 'bg-[#ffedd5] text-[#9a3412] border-[#fed7aa]',
   duration: 'bg-[#fce7f3] text-[#9d174d] border-[#fbcfe8]',
@@ -122,15 +113,12 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const [applyGlobally, setApplyGlobally] = useState(true);
 
   const [combinedSheets, setCombinedSheets] = useState<CombinedSheetData[]>([]);
-  const [processedFileCount, setProcessedFileCount] = useState(0);
   const [combineDiagnostics, setCombineDiagnostics] = useState<TsCombineDiagnostics | null>(null);
   const [selectedSheetKey, setSelectedSheetKey] = useState('');
   const [showFormatPanel, setShowFormatPanel] = useState(true);
   const [showSkippedDetails, setShowSkippedDetails] = useState(false);
   const [columnSearch, setColumnSearch] = useState('');
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showColumnFilters, setShowColumnFilters] = useState(false);
   const [columnFilters, setColumnFilters] = useState<Record<number, string[]>>({});
   const [openFilterColIdx, setOpenFilterColIdx] = useState<number | null>(null);
   const [filterPopoverSearch, setFilterPopoverSearch] = useState('');
@@ -163,13 +151,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setCountingIds({});
       countingActiveRef.current.clear();
       setCombinedSheets([]);
-      setProcessedFileCount(0);
       setCombineDiagnostics(null);
       setSelectedSheetKey('');
       setError(null);
       setProcessProgress(null);
       setFileProcessMap({});
-      setSearchQuery('');
       setColumnFilters({});
       setOpenFilterColIdx(null);
       setColumnSearch('');
@@ -291,7 +277,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   const filteredRowIndices = useMemo(() => {
     if (!activeSheet) return null;
-    const q = searchQuery.trim().toLowerCase();
     const activeEntries = Object.entries(columnFilters)
       .map(([k, vals]) => ({
         colIdx: Number(k),
@@ -299,11 +284,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       }))
       .filter((entry) => entry.valSet.size > 0 && entry.colIdx < activeSheet.headers.length);
 
-    if (!q && activeEntries.length === 0) return null;
+    if (activeEntries.length === 0) return null;
 
     const total = activeSheet.rows.length;
     const hits: number[] = [];
-    const colCount = activeSheet.headers.length;
     for (let r = 0; r < total; r++) {
       const row = activeSheet.rows[r];
       let matchCols = true;
@@ -321,23 +305,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         }
       }
       if (!matchCols) continue;
-
-      if (q) {
-        let matchedSearch = false;
-        for (let c = 0; c < colCount; c++) {
-          const val = row[c];
-          if (val && val.toLowerCase().includes(q)) {
-            matchedSearch = true;
-            break;
-          }
-        }
-        if (!matchedSearch) continue;
-      }
-
       hits.push(r);
     }
     return hits;
-  }, [activeSheet, searchQuery, columnFilters, effectiveFormats]);
+  }, [activeSheet, columnFilters, effectiveFormats]);
 
   const hasAnyRowFilter = filteredRowIndices !== null;
   const totalFilteredRows = activeSheet
@@ -382,11 +353,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setCountingIds({});
     setFileProcessMap({});
     setCombinedSheets([]);
-    setProcessedFileCount(0);
     setSelectedSheetKey('');
     setCombineDiagnostics(null);
     setShowSkippedDetails(false);
-    setSearchQuery('');
     setColumnFilters({});
     setOpenFilterColIdx(null);
     setPage(1);
@@ -468,12 +437,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         setError('Matched files did not contain any readable sheets with data.');
         return;
       }
+      const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
+        sheets,
+        globalFormats
+      );
+      if (globalsChanged) {
+        setGlobalFormats(syncedGlobals);
+        saveGlobalColumnFormats(syncedGlobals);
+      }
+      setApplyGlobally(true);
       setFileRowCounts((prev) => ({ ...prev, ...exactCounts }));
       setCombinedSheets(sheets);
-      setProcessedFileCount(inRangeFiles.length);
       setCombineDiagnostics(diagnostics);
       setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
-      setSearchQuery('');
       setColumnFilters({});
       setOpenFilterColIdx(null);
       setColumnSearch('');
@@ -617,8 +593,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   };
 
   const handleResetToDefaultGlobals = () => {
-    const fresh = resetGlobalColumnFormats();
-    setGlobalFormats(fresh);
+    const baseFresh = resetGlobalColumnFormats();
+    const { formats: syncedFresh, changed } = ensureGlobalFormatsForSheets(
+      combinedSheets,
+      baseFresh
+    );
+    if (changed) saveGlobalColumnFormats(syncedFresh);
+    setGlobalFormats(syncedFresh);
+    setApplyGlobally(true);
     setCombinedSheets((prev) =>
       prev.map((s) => ({
         ...s,
@@ -1070,7 +1052,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                     <div className="px-4 py-2 border-t border-[#bbf7d0]/70 bg-white/80 flex flex-wrap items-center gap-2 text-[11px]">
                       <span className="font-semibold text-[#475569]">Per-Tab Audit:</span>
                       {combineDiagnostics.sheetStats.map((st) => {
-                        const mismatch = st.combinedRowCount !== st.parsedRowCount;
+                        const sep = st.separatorRowCount ?? 0;
+                        const mismatch = st.combinedRowCount !== st.parsedRowCount + sep;
                         return (
                           <span
                             key={st.normalizedKey}
@@ -1222,23 +1205,28 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             </div>
           ) : (
             <>
-              {/* Shared Sheet Tabs Bar */}
-              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 pt-2.5 pb-2 bg-[#f6f8fa] border-b border-[#e2e8f0]">
-                <div className="flex flex-wrap gap-1.5">
+              {/* Clean Single-Row Horizontal Sheet Tabs Bar (no row counts or file counts) */}
+              <div className="shrink-0 px-5 pt-2.5 pb-2 bg-[#f6f8fa] border-b border-[#e2e8f0]">
+                <div
+                  className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5"
+                  role="tablist"
+                  aria-label="TS Call Details Combined Sheets"
+                >
                   {combinedSheets.map((s) => {
                     const isSelected = s.normalizedKey === activeSheet.normalizedKey;
                     return (
                       <button
                         key={s.normalizedKey}
                         type="button"
+                        role="tab"
+                        aria-selected={isSelected}
                         onClick={() => {
                           setSelectedSheetKey(s.normalizedKey);
-                          setSearchQuery('');
                           setColumnFilters({});
                           setOpenFilterColIdx(null);
                           setPage(1);
                         }}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                           isSelected
                             ? 'bg-[#0f172a] text-white border-[#0f172a]'
                             : 'bg-white text-[#334155] border-[#cbd5e1] hover:bg-[#f1f5f9]'
@@ -1246,45 +1234,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       >
                         <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
                         <span>{s.name}</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
-                            isSelected ? 'bg-white/20 text-white' : 'bg-[#f1f5f9] text-[#475569]'
-                          }`}
-                        >
-                          {s.rows.length.toLocaleString()}
-                        </span>
-                        <span
-                          className={`text-[10px] font-normal ${
-                            isSelected ? 'text-white/75' : 'text-[#94a3b8]'
-                          }`}
-                        >
-                          {s.sourceFileCount}/{processedFileCount}
-                        </span>
                       </button>
                     );
                   })}
-                </div>
-                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                  <span
-                    title={`Raw rows: ${activeSheet.rawRowCount.toLocaleString()} · Skipped blank: ${activeSheet.skippedEmptyRows.toLocaleString()} · Parsed: ${activeSheet.parsedRowCount.toLocaleString()} · UI Rows: ${activeSheet.rows.length.toLocaleString()}`}
-                  >
-                    {activeSheet.name}: {activeSheet.rows.length.toLocaleString()} rows
-                    {activeSheet.skippedEmptyRows > 0
-                      ? ` (raw ${activeSheet.rawRowCount.toLocaleString()}, -${activeSheet.skippedEmptyRows.toLocaleString()} blank)`
-                      : ''}
-                  </span>
-                  {activeSheet.sourceFiles.length > 0 && (
-                    <span
-                      title={activeSheet.sourceFiles
-                        .map((sf) => `${sf.fileName} (${sf.dateLabel} · ${sf.rowsParsed} rows)`)
-                        .join('\n')}
-                    >
-                      Matched Dates: {activeSheet.sourceFiles[0].dateLabel} –{' '}
-                      {activeSheet.sourceFiles[activeSheet.sourceFiles.length - 1].dateLabel} (
-                      {activeSheet.sourceFiles.length} file
-                      {activeSheet.sourceFiles.length === 1 ? '' : 's'})
-                    </span>
-                  )}
                 </div>
               </div>
 
@@ -1309,64 +1261,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                     )}
                   </button>
 
-                  <div className="relative">
-                    <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[#94a3b8]" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => {
-                        setSearchQuery(e.target.value);
-                        setPage(1);
-                      }}
-                      placeholder={`Search ${activeSheet.name}…`}
-                      className="h-8 w-52 pl-8 pr-7 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery('');
-                          setPage(1);
-                        }}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#475569] cursor-pointer"
-                        aria-label="Clear search"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowColumnFilters((v) => !v);
-                      setOpenFilterColIdx(null);
-                    }}
-                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
-                      showColumnFilters || activeColumnFilterCount > 0
-                        ? 'bg-[#ecfdf5] border-[#15803d] text-[#15803d]'
-                        : 'bg-white border-[#cbd5e1] text-[#334155] hover:bg-[#f1f5f9]'
-                    }`}
-                  >
-                    <Filter className="h-3.5 w-3.5" />
-                    <span>
-                      Filter{activeColumnFilterCount > 0 ? ` (${activeColumnFilterCount})` : ''}
-                    </span>
-                  </button>
-
-                  {(activeColumnFilterCount > 0 || searchQuery) && (
+                  {activeColumnFilterCount > 0 && (
                     <button
                       type="button"
                       onClick={() => {
                         setColumnFilters({});
-                        setSearchQuery('');
                         setOpenFilterColIdx(null);
                         setPage(1);
                       }}
                       className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#475569] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                     >
                       <X className="h-3.5 w-3.5" />
-                      <span>Clear Filter</span>
+                      <span>Clear Filter ({activeColumnFilterCount})</span>
                     </button>
                   )}
                 </div>
@@ -1546,19 +1452,13 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 {/* Combined Data Preview Table */}
                 <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-white">
                   <div className="flex-1 overflow-auto">
-                    <table className="w-full text-xs text-left border-collapse">
+                    <table className="w-auto min-w-0 text-xs text-left border-collapse">
                       <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0]">
                         <tr>
-                          <th className="px-2.5 py-2 text-[11px] font-semibold text-[#64748b] border-r border-[#e2e8f0] whitespace-nowrap w-14">
+                          <th className="px-2 py-1 text-[11px] font-semibold text-[#64748b] border-r border-[#e2e8f0] whitespace-nowrap w-1">
                             #
                           </th>
                           {activeSheet.columns.map((col, idx) => {
-                            const fmt = effectiveFormats[idx];
-                            const isGlobal = Object.prototype.hasOwnProperty.call(
-                              globalFormats,
-                              col.normalizedKey
-                            );
-                            const overridden = isGlobal || col.overrideFormat !== null;
                             const selectedVals = columnFilters[idx] ?? [];
                             const hasColFilter = selectedVals.length > 0;
                             const isPopoverOpen = openFilterColIdx === idx;
@@ -1578,11 +1478,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             return (
                               <th
                                 key={`${col.name}-${idx}`}
-                                className={`relative px-3 py-1.5 border-r border-[#e2e8f0] whitespace-nowrap align-bottom ${
+                                className={`relative px-2 py-1 border-r border-[#e2e8f0] whitespace-nowrap align-middle ${
                                   hasColFilter ? 'bg-[#ecfdf5]' : ''
                                 }`}
                               >
-                                <div className="flex items-center justify-between gap-1.5">
+                                <div className="inline-flex items-center gap-1">
                                   <span className="text-[11px] font-semibold text-[#0f172a]">
                                     {col.name}
                                   </span>
@@ -1611,14 +1511,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                                       </span>
                                     )}
                                   </button>
-                                </div>
-                                <div
-                                  className={`mt-0.5 text-[9px] font-mono font-semibold uppercase ${
-                                    overridden ? 'text-[#15803d]' : 'text-[#94a3b8]'
-                                  }`}
-                                >
-                                  {FORMAT_SHORT_LABEL[fmt]}
-                                  {isGlobal ? ' (global)' : col.overrideFormat !== null ? ' *' : ''}
                                 </div>
 
                                 {isPopoverOpen && (
@@ -1773,60 +1665,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             );
                           })}
                         </tr>
-                        {showColumnFilters && (
-                          <tr className="bg-[#f1f5f9] border-t border-[#e2e8f0]">
-                            <th className="px-2.5 py-1 text-[10px] font-medium text-[#64748b] border-r border-[#e2e8f0]">
-                              Filter
-                            </th>
-                            {activeSheet.columns.map((col, idx) => {
-                              const selectedVals = columnFilters[idx] ?? [];
-                              return (
-                                <th
-                                  key={`filter-row-${idx}`}
-                                  className="px-2 py-1 border-r border-[#e2e8f0] font-normal"
-                                >
-                                  <div className="flex items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenFilterColIdx(idx);
-                                        setFilterPopoverSearch('');
-                                      }}
-                                      className={`w-full min-w-[84px] text-left rounded border px-1.5 py-0.5 text-[10.5px] truncate cursor-pointer ${
-                                        selectedVals.length > 0
-                                          ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d] font-semibold'
-                                          : 'border-[#cbd5e1] bg-white text-[#64748b] hover:border-[#15803d]'
-                                      }`}
-                                    >
-                                      {selectedVals.length === 0
-                                        ? `All ${col.name}…`
-                                        : selectedVals.length === 1
-                                          ? selectedVals[0]
-                                          : `${selectedVals.length} selected`}
-                                    </button>
-                                    {selectedVals.length > 0 && (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setColumnFilters((prev) => {
-                                            const next = { ...prev };
-                                            delete next[idx];
-                                            return next;
-                                          });
-                                          setPage(1);
-                                        }}
-                                        className="rounded p-0.5 text-[#94a3b8] hover:text-[#0f172a] hover:bg-[#e2e8f0] cursor-pointer shrink-0"
-                                        aria-label={`Clear ${col.name} filter`}
-                                      >
-                                        <X className="h-3 w-3" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </th>
-                              );
-                            })}
-                          </tr>
-                        )}
                       </thead>
                       <tbody className="divide-y divide-[#f1f5f9]">
                         {pageRows.length === 0 ? (
@@ -1839,36 +1677,52 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             </td>
                           </tr>
                         ) : (
-                          pageRows.map((row) => (
-                            <tr key={row.rowNum} className="hover:bg-[#f8fafc]">
-                              <td className="px-2.5 py-1.5 font-mono tabular-nums text-[11px] text-[#94a3b8] border-r border-[#f1f5f9] whitespace-nowrap">
-                                {row.rowNum.toLocaleString()}
-                              </td>
-                              {activeSheet.headers.map((headerName, cIdx) => {
-                                const fmt = effectiveFormats[cIdx];
-                                const display = formatCellForDisplay(
-                                  row.cells[cIdx] ?? '',
-                                  fmt,
-                                  headerName
-                                );
-                                return (
-                                  <td
-                                    key={cIdx}
-                                    className={`px-3 py-1.5 border-r border-[#f1f5f9] whitespace-nowrap max-w-[260px] truncate ${
-                                      fmt === 'int' || fmt === 'number' || fmt === 'currency'
-                                        ? 'font-mono tabular-nums text-right text-[#0f172a]'
-                                        : fmt === 'date' || fmt === 'datetime64' || fmt === 'duration'
-                                          ? 'font-mono tabular-nums text-[#334155]'
-                                          : 'text-[#1e293b]'
-                                    }`}
-                                    title={display}
-                                  >
-                                    {display}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          ))
+                          pageRows.map((row) => {
+                            const isBlankSep = row.cells.every((c) => (c ?? '').trim() === '');
+                            if (isBlankSep) {
+                              return (
+                                <tr key={row.rowNum} className="h-6 bg-[#f8fafc]/60">
+                                  <td className="px-2 py-1 border-r border-[#f1f5f9]" />
+                                  {activeSheet.headers.map((_, cIdx) => (
+                                    <td key={cIdx} className="px-2 py-1 border-r border-[#f1f5f9]" />
+                                  ))}
+                                </tr>
+                              );
+                            }
+                            return (
+                              <tr key={row.rowNum} className="hover:bg-[#f8fafc]">
+                                <td className="px-2 py-1 font-mono tabular-nums text-[11px] text-[#94a3b8] border-r border-[#f1f5f9] whitespace-nowrap">
+                                  {row.rowNum.toLocaleString()}
+                                </td>
+                                {activeSheet.headers.map((headerName, cIdx) => {
+                                  const fmt = effectiveFormats[cIdx];
+                                  const display = formatCellForDisplay(
+                                    row.cells[cIdx] ?? '',
+                                    fmt,
+                                    headerName
+                                  );
+                                  return (
+                                    <td
+                                      key={cIdx}
+                                      className={`px-2 py-1 border-r border-[#f1f5f9] whitespace-nowrap max-w-[260px] truncate ${
+                                        fmt === 'int' ||
+                                        fmt === 'number' ||
+                                        fmt === 'currency' ||
+                                        fmt === 'percentage'
+                                          ? 'font-mono tabular-nums text-right text-[#0f172a]'
+                                          : fmt === 'date' || fmt === 'datetime64' || fmt === 'duration'
+                                            ? 'font-mono tabular-nums text-[#334155]'
+                                            : 'text-[#1e293b]'
+                                      }`}
+                                      title={display}
+                                    >
+                                      {display}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>

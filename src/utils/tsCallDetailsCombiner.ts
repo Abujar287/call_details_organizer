@@ -9,6 +9,7 @@ export type TsColumnFormat =
   | 'str'
   | 'int'
   | 'number'
+  | 'percentage'
   | 'date'
   | 'datetime64'
   | 'duration'
@@ -75,6 +76,7 @@ export interface TsSheetDiagnostic {
   skippedEmptyRows: number;
   parsedRowCount: number;
   combinedRowCount: number;
+  separatorRowCount?: number;
   sourceFileCount: number;
   isTargetStatusSheet: boolean;
 }
@@ -87,6 +89,7 @@ export interface CombinedSheetData {
   rawRowCount: number;
   skippedEmptyRows: number;
   parsedRowCount: number;
+  separatorRowCount?: number;
   sourceFileCount: number;
   sourceFileNames: string[];
   sourceFiles: TsMatchedFileMetadata[];
@@ -143,7 +146,19 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   status: 'str',
   disposition: 'str',
   pdstatus: 'str',
+  conversionratio: 'percentage',
+  leadconversionratio: 'percentage',
+  answerratio: 'percentage',
+  ansratio: 'percentage',
+  convratio: 'percentage',
+  hitrate: 'percentage',
+  successrate: 'percentage',
+  percentage: 'percentage',
+  percent: 'percentage',
 };
+
+const PERCENTAGE_HEADER_KEY_RE =
+  /(ratio|percent|percentage|pct|hitrate|successrate|convrate|ansrate|share)/i;
 
 export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
   const base: Record<string, TsColumnFormat> = { ...DEFAULT_GLOBAL_COLUMN_FORMATS };
@@ -157,6 +172,7 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
       'str',
       'int',
       'number',
+      'percentage',
       'date',
       'datetime64',
       'duration',
@@ -164,8 +180,14 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
       'boolean',
     ]);
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const normKey = normalizeHeaderKey(k);
       if (typeof v === 'string' && valid.has(v as TsColumnFormat)) {
-        base[normalizeHeaderKey(k)] = v as TsColumnFormat;
+        // Auto-migrate stale boolean overrides on ratio/percentage columns to true percentage format
+        if (v === 'boolean' && PERCENTAGE_HEADER_KEY_RE.test(normKey)) {
+          base[normKey] = 'percentage';
+        } else {
+          base[normKey] = v as TsColumnFormat;
+        }
       }
     }
   } catch {
@@ -593,12 +615,32 @@ export function pickTargetStatusSheetName(sheetNames: string[]): string | null {
   return bestName;
 }
 
+export function isSummarySheetName(sheetName: string): boolean {
+  return sheetName.trim().toLowerCase().endsWith('summary');
+}
+
+export function isGrandTotalRow(row: string[]): boolean {
+  return row.some((cell) => {
+    const norm = (cell ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+    return norm === 'grand total' || norm.includes('grand total');
+  });
+}
+
+export function isRedundantPreviousCallDetailsSheet(nameOrKey: string): boolean {
+  return normalizeHeaderKey(nameOrKey) === 'previouscalldetails';
+}
+
+export function fixSboTypoInSheetName(rawName: string): string {
+  return rawName.replace(/(^|[^a-zA-Z0-9])sbo(?=$|[^a-zA-Z0-9])/gi, '$1SBU');
+}
+
 export function canonicalizeTsSheetName(
   rawName: string,
   totalSheetsInFile: number
 ): { canonicalName: string; canonicalKey: string } {
   const trimmed = rawName.trim() || 'Sheet1';
-  const norm = normalizeHeaderKey(trimmed);
+  const cleanedName = fixSboTypoInSheetName(trimmed);
+  const norm = normalizeHeaderKey(cleanedName);
 
   // Always preserve Customer Status Wise Order as its own dedicated tab.
   if (norm === 'customerstatuswiseorder') {
@@ -616,10 +658,32 @@ export function canonicalizeTsSheetName(
     };
   }
 
+  // Unify SBO/SBU Wise Summary typo strictly under "SBU Wise Summary".
+  if (norm === 'sbowisesummary' || norm === 'sbuwisesummary') {
+    return {
+      canonicalName: 'SBU Wise Summary',
+      canonicalKey: 'sbuwisesummary',
+    };
+  }
+
+  if (norm === 'previousdaycalldetails') {
+    return {
+      canonicalName: 'Previous Day Call Details',
+      canonicalKey: 'previousdaycalldetails',
+    };
+  }
+
+  if (norm === 'previouscalldetails') {
+    return {
+      canonicalName: 'Previous Call Details',
+      canonicalKey: 'previouscalldetails',
+    };
+  }
+
   // For single-sheet files (e.g., daily CSV/XLSX), map generic/details sheets to Details,
   // while keeping explicit Order/Summary/Report names distinct.
   if (totalSheetsInFile === 1 && !isNonDetailsSheetKey(norm)) {
-    const prio = getTargetCustomerStatusPriority(trimmed);
+    const prio = getTargetCustomerStatusPriority(cleanedName);
     if (
       prio > 0 ||
       norm === 'sheet1' ||
@@ -637,8 +701,8 @@ export function canonicalizeTsSheetName(
   // For multi-sheet workbooks, NEVER merge unrelated sheets (Order, Summary, Sheet1, Data, etc.)
   // into Customer Status Wise Details. Keep every tab distinct under its own name and key.
   return {
-    canonicalName: trimmed,
-    canonicalKey: norm || trimmed.toLowerCase(),
+    canonicalName: cleanedName,
+    canonicalKey: norm || cleanedName.toLowerCase(),
   };
 }
 
@@ -902,8 +966,12 @@ const DATETIME_HEADER_HINT_RE =
 const DURATION_HEADER_HINT_RE =
   /\b(ring_?time|talk_?time|duration|elapsed|call_?len)\b/i;
 
+const PERCENTAGE_HEADER_HINT_RE =
+  /\b(ratio|percent|percentage|pct|rate|conv(?:ersion)?_?ratio|ans(?:wer)?_?ratio|answer_?pct|share)\b|%/i;
+
 const BOOLEAN_TRUE_SET = new Set(['true', 'yes', 'y', 'on']);
 const BOOLEAN_FALSE_SET = new Set(['false', 'no', 'n', 'off']);
+const PERCENT_VALUE_RE = /^-?[\d,]+(?:\.\d+)?\s*%$/;
 const CURRENCY_SYMBOL_RE =
   /^(?:bdt|tk\.?|taka|usd|eur|gbp|inr|idr|sgd|rm|[$€£¥₹৳])\s*-?[\d,]+(?:\.\d+)?$|^-?[\d,]+(?:\.\d+)?\s*(?:bdt|tk\.?|taka|usd|eur|gbp|inr|idr|sgd|rm|[$€£¥₹৳])$/i;
 const PLAIN_INT_RE = /^-?(?:\d+|\d{1,3}(?:,\d{3})+)$/;
@@ -940,6 +1008,10 @@ export function inferColumnFormat(
     nonEmpty.push(v);
   }
 
+  const headerLower = header.toLowerCase();
+  if (PERCENTAGE_HEADER_HINT_RE.test(headerLower) || PERCENTAGE_HEADER_KEY_RE.test(normKey)) {
+    return 'percentage';
+  }
   if (nonEmpty.length === 0) {
     if (DATETIME_HEADER_HINT_RE.test(header)) return 'datetime64';
     if (DURATION_HEADER_HINT_RE.test(header)) return 'duration';
@@ -948,7 +1020,6 @@ export function inferColumnFormat(
     return 'str';
   }
 
-  const headerLower = header.toLowerCase();
   if (DURATION_HEADER_HINT_RE.test(headerLower) && !headerLower.includes('sec')) {
     return 'duration';
   }
@@ -956,6 +1027,7 @@ export function inferColumnFormat(
     return 'datetime64';
   }
 
+  let pctCount = 0;
   let boolCount = 0;
   let currCount = 0;
   let durCount = 0;
@@ -969,6 +1041,10 @@ export function inferColumnFormat(
     const v = nonEmpty[i];
     const lower = v.toLowerCase();
 
+    if (PERCENT_VALUE_RE.test(v)) {
+      pctCount++;
+      continue;
+    }
     if (BOOLEAN_TRUE_SET.has(lower) || BOOLEAN_FALSE_SET.has(lower)) {
       boolCount++;
       continue;
@@ -1017,6 +1093,7 @@ export function inferColumnFormat(
   const threshold = 0.78;
 
   if (leadingZeroDigitCount / total >= 0.25) return 'str';
+  if (pctCount / total >= threshold) return 'percentage';
   if (boolCount / total >= threshold) return 'boolean';
   if (currCount / total >= threshold) return 'currency';
   if (durCount / total >= threshold) return 'duration';
@@ -1056,6 +1133,27 @@ export function getEffectiveColumnFormat(
   return col.inferredFormat;
 }
 
+/**
+ * Ensures every column across all loaded sheets has an entry in globalFormats
+ * so Global Formatting is checked/enabled by default on every tab.
+ */
+export function ensureGlobalFormatsForSheets(
+  sheets: CombinedSheetData[],
+  existing: Record<string, TsColumnFormat>
+): { formats: Record<string, TsColumnFormat>; changed: boolean } {
+  const next: Record<string, TsColumnFormat> = { ...existing };
+  let changed = false;
+  for (const sheet of sheets) {
+    for (const col of sheet.columns) {
+      if (!Object.prototype.hasOwnProperty.call(next, col.normalizedKey)) {
+        next[col.normalizedKey] = col.overrideFormat ?? col.inferredFormat;
+        changed = true;
+      }
+    }
+  }
+  return { formats: next, changed };
+}
+
 export function parseNumericValue(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
@@ -1066,6 +1164,27 @@ export function parseNumericValue(raw: string): number | null {
   if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const n = Number(cleaned);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Parses a percentage/ratio string into an Excel-standard decimal ratio
+ * (where 0.25 represents 25.00% and 1.0 represents 100.00%).
+ * - "25%" -> 0.25
+ * - "0.25" -> 0.25
+ * - "1" -> 1
+ * - "42.5" (|n| > 1 without %) -> 0.425
+ */
+export function parsePercentageValue(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  const hasPercent = s.endsWith('%');
+  const cleaned = s.replace(/%/g, '').replace(/,/g, '').trim();
+  if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return null;
+  if (hasPercent) return n / 100;
+  if (Math.abs(n) > 1) return n / 100;
+  return n;
 }
 
 export function parseBooleanValue(raw: string): boolean | null {
@@ -1315,6 +1434,10 @@ export function formatCellForDisplay(
       if (n === null) return s;
       return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
+    case 'percentage': {
+      const p = parsePercentageValue(trimmed);
+      return p === null ? s : `${(p * 100).toFixed(2)}%`;
+    }
     case 'date': {
       const iso = extractDateOnly(trimmed, 'DMY');
       return iso ?? s;
@@ -1363,6 +1486,10 @@ export function formatCellForCsv(
       const n = parseNumericValue(trimmed);
       return n === null ? s : n.toFixed(2);
     }
+    case 'percentage': {
+      const p = parsePercentageValue(trimmed);
+      return p === null ? s : `${(p * 100).toFixed(2)}%`;
+    }
     case 'date': {
       return extractDateOnly(trimmed, 'DMY') ?? s;
     }
@@ -1381,26 +1508,6 @@ export function formatCellForCsv(
     default:
       return s;
   }
-}
-
-function isoDateToExcelSerial(isoDate: string): number | null {
-  const parts = isoDate.split('-');
-  if (parts.length !== 3) return null;
-  const y = Number(parts[0]);
-  const m = Number(parts[1]);
-  const d = Number(parts[2]);
-  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
-  const utcMs = Date.UTC(y, m - 1, d);
-  if (!Number.isFinite(utcMs)) return null;
-  return utcMs / 86_400_000 + 25569;
-}
-
-function isoDateTimeToExcelSerial(raw: string): number | null {
-  const parts = parseDatePartsSmart(raw, 'DMY');
-  if (!parts) return null;
-  const utcMs = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
-  if (!Number.isFinite(utcMs)) return null;
-  return utcMs / 86_400_000 + 25569;
 }
 
 function cellObjectToRawString(val: unknown): string {
@@ -1745,11 +1852,20 @@ export async function processAndCombineTsWorkbooks(
             }
           }
 
-          let { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
-          // Prevent two distinct sheets inside the same workbook from ever colliding & doubling rows
+          const { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
+          // Exclude redundant "Previous Call Details" tab (keep "Previous Day Call Details" instead).
+          if (canonicalKey === 'previouscalldetails') {
+            console.log(
+              `[TS Call Details] Skipping redundant tab "${rawSheetName}" in ${item.fileName}`
+            );
+            continue;
+          }
+          // Deduplicate normalized keys inside the same workbook (e.g., SBO + SBU Wise Summary).
           if (seenKeysInFile.has(canonicalKey)) {
-            canonicalKey = `${canonicalKey}_${si + 1}`;
-            canonicalName = `${canonicalName} (${si + 1})`;
+            console.warn(
+              `[TS Call Details] Skipping duplicate tab "${rawSheetName}" (normalized key "${canonicalKey}") in ${item.fileName}`
+            );
+            continue;
           }
           seenKeysInFile.add(canonicalKey);
 
@@ -1957,25 +2073,113 @@ export async function processAndCombineTsWorkbooks(
     });
   }
 
-  // Deterministic sheet tab ordering:
-  // 1) Customer Status Wise Details
-  // 2) Customer Status Wise Order
-  // 3) All remaining sheets in discovery order
-  const orderedKeys = [...sheetOrder].sort((a, b) => {
-    const rank = (k: string): number => {
-      if (k === 'customerstatuswisedetails') return 0;
-      if (getTargetCustomerStatusPriority(k) > 0) return 1;
-      if (k === 'customerstatuswiseorder' || isCustomerStatusOrderSheet(k)) return 2;
-      return 3;
-    };
-    const ra = rank(a);
-    const rb = rank(b);
-    if (ra !== rb) return ra - rb;
-    return sheetOrder.indexOf(a) - sheetOrder.indexOf(b);
-  });
+  // Render ONLY exact imported sheets (no synthetic tabs, no redundant "Previous Call Details",
+  // "SBO" normalized to "SBU", and "Grand Total" rows stripped from all "*Summary" tabs).
+  const findColIdx = (headers: string[], exactKeys: string[], containsKeys: string[] = []): number => {
+    const norms = headers.map((h) => normalizeHeaderKey(h));
+    for (const ek of exactKeys) {
+      const i = norms.indexOf(ek);
+      if (i !== -1) return i;
+    }
+    for (const ck of containsKeys) {
+      const i = norms.findIndex((n) => n.includes(ck));
+      if (i !== -1) return i;
+    }
+    return -1;
+  };
 
-  const combinedSheets: CombinedSheetData[] = orderedKeys.map((key) => {
+  const getSortableDateKey = (val: string): string => {
+    const trimmed = val.trim();
+    const parts = parseDatePartsSmart(trimmed, 'DMY');
+    if (!parts) return trimmed;
+    const datePart = `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+    return parts.hasTime
+      ? `${datePart} ${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`
+      : datePart;
+  };
+
+  const isBlankRow = (row: string[]): boolean => row.every((c) => (c ?? '').trim() === '');
+
+  const buildPreviousCallDetailsLayout = (
+    headers: string[],
+    rows: string[][]
+  ): { rows: string[][]; separatorCount: number; usedTwoBlockLayout: boolean } => {
+    const nonBlank = rows.filter((r) => !isBlankRow(r));
+    const dateIdx = findColIdx(headers, ['date', 'calldate', 'datetime'], ['date']);
+    const statusIdx = findColIdx(
+      headers,
+      ['status', 'callstatus', 'finalcallstatus', 'finalcustomerstatus'],
+      ['callstatus', 'status']
+    );
+
+    const sortByDateAsc = (list: string[][]): string[][] => {
+      if (dateIdx === -1) return [...list];
+      return list
+        .map((row, idx) => ({ row, idx, key: getSortableDateKey(row[dateIdx] ?? '') }))
+        .sort((a, b) => a.key.localeCompare(b.key) || a.idx - b.idx)
+        .map((x) => x.row);
+    };
+
+    if (statusIdx === -1) {
+      return { rows: sortByDateAsc(nonBlank), separatorCount: 0, usedTwoBlockLayout: false };
+    }
+
+    const dashBlock: string[][] = [];
+    const answeredBlock: string[][] = [];
+    for (const row of nonBlank) {
+      const st = (row[statusIdx] ?? '').trim();
+      const stLower = st.toLowerCase();
+      if (st === '-') {
+        dashBlock.push(row);
+      } else if (stLower === 'answered') {
+        answeredBlock.push(row);
+      }
+    }
+
+    if (dashBlock.length === 0 && answeredBlock.length === 0) {
+      return { rows: sortByDateAsc(nonBlank), separatorCount: 0, usedTwoBlockLayout: false };
+    }
+
+    const sortedDash = sortByDateAsc(dashBlock);
+    const sortedAnswered = sortByDateAsc(answeredBlock);
+    const out: string[][] = [...sortedDash];
+    let separatorCount = 0;
+    if (sortedDash.length > 0 && sortedAnswered.length > 0) {
+      out.push(new Array<string>(headers.length).fill(''));
+      separatorCount = 1;
+    }
+    out.push(...sortedAnswered);
+    return { rows: out, separatorCount, usedTwoBlockLayout: true };
+  };
+
+  const makeSampleValues = (headers: string[], rows: string[][]): string[][] => {
+    const samples: string[][] = headers.map(() => []);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      for (let c = 0; c < headers.length; c++) {
+        const v = (row[c] ?? '').trim();
+        if (v && samples[c].length < 300) samples[c].push(v);
+      }
+    }
+    return samples;
+  };
+
+  const makeColumns = (headers: string[], samples: string[][]): TsColumnFormatConfig[] =>
+    headers.map((h, idx) => ({
+      name: h,
+      normalizedKey: normalizeHeaderKey(h) || `col_${idx}`,
+      inferredFormat: inferColumnFormat(h, samples[idx] ?? [], globalFormats),
+      overrideFormat: null,
+    }));
+
+  // Build ONLY sheets that actually exist in the imported file(s)
+  const builtSheetMap = new Map<string, CombinedSheetData>();
+  for (const key of sheetOrder) {
     const acc = sheetMap.get(key)!;
+    // Skip redundant Previous Call Details tab and deduplicate by normalized key
+    if (isRedundantPreviousCallDetailsSheet(acc.normalizedKey) || builtSheetMap.has(acc.normalizedKey)) {
+      continue;
+    }
     const width = acc.headers.length;
     for (let r = 0; r < acc.rows.length; r++) {
       if (acc.rows[r].length < width) {
@@ -1985,29 +2189,78 @@ export async function processAndCombineTsWorkbooks(
       }
     }
     populateTalkTimeFromSeconds(acc.headers, acc.rows, acc.sampleValues);
-    const columns: TsColumnFormatConfig[] = acc.headers.map((h, idx) => ({
-      name: h,
-      normalizedKey: normalizeHeaderKey(h) || `col_${idx}`,
-      inferredFormat: inferColumnFormat(h, acc.sampleValues[idx] ?? [], globalFormats),
-      overrideFormat: null,
-    }));
-    return {
+
+    let finalRows = acc.rows;
+    let separatorRowCount = 0;
+    let parsedCount = acc.parsedRowCount;
+    let sampleValues = acc.sampleValues;
+
+    if (isSummarySheetName(acc.name)) {
+      const before = finalRows.length;
+      finalRows = finalRows.filter((row) => !isGrandTotalRow(row));
+      const stripped = before - finalRows.length;
+      if (stripped > 0) {
+        parsedCount = finalRows.length;
+        sampleValues = makeSampleValues(acc.headers, finalRows);
+        console.log(
+          `[TS Call Details] Stripped ${stripped} "Grand Total" row(s) from "${acc.name}"`
+        );
+      }
+    }
+
+    if (acc.normalizedKey === 'previousdaycalldetails') {
+      const laid = buildPreviousCallDetailsLayout(acc.headers, finalRows);
+      finalRows = laid.rows;
+      separatorRowCount = laid.separatorCount;
+      parsedCount = finalRows.length - separatorRowCount;
+    }
+
+    builtSheetMap.set(acc.normalizedKey, {
       name: acc.name,
       normalizedKey: acc.normalizedKey,
       headers: acc.headers,
-      rows: acc.rows,
+      rows: finalRows,
       rawRowCount: acc.rawRowCount,
       skippedEmptyRows: acc.skippedEmptyRows,
-      parsedRowCount: acc.parsedRowCount,
+      parsedRowCount: parsedCount,
+      separatorRowCount,
       sourceFileCount: acc.sourceFileNames.size,
       sourceFileNames: Array.from(acc.sourceFileNames),
       sourceFiles: Array.from(acc.sourceFileMetaMap.values()).sort((a, b) =>
         a.parsedDate.localeCompare(b.parsedDate) || a.fileName.localeCompare(b.fileName)
       ),
-      columns,
-      sampleValues: acc.sampleValues,
+      columns: makeColumns(acc.headers, sampleValues),
+      sampleValues,
+    });
+  }
+
+  const TAB_ORDER_RANK: Record<string, number> = {
+    customerstatuswisedetails: 1,
+    customerstatuswiseorder: 2,
+    previousdaycalldetails: 3,
+    statuswisesummary: 4,
+    sbuwisesummary: 5,
+    campaignwisesummary: 6,
+    mastercitywisesummary: 7,
+  };
+
+  const allBuiltKeys = Array.from(builtSheetMap.keys());
+  const orderedKeys = allBuiltKeys.sort((a, b) => {
+    const rank = (k: string): number => {
+      if (TAB_ORDER_RANK[k] !== undefined) return TAB_ORDER_RANK[k];
+      if (getTargetCustomerStatusPriority(k) > 0) return 1.5;
+      if (isCustomerStatusOrderSheet(k)) return 2.5;
+      return 100;
     };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    const ia = sheetOrder.indexOf(a);
+    const ib = sheetOrder.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
   });
+
+  const combinedSheets: CombinedSheetData[] = orderedKeys.map((k) => builtSheetMap.get(k)!);
 
   const targetSheetName =
     pickTargetStatusSheetName(combinedSheets.map((s) => s.name)) ??
@@ -2018,15 +2271,16 @@ export async function processAndCombineTsWorkbooks(
 
   const sheetStats: TsSheetDiagnostic[] = combinedSheets.map((s) => {
     const isTarget = s.name === targetSheetName;
-    if (s.rows.length !== s.parsedRowCount) {
+    const sep = s.separatorRowCount ?? 0;
+    if (s.rows.length !== s.parsedRowCount + sep) {
       console.warn(
-        `[TS Call Details] ROW MISMATCH in "${s.name}": parsed=${s.parsedRowCount}, uiBound=${s.rows.length}`
+        `[TS Call Details] ROW MISMATCH in "${s.name}": parsed=${s.parsedRowCount}, separator=${sep}, uiBound=${s.rows.length}`
       );
     }
     console.log(
       `[TS Call Details] Sheet "${s.name}" (key=${s.normalizedKey}): ` +
         `raw=${s.rawRowCount}, skippedEmpty=${s.skippedEmptyRows}, parsed=${s.parsedRowCount}, ` +
-        `uiBound=${s.rows.length}, files=${s.sourceFileCount}${isTarget ? ' [TARGET]' : ''}`
+        `${sep > 0 ? `separator=${sep}, ` : ''}uiBound=${s.rows.length}, files=${s.sourceFileCount}${isTarget ? ' [TARGET]' : ''}`
     );
     return {
       sheetName: s.name,
@@ -2035,6 +2289,7 @@ export async function processAndCombineTsWorkbooks(
       skippedEmptyRows: s.skippedEmptyRows,
       parsedRowCount: s.parsedRowCount,
       combinedRowCount: s.rows.length,
+      separatorRowCount: sep,
       sourceFileCount: s.sourceFileCount,
       isTargetStatusSheet: isTarget,
     };
@@ -2114,11 +2369,13 @@ export async function exportCombinedSheetCsv(
   let duplicatesRemoved = 0;
 
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
+  const stripGrandTotal = isSummarySheetName(sheet.name);
   const BATCH = 5000;
   let buf = '';
   for (let i = 0; i < totalToProcess; i++) {
     const row = sheet.rows[rowIndices ? rowIndices[i] : i];
     if (!row) continue;
+    if (stripGrandTotal && isGrandTotalRow(row)) continue;
     let sig = '';
     const formatted = new Array<string>(colCount);
     for (let c = 0; c < colCount; c++) {
@@ -2170,28 +2427,26 @@ export async function exportCombinedSheetsXlsx(
   ]);
 
   const writer = new FastXlsxWriter();
-  const textStyle = writer.registerStyle('@');
-  const intStyle = writer.registerStyle('0');
-  const decStyle = writer.registerStyle('#,##0.00');
-  const currStyle = writer.registerStyle('#,##0.00');
-  const dateStyle = writer.registerStyle('dd-mmm-yyyy');
-  const dateTimeStyle = writer.registerStyle('yyyy-mm-dd hh:mm:ss');
-  const durationStyle = writer.registerStyle('[h]:mm:ss');
+  const generalStyle = writer.registerStyle('General');
+  const pctStyle = writer.registerStyle('0.00%');
 
   let totalExported = 0;
   let totalDuplicatesRemoved = 0;
 
   for (const sheet of sheets) {
+    if (isRedundantPreviousCallDetailsSheet(sheet.normalizedKey || sheet.name)) continue;
+    const stripGrandTotal = isSummarySheetName(sheet.name);
     const colCount = sheet.headers.length;
     const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
     const isMsisdnCol = sheet.headers.map(isMsisdnHeader);
     const colWidths = sheet.headers.map((h, idx) => {
-      const base = estimateHeaderColWidth(h);
-      if (isMsisdnCol[idx]) return Math.max(base, 15);
-      if (formats[idx] === 'datetime64') return Math.max(base, 20);
-      if (formats[idx] === 'date') return Math.max(base, 13);
-      if (formats[idx] === 'duration') return Math.max(base, 12);
-      return Math.max(base, 11);
+      let maxLen = h.length;
+      const sampleRows = Math.min(sheet.rows.length, 500);
+      for (let r = 0; r < sampleRows; r++) {
+        const val = formatCellForDisplay(sheet.rows[r]?.[idx] ?? '', formats[idx], h);
+        if (val.length > maxLen) maxLen = val.length;
+      }
+      return Math.min(36, Math.max(6, Math.max(estimateHeaderColWidth(h) - 2, maxLen + 2)));
     });
     writer.beginSheet(sheet.name, sheet.headers, colWidths);
 
@@ -2207,8 +2462,9 @@ export async function exportCombinedSheetsXlsx(
     for (let i = 0; i < totalToProcess; i++) {
       const row = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
       if (!row) continue;
+      if (stripGrandTotal && isGrandTotalRow(row)) continue;
 
-      // Build canonical dedup signature over formatted values
+      // Build canonical dedup signature over formatted values (preserves 1 blank separator row)
       let sig = '';
       for (let c = 0; c < colCount; c++) {
         if (c > 0) sig += '\x1f';
@@ -2227,128 +2483,86 @@ export async function exportCombinedSheetsXlsx(
           types[c] = 0;
           strVals[c] = '';
           numVals[c] = 0;
-          styles[c] = textStyle;
+          styles[c] = generalStyle;
           continue;
         }
 
-        // MSISDN: text-safe without scientific notation or losing leading zeros
+        // MSISDN: keep clean digits without scientific notation or losing leading zeros (General style)
         if (isMsisdnCol[c]) {
-          const cleanMsisdn = normalizeMsisdnText(trimmed);
-          if (
-            formats[c] === 'int' &&
-            /^[1-9]\d{0,14}$/.test(cleanMsisdn)
-          ) {
-            types[c] = 2;
-            strVals[c] = '';
-            numVals[c] = Number(cleanMsisdn);
-            styles[c] = intStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = cleanMsisdn;
-            numVals[c] = 0;
-            styles[c] = textStyle;
-          }
+          types[c] = 1;
+          strVals[c] = normalizeMsisdnText(trimmed);
+          numVals[c] = 0;
+          styles[c] = generalStyle;
           continue;
         }
 
         const fmt = formats[c];
-        if (fmt === 'int') {
+        if (fmt === 'percentage') {
+          const p = parsePercentageValue(trimmed);
+          if (p !== null) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = p;
+            styles[c] = pctStyle;
+          } else {
+            types[c] = 1;
+            strVals[c] = raw;
+            numVals[c] = 0;
+            styles[c] = generalStyle;
+          }
+        } else if (fmt === 'int') {
           const n = parseNumericValue(trimmed);
           if (n !== null) {
             types[c] = 2;
             strVals[c] = '';
             numVals[c] = Math.round(n);
-            styles[c] = intStyle;
+            styles[c] = generalStyle;
           } else {
             types[c] = 1;
             strVals[c] = raw;
             numVals[c] = 0;
-            styles[c] = textStyle;
+            styles[c] = generalStyle;
           }
-        } else if (fmt === 'number') {
+        } else if (fmt === 'number' || fmt === 'currency') {
           const n = parseNumericValue(trimmed);
           if (n !== null) {
             types[c] = 2;
             strVals[c] = '';
             numVals[c] = n;
-            styles[c] = Number.isInteger(n) ? intStyle : decStyle;
+            styles[c] = generalStyle;
           } else {
             types[c] = 1;
             strVals[c] = raw;
             numVals[c] = 0;
-            styles[c] = textStyle;
-          }
-        } else if (fmt === 'currency') {
-          const n = parseNumericValue(trimmed);
-          if (n !== null) {
-            types[c] = 2;
-            strVals[c] = '';
-            numVals[c] = n;
-            styles[c] = currStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = raw;
-            numVals[c] = 0;
-            styles[c] = textStyle;
+            styles[c] = generalStyle;
           }
         } else if (fmt === 'date') {
-          const iso = extractDateOnly(trimmed, 'DMY');
-          const serial = iso ? isoDateToExcelSerial(iso) : null;
-          if (serial !== null) {
-            types[c] = 2;
-            strVals[c] = '';
-            numVals[c] = serial;
-            styles[c] = dateStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = iso ?? raw;
-            numVals[c] = 0;
-            styles[c] = textStyle;
-          }
+          types[c] = 1;
+          strVals[c] = extractDateOnly(trimmed, 'DMY') ?? raw;
+          numVals[c] = 0;
+          styles[c] = generalStyle;
         } else if (fmt === 'datetime64') {
-          const serial = isoDateTimeToExcelSerial(trimmed);
-          if (serial !== null) {
-            types[c] = 2;
-            strVals[c] = '';
-            numVals[c] = serial;
-            styles[c] = dateTimeStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = raw;
-            numVals[c] = 0;
-            styles[c] = textStyle;
-          }
+          types[c] = 1;
+          strVals[c] = formatDateTimeIso(trimmed) ?? raw;
+          numVals[c] = 0;
+          styles[c] = generalStyle;
         } else if (fmt === 'duration') {
           const dur = formatDurationHms(trimmed);
-          if (dur) {
-            types[c] = 2;
-            strVals[c] = '';
-            numVals[c] = dur.seconds / 86_400;
-            styles[c] = durationStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = raw;
-            numVals[c] = 0;
-            styles[c] = textStyle;
-          }
+          types[c] = 1;
+          strVals[c] = dur ? dur.formatted : raw;
+          numVals[c] = 0;
+          styles[c] = generalStyle;
         } else if (fmt === 'boolean') {
           const b = parseBooleanValue(trimmed);
-          if (b !== null) {
-            types[c] = 3;
-            strVals[c] = '';
-            numVals[c] = b ? 1 : 0;
-            styles[c] = textStyle;
-          } else {
-            types[c] = 1;
-            strVals[c] = raw;
-            numVals[c] = 0;
-            styles[c] = textStyle;
-          }
+          types[c] = 1;
+          strVals[c] = b === null ? raw : b ? 'TRUE' : 'FALSE';
+          numVals[c] = 0;
+          styles[c] = generalStyle;
         } else {
           types[c] = 1;
           strVals[c] = raw;
           numVals[c] = 0;
-          styles[c] = textStyle;
+          styles[c] = generalStyle;
         }
       }
       writer.appendTypedRow(types, strVals, numVals, styles, colCount);
