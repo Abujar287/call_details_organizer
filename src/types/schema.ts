@@ -493,7 +493,10 @@ export type AllExportFileKey =
   | 'dispositionWise'
   | 'uniqueDisposition'
   | 'outOfAreaNeverCallAgain'
-  | 'allOutputData';
+  | 'allOutputData'
+  | 'customerStatusCsv'
+  | 'customerStatusExcel'
+  | 'combinedRawZip';
 
 export interface AllExportProgressState {
   key: AllExportFileKey;

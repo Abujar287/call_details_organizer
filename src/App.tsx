@@ -4125,6 +4125,7 @@ export default function App() {
     (key: AllExportFileKey, format: ExportFormat) => {
       if (combinerFiles.length === 0) return;
       const worker = ensureWorker();
+      const customCols = combinerColumnsRef.current;
       setAllExportError(null);
       setActiveAllExportKey(key);
       setAllExportProgress({
@@ -4138,11 +4139,21 @@ export default function App() {
         format,
         files: combinerFiles.map((f) => ({ id: f.id, file: f.file })),
         applyRules: combinerApplyRules,
+        globalStrategy: globalErrorHandling,
         overrides: combinerOverrides,
         wrapupMap: combinerWrapupMap,
+        customColumns: customCols.length > 0 ? customCols : undefined,
+        autoFix: combinerAutoFixRef.current,
       });
     },
-    [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, ensureWorker]
+    [
+      combinerFiles,
+      combinerApplyRules,
+      globalErrorHandling,
+      combinerOverrides,
+      combinerWrapupMap,
+      ensureWorker,
+    ]
   );
 
   const handleExportWorkbook = useCallback(
@@ -4161,6 +4172,7 @@ export default function App() {
     (key: AllExportFileKey) => {
       if (combinerFiles.length === 0) return;
       const worker = ensureWorker();
+      const customCols = combinerColumnsRef.current;
       setAllExportError(null);
       setActiveAllExportPreviewKey(key);
       setIsLoadingAllExportPreview(true);
@@ -4169,11 +4181,21 @@ export default function App() {
         key,
         files: combinerFiles.map((f) => ({ id: f.id, file: f.file })),
         applyRules: combinerApplyRules,
+        globalStrategy: globalErrorHandling,
         overrides: combinerOverrides,
         wrapupMap: combinerWrapupMap,
+        customColumns: customCols.length > 0 ? customCols : undefined,
+        autoFix: combinerAutoFixRef.current,
       });
     },
-    [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, ensureWorker]
+    [
+      combinerFiles,
+      combinerApplyRules,
+      globalErrorHandling,
+      combinerOverrides,
+      combinerWrapupMap,
+      ensureWorker,
+    ]
   );
 
   const handleCloseAllExportPreview = useCallback(() => {

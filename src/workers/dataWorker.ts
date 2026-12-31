@@ -73,7 +73,7 @@ import {
   validateFileAgainstStandardSchema,
   type PreparedExcelColumnMeta,
 } from '../utils/typeEngine';
-import { FastXlsxWriter, estimateHeaderColWidth } from '../utils/fastXlsx';
+import { FastXlsxWriter, StreamingZipBuilder, estimateHeaderColWidth } from '../utils/fastXlsx';
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
@@ -3238,6 +3238,43 @@ async function fixCombinedErrors(
  * into a single combined CSV (direct-to-disk FileSystemWritableFileStream for 20M–30M rows,
  * or 1-byte Uint8Array Blob fallback) or multi-sheet XLSX (auto-split every 1,000,000 rows).
  */
+function computeRawZipColumnIndices(
+  headers: string[],
+  excludeSourceFile: boolean,
+  startAtUniversalDate: boolean
+): number[] {
+  let startIdx = 0;
+  if (startAtUniversalDate) {
+    const found = headers.findIndex((h) => {
+      const k = normKey(h);
+      return (
+        k === 'universaldatetime' ||
+        k === 'universaldate' ||
+        k.startsWith('universaldate')
+      );
+    });
+    if (found >= 0) startIdx = found;
+  }
+  const indices: number[] = [];
+  for (let i = startIdx; i < headers.length; i++) {
+    if (excludeSourceFile && normKey(headers[i]) === 'sourcefile') continue;
+    indices.push(i);
+  }
+  if (indices.length > 0) return indices;
+  return headers
+    .map((h, i) => ({ h, i }))
+    .filter(({ h }) => !excludeSourceFile || normKey(h) !== 'sourcefile')
+    .map(({ i }) => i);
+}
+
+interface RawZipExportConfig {
+  excludeSourceFile: boolean;
+  startAtUniversalDate: boolean;
+  innerFileName: string;
+  zipFileName: string;
+  emitAllExportKey: AllExportFileKey;
+}
+
 async function combineMultipleFiles(
   files: CombinerFileInput[],
   format: ExportFormat,
@@ -3249,7 +3286,8 @@ async function combineMultipleFiles(
   fileHandle?: FileSystemFileHandle,
   wrapupMap?: WrapupMapping,
   customColumns?: ColumnConfig[],
-  autoFix?: CombinedAutoFixOptions
+  autoFix?: CombinedAutoFixOptions,
+  rawZipConfig?: RawZipExportConfig
 ) {
   if (!files || files.length === 0) {
     throw new Error('Please add at least one file to combine.');
@@ -3311,17 +3349,39 @@ async function combineMultipleFiles(
     return cached ?? [];
   };
 
+  const rawZipKeepIndices = rawZipConfig
+    ? computeRawZipColumnIndices(
+        columns.map((c) => c.name),
+        rawZipConfig.excludeSourceFile,
+        rawZipConfig.startAtUniversalDate
+      )
+    : null;
+  const zipCsvChunks: Uint8Array[] = [];
+
   if (format === 'csv') {
-    if (fileHandle) {
-      writable = await fileHandle.createWritable();
-    }
-    const headerStr = columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n';
-    if (writable) {
-      if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
-      await writable.write(encoder.encode(headerStr));
+    if (rawZipConfig && rawZipKeepIndices) {
+      const headerStr =
+        rawZipKeepIndices.map((ci) => escapeCsvCell(columns[ci].name)).join(',') + '\r\n';
+      if (includeBom) zipCsvChunks.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+      zipCsvChunks.push(encoder.encode(headerStr));
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_PROGRESS',
+        key: rawZipConfig.emitAllExportKey,
+        phase: 'Preparing combined raw CSV…',
+        percent: 8,
+      });
     } else {
-      if (includeBom) csvParts.push('\uFEFF');
-      csvParts.push(headerStr);
+      if (fileHandle) {
+        writable = await fileHandle.createWritable();
+      }
+      const headerStr = columns.map((c) => escapeCsvCell(c.name)).join(',') + '\r\n';
+      if (writable) {
+        if (includeBom) await writable.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+        await writable.write(encoder.encode(headerStr));
+      } else {
+        if (includeBom) csvParts.push('\uFEFF');
+        csvParts.push(headerStr);
+      }
     }
   } else {
     xlsxWriter = new FastXlsxWriter();
@@ -3723,14 +3783,24 @@ async function combineMultipleFiles(
       seen.add(dedupKey);
 
       if (format === 'csv') {
-        let line = escapeCsvCell(dedupCells[0] ?? '');
-        for (let c = 1; c < totalColCount; c++) {
-          line += ',' + escapeCsvCell(dedupCells[c] ?? '');
+        let line: string;
+        if (rawZipKeepIndices && rawZipKeepIndices.length > 0) {
+          line = escapeCsvCell(dedupCells[rawZipKeepIndices[0]] ?? '');
+          for (let c = 1; c < rawZipKeepIndices.length; c++) {
+            line += ',' + escapeCsvCell(dedupCells[rawZipKeepIndices[c]] ?? '');
+          }
+        } else {
+          line = escapeCsvCell(dedupCells[0] ?? '');
+          for (let c = 1; c < totalColCount; c++) {
+            line += ',' + escapeCsvCell(dedupCells[c] ?? '');
+          }
         }
         csvBuf.push(line);
         if (csvBuf.length >= 32_768) {
           const joined = csvBuf.join('\r\n') + '\r\n';
-          if (writable) {
+          if (rawZipConfig) {
+            zipCsvChunks.push(encoder.encode(joined));
+          } else if (writable) {
             pendingWriteChunks.push(encoder.encode(joined).buffer as ArrayBuffer);
             await flushWritableCsvChunks();
           } else {
@@ -3794,11 +3864,35 @@ async function combineMultipleFiles(
   if (format === 'csv') {
     if (csvBuf.length > 0) {
       const tailStr = csvBuf.join('\r\n');
-      if (writable) {
+      if (rawZipConfig) {
+        zipCsvChunks.push(encoder.encode(tailStr));
+      } else if (writable) {
         await writable.write(encoder.encode(tailStr));
       } else {
         csvParts.push(tailStr);
       }
+    }
+    if (rawZipConfig) {
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_PROGRESS',
+        key: rawZipConfig.emitAllExportKey,
+        phase: `Packaging ${rawZipConfig.innerFileName} into ZIP…`,
+        percent: 95,
+        rowsDone: totalCombinedRows,
+        totalRows: totalCombinedRows,
+      });
+      const zip = new StreamingZipBuilder();
+      await zip.addEntryFromChunks(rawZipConfig.innerFileName, zipCsvChunks);
+      const blob = zip.buildBlob('application/zip');
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_READY',
+        key: rawZipConfig.emitAllExportKey,
+        blob,
+        fileName: rawZipConfig.zipFileName,
+        totalRows: totalCombinedRows,
+        splitSheets: 1,
+      });
+      return;
     }
     if (writable) {
       await writable.close();
@@ -11002,6 +11096,7 @@ async function exportCustomerMapping(
     sortDir?: 'asc' | 'desc';
     leadSourceFilter?: string;
     expectedTotalRows?: number;
+    emitAllExportKey?: AllExportFileKey;
   }
 ) {
   if (!customerMappingCache) {
@@ -11179,13 +11274,25 @@ async function exportCustomerMapping(
         const now = performance.now();
         if (now - lastEmit > 100) {
           const scanned = pos - exportStart + 1;
-          self.postMessage({
-            type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-            phase: filter.active ? 'Exporting filtered CSV…' : 'Exporting Customer Mapping CSV…',
-            percent: Math.min(97, Math.round((scanned / Math.max(1, scanTotal)) * 97)),
-            rowsDone: exportedCount,
-            totalRows: progressTotal,
-          });
+          const pct = Math.min(97, Math.round((scanned / Math.max(1, scanTotal)) * 97));
+          if (options?.emitAllExportKey) {
+            self.postMessage({
+              type: 'ALL_EXPORT_FILES_PROGRESS',
+              key: options.emitAllExportKey,
+              phase: 'Exporting Customer Status CSV…',
+              percent: pct,
+              rowsDone: exportedCount,
+              totalRows: progressTotal,
+            });
+          } else {
+            self.postMessage({
+              type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+              phase: filter.active ? 'Exporting filtered CSV…' : 'Exporting Customer Mapping CSV…',
+              percent: pct,
+              rowsDone: exportedCount,
+              totalRows: progressTotal,
+            });
+          }
           lastEmit = now;
         }
       }
@@ -11199,32 +11306,65 @@ async function exportCustomerMapping(
 
     if (writable) {
       await writable.close();
+      if (options?.emitAllExportKey) {
+        self.postMessage({
+          type: 'ALL_EXPORT_FILES_READY',
+          key: options.emitAllExportKey,
+          streamedToDisk: true,
+          fileName: finalName,
+          totalRows: exportedCount,
+          splitSheets: 1,
+        });
+      } else {
+        self.postMessage({
+          type: 'CUSTOMER_MAPPING_EXPORT_READY',
+          streamedToDisk: true,
+          fileName: finalName,
+          totalRows: exportedCount,
+          splitSheets: 1,
+        });
+      }
+      return;
+    }
+
+    if (options?.emitAllExportKey) {
       self.postMessage({
-        type: 'CUSTOMER_MAPPING_EXPORT_READY',
-        streamedToDisk: true,
+        type: 'ALL_EXPORT_FILES_PROGRESS',
+        key: options.emitAllExportKey,
+        phase: 'Preparing CSV download…',
+        percent: 99,
+        rowsDone: exportedCount,
+        totalRows: exportedCount,
+      });
+    } else {
+      self.postMessage({
+        type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+        phase: 'Preparing CSV download…',
+        percent: 99,
+        rowsDone: exportedCount,
+        totalRows: exportedCount,
+      });
+    }
+
+    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
+    if (options?.emitAllExportKey) {
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_READY',
+        key: options.emitAllExportKey,
+        blob,
         fileName: finalName,
         totalRows: exportedCount,
         splitSheets: 1,
       });
-      return;
+    } else {
+      self.postMessage({
+        type: 'CUSTOMER_MAPPING_EXPORT_READY',
+        blob,
+        fileName: finalName,
+        totalRows: exportedCount,
+        splitSheets: 1,
+      });
     }
-
-    self.postMessage({
-      type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-      phase: 'Preparing CSV download…',
-      percent: 99,
-      rowsDone: exportedCount,
-      totalRows: exportedCount,
-    });
-
-    const blob = new Blob(parts, { type: 'text/csv;charset=utf-8;' });
-    self.postMessage({
-      type: 'CUSTOMER_MAPPING_EXPORT_READY',
-      blob,
-      fileName: finalName,
-      totalRows: exportedCount,
-      splitSheets: 1,
-    });
     return;
   }
 
@@ -11402,25 +11542,48 @@ async function exportCustomerMapping(
       const now = performance.now();
       if (now - lastXlsxEmit > 140) {
         const scanned = pos - exportStart + 1;
-        self.postMessage({
-          type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-          phase: `Building Excel (${exportedCount.toLocaleString()} / ${progressTotal.toLocaleString()})…`,
-          percent: Math.min(95, Math.round((scanned / Math.max(1, scanTotal)) * 95)),
-          rowsDone: exportedCount,
-          totalRows: progressTotal,
-        });
+        const pct = Math.min(95, Math.round((scanned / Math.max(1, scanTotal)) * 95));
+        if (options?.emitAllExportKey) {
+          self.postMessage({
+            type: 'ALL_EXPORT_FILES_PROGRESS',
+            key: options.emitAllExportKey,
+            phase: `Building Excel (${exportedCount.toLocaleString()} / ${progressTotal.toLocaleString()})…`,
+            percent: pct,
+            rowsDone: exportedCount,
+            totalRows: progressTotal,
+          });
+        } else {
+          self.postMessage({
+            type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+            phase: `Building Excel (${exportedCount.toLocaleString()} / ${progressTotal.toLocaleString()})…`,
+            percent: pct,
+            rowsDone: exportedCount,
+            totalRows: progressTotal,
+          });
+        }
         lastXlsxEmit = now;
       }
     }
   }
 
-  self.postMessage({
-    type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
-    phase: 'Finalizing Excel workbook…',
-    percent: 96,
-    rowsDone: exportedCount,
-    totalRows: exportedCount,
-  });
+  if (options?.emitAllExportKey) {
+    self.postMessage({
+      type: 'ALL_EXPORT_FILES_PROGRESS',
+      key: options.emitAllExportKey,
+      phase: 'Finalizing Excel workbook…',
+      percent: 96,
+      rowsDone: exportedCount,
+      totalRows: exportedCount,
+    });
+  } else {
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_EXPORT_PROGRESS',
+      phase: 'Finalizing Excel workbook…',
+      percent: 96,
+      rowsDone: exportedCount,
+      totalRows: exportedCount,
+    });
+  }
 
   const blob = await writer.buildBlob();
 
@@ -11428,23 +11591,45 @@ async function exportCustomerMapping(
     const writable = await fileHandle.createWritable();
     await writable.write(blob);
     await writable.close();
+    if (options?.emitAllExportKey) {
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_READY',
+        key: options.emitAllExportKey,
+        streamedToDisk: true,
+        fileName: finalName,
+        totalRows: exportedCount,
+        splitSheets: sheetIdx,
+      });
+    } else {
+      self.postMessage({
+        type: 'CUSTOMER_MAPPING_EXPORT_READY',
+        streamedToDisk: true,
+        fileName: finalName,
+        totalRows: exportedCount,
+        splitSheets: sheetIdx,
+      });
+    }
+    return;
+  }
+
+  if (options?.emitAllExportKey) {
     self.postMessage({
-      type: 'CUSTOMER_MAPPING_EXPORT_READY',
-      streamedToDisk: true,
+      type: 'ALL_EXPORT_FILES_READY',
+      key: options.emitAllExportKey,
+      blob,
       fileName: finalName,
       totalRows: exportedCount,
       splitSheets: sheetIdx,
     });
-    return;
+  } else {
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_EXPORT_READY',
+      blob,
+      fileName: finalName,
+      totalRows: exportedCount,
+      splitSheets: sheetIdx,
+    });
   }
-
-  self.postMessage({
-    type: 'CUSTOMER_MAPPING_EXPORT_READY',
-    blob,
-    fileName: finalName,
-    totalRows: exportedCount,
-    splitSheets: sheetIdx,
-  });
 }
 
 function buildNormalizedWrapupLookup(wrapupMap?: WrapupMapping): Map<string, string> {
@@ -11862,6 +12047,56 @@ function getAllOutputCachedData(store: CustomerMappingStore): AllOutputPrecomput
   return allOutputPrecomputedCache;
 }
 
+const DND_PIVOT_HEADERS = [
+  'Cam Tagged',
+  'MetaBiz DND',
+  'Manual Exclude',
+  'Never Call Again',
+  'Out of Area',
+] as const;
+
+function buildDndPivotColumns(allDndRows: Array<{ msisdn: string; status: string }>): {
+  headers: string[];
+  columns: [string[], string[], string[], string[], string[]];
+  maxLen: number;
+} {
+  const camTagged: string[] = [];
+  const metaBiz: string[] = [];
+  const manualExclude: string[] = [];
+  const neverCall: string[] = [];
+  const outOfArea: string[] = [];
+
+  for (let i = 0; i < allDndRows.length; i++) {
+    const item = allDndRows[i];
+    const st = item.status.toLowerCase();
+    if (st.includes('kam') || st.includes('cam tag')) {
+      camTagged.push(item.msisdn);
+    } else if (st.includes('meta')) {
+      metaBiz.push(item.msisdn);
+    } else if (st.includes('manual')) {
+      manualExclude.push(item.msisdn);
+    } else if (st.includes('never')) {
+      neverCall.push(item.msisdn);
+    } else if (st.includes('out')) {
+      outOfArea.push(item.msisdn);
+    }
+  }
+
+  const maxLen = Math.max(
+    camTagged.length,
+    metaBiz.length,
+    manualExclude.length,
+    neverCall.length,
+    outOfArea.length
+  );
+
+  return {
+    headers: [...DND_PIVOT_HEADERS],
+    columns: [camTagged, metaBiz, manualExclude, neverCall, outOfArea],
+    maxLen,
+  };
+}
+
 async function buildAllOutputDataWorkbook(): Promise<Blob> {
   const store = customerMappingCache;
   if (!store) throw new Error('Customer Mapping Data is not built yet.');
@@ -11906,54 +12141,18 @@ async function buildAllOutputDataWorkbook(): Promise<Blob> {
   }
   await writer.finishSheet();
 
-  return await writer.buildBlob();
-}
-
-async function buildDndWorkbook(): Promise<Blob> {
-  const store = customerMappingCache;
-  if (!store) throw new Error('Customer Mapping Data is not built yet.');
-  const writer = new FastXlsxWriter();
-  const textStyle = writer.registerStyle('@');
-
-  const allDndRows = computeAllDndRows(store);
-  const camTagList: string[] = [];
-  const metaBizList: string[] = [];
-  const neverCallList: string[] = [];
-  const outOfAreaList: string[] = [];
-
-  for (const item of allDndRows) {
-    const st = item.status.toLowerCase();
-    if (st.includes('kam') || st.includes('manual')) {
-      camTagList.push(item.msisdn);
-    } else if (st.includes('meta')) {
-      metaBizList.push(item.msisdn);
-    } else if (st.includes('never')) {
-      neverCallList.push(item.msisdn);
-    } else if (st.includes('out')) {
-      outOfAreaList.push(item.msisdn);
-    }
-  }
-
-  const maxLen = Math.max(
-    camTagList.length,
-    metaBizList.length,
-    neverCallList.length,
-    outOfAreaList.length
-  );
-
-  writer.beginSheet(
-    'DND Summary',
-    ['Cam Tag', 'MetaBiz DND', 'Never Call Again', 'Out of Area'],
-    [20, 20, 20, 20]
-  );
-
-  for (let i = 0; i < maxLen; i++) {
+  // Sheet 4: dnd (5 columns A-E pivoted from all_dnd)
+  const dndPivot = buildDndPivotColumns(allDndRows);
+  writer.beginSheet('dnd', dndPivot.headers, [20, 20, 20, 20, 20]);
+  const [c0, c1, c2, c3, c4] = dndPivot.columns;
+  for (let i = 0; i < dndPivot.maxLen; i++) {
     const r = writer.getNextRowNum();
     let rowXml = '';
-    if (camTagList[i]) rowXml += FastXlsxWriter.cellString(0, r, camTagList[i], textStyle);
-    if (metaBizList[i]) rowXml += FastXlsxWriter.cellString(1, r, metaBizList[i], textStyle);
-    if (neverCallList[i]) rowXml += FastXlsxWriter.cellString(2, r, neverCallList[i], textStyle);
-    if (outOfAreaList[i]) rowXml += FastXlsxWriter.cellString(3, r, outOfAreaList[i], textStyle);
+    if (c0[i]) rowXml += FastXlsxWriter.cellString(0, r, c0[i], textStyle);
+    if (c1[i]) rowXml += FastXlsxWriter.cellString(1, r, c1[i], textStyle);
+    if (c2[i]) rowXml += FastXlsxWriter.cellString(2, r, c2[i], textStyle);
+    if (c3[i]) rowXml += FastXlsxWriter.cellString(3, r, c3[i], textStyle);
+    if (c4[i]) rowXml += FastXlsxWriter.cellString(4, r, c4[i], textStyle);
     writer.appendRawRow(rowXml);
   }
   await writer.finishSheet();
@@ -11961,15 +12160,145 @@ async function buildDndWorkbook(): Promise<Blob> {
   return await writer.buildBlob();
 }
 
+async function buildDndWorkbook(): Promise<Blob> {
+  const store = customerMappingCache;
+  if (!store) throw new Error('Customer Mapping Data is not built yet.');
+  const cached = getAllOutputCachedData(store);
+  const dndPivot = buildDndPivotColumns(cached.allDnd);
+  const writer = new FastXlsxWriter();
+  const textStyle = writer.registerStyle('@');
+
+  writer.beginSheet('dnd', dndPivot.headers, [20, 20, 20, 20, 20]);
+  const [c0, c1, c2, c3, c4] = dndPivot.columns;
+  for (let i = 0; i < dndPivot.maxLen; i++) {
+    const r = writer.getNextRowNum();
+    let rowXml = '';
+    if (c0[i]) rowXml += FastXlsxWriter.cellString(0, r, c0[i], textStyle);
+    if (c1[i]) rowXml += FastXlsxWriter.cellString(1, r, c1[i], textStyle);
+    if (c2[i]) rowXml += FastXlsxWriter.cellString(2, r, c2[i], textStyle);
+    if (c3[i]) rowXml += FastXlsxWriter.cellString(3, r, c3[i], textStyle);
+    if (c4[i]) rowXml += FastXlsxWriter.cellString(4, r, c4[i], textStyle);
+    writer.appendRawRow(rowXml);
+  }
+  await writer.finishSheet();
+
+  return await writer.buildBlob();
+}
+
+function buildCustomerMappingPreviewRow(
+  store: CustomerMappingStore,
+  idx: number,
+  hasRecentCols: boolean
+): string[] {
+  const strTable = store.joinedStrTable;
+  const msisdn = getStoreMsisdnStr(store, idx);
+  const dialed = store.dialed[idx];
+  const ans = store.ans[idx];
+  const notRequiredNow = store.notRequiredNow[idx];
+  const disconnectedCall = store.disconnectedCall[idx];
+  const ansRatio = dialed > 0 && ans > 0 ? String(Number((ans / dialed).toFixed(6))) : '';
+  const notReqRatio = ans > 0 && notRequiredNow > 0 ? String(Number((notRequiredNow / ans).toFixed(6))) : '';
+  const discRatio = ans > 0 && disconnectedCall > 0 ? String(Number((disconnectedCall / ans).toFixed(6))) : '';
+  const ocVal = store.orderCountArr[idx];
+  const tsVal = store.tsOrderArr[idx];
+  const leadConvRatio = computeLeadConversionRatio(ans, tsVal);
+  const talkMs = store.lastTalkingDateMsArr[idx];
+  const talkDate =
+    Number.isFinite(talkMs) && talkMs > 0 ? (store.lastTalkingDateArr[idx] ?? '') : '';
+  const lifetimeTotalTalkSec = dialed > 0 ? (store.totalTalkSec[idx] ?? 0) : 0;
+  const lifetimeAvgTalkSec = ans > 0 ? lifetimeTotalTalkSec / ans : 0;
+
+  const row: string[] = [
+    msisdn,
+    String(dialed),
+    String(ans),
+    String(store.s30[idx]),
+    String(store.s30Plus[idx]),
+    String(store.s45Plus[idx]),
+    String(store.s80Plus[idx]),
+    String(store.midnight[idx]),
+    String(store.earlyMorning[idx]),
+    String(store.morning[idx]),
+    String(store.noon[idx]),
+    String(store.afternoon[idx]),
+    String(store.evening[idx]),
+    String(store.night[idx]),
+    computeTimePeriodSummary(store, idx),
+    ansRatio,
+    formatTalkTimeSeconds(lifetimeTotalTalkSec),
+    formatTalkTimeSeconds(lifetimeAvgTalkSec),
+    String(store.foundMonthCountArr[idx]),
+    strTable[store.categoryIdArr[idx]] ?? 'No Answer',
+    talkDate,
+    computeFinalCallStatus(store, idx),
+    Number.isNaN(ocVal) ? '' : String(ocVal),
+    Number.isNaN(tsVal) ? '' : String(tsVal),
+    leadConvRatio === null ? '' : String(leadConvRatio),
+    strTable[store.statusDetailsIdArr[idx]] ?? '',
+    notRequiredNow > 0 ? String(notRequiredNow) : '',
+    disconnectedCall > 0 ? String(disconnectedCall) : '',
+    notReqRatio,
+    discRatio,
+    strTable[store.dndIdArr[idx]] ?? 'Non DND',
+    strTable[store.leadMappingIdArr[idx]] ?? 'Internal Lead',
+  ];
+
+  if (hasRecentCols) {
+    const rDial = store.recentDial[idx] ?? 0;
+    const rAns = store.recentAns[idx] ?? 0;
+    const rIsNoDial = rDial === 0;
+    if (rIsNoDial) {
+      row.push('', '', '', 'No Dial', 'No Dial', '', '', '');
+    } else {
+      const rAnsRatio = rAns > 0 ? String(Number((rAns / rDial).toFixed(6))) : '';
+      const rTimePeriod = computeRecentTimePeriod(store, idx);
+      const rCategory = getCachedRecentCategory(
+        store,
+        idx,
+        Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+        strTable[store.leadMappingIdArr[idx]] ?? 'Internal Lead'
+      );
+      const rFinalCallStatus = computeRecentFinalCallStatus(store, idx);
+      const rTotalTalkSec = store.recentTotalTalkSec[idx] ?? 0;
+      const rAvgTalkSec = rAns > 0 ? rTotalTalkSec / rAns : 0;
+      row.push(
+        String(rDial),
+        String(rAns),
+        rAnsRatio,
+        rTimePeriod,
+        rCategory,
+        rFinalCallStatus,
+        formatTalkTimeSeconds(rTotalTalkSec),
+        formatTalkTimeSeconds(rAvgTalkSec)
+      );
+    }
+  }
+
+  return row;
+}
+
 async function exportAllFilesItem(params: {
   key: AllExportFileKey;
   format: ExportFormat;
   files: CombinerFileInput[];
   applyRules: boolean;
+  globalStrategy?: ErrorHandlingStrategy;
   overrides?: RowOverrideMap;
   wrapupMap?: WrapupMapping;
+  customColumns?: ColumnConfig[];
+  autoFix?: CombinedAutoFixOptions;
 }) {
-  const { key, format, files, applyRules, overrides, wrapupMap } = params;
+  const {
+    key,
+    format,
+    files,
+    applyRules,
+    globalStrategy,
+    overrides,
+    wrapupMap,
+    customColumns,
+    autoFix,
+  } = params;
 
   if (key === 'allOutputData') {
     const blob = await buildAllOutputDataWorkbook();
@@ -11979,6 +12308,54 @@ async function exportAllFilesItem(params: {
       blob,
       fileName: 'all_output_data.xlsx',
     });
+    return;
+  }
+
+  if (key === 'customerStatusCsv') {
+    await exportCustomerMapping(
+      'csv',
+      'customer_status_new.csv',
+      true,
+      undefined,
+      undefined,
+      { emitAllExportKey: 'customerStatusCsv' }
+    );
+    return;
+  }
+
+  if (key === 'customerStatusExcel') {
+    await exportCustomerMapping(
+      'xlsx',
+      'Shift Price Customer Status New.xlsx',
+      false,
+      undefined,
+      undefined,
+      { emitAllExportKey: 'customerStatusExcel' }
+    );
+    return;
+  }
+
+  if (key === 'combinedRawZip') {
+    await combineMultipleFiles(
+      files,
+      'csv',
+      'all_call_raw_new',
+      true,
+      applyRules,
+      globalStrategy ?? 'keep',
+      overrides,
+      undefined,
+      wrapupMap,
+      customColumns,
+      autoFix,
+      {
+        excludeSourceFile: true,
+        startAtUniversalDate: true,
+        innerFileName: 'all_call_raw_new.csv',
+        zipFileName: 'all_call_raw_new.zip',
+        emitAllExportKey: 'combinedRawZip',
+      }
+    );
     return;
   }
 
@@ -12277,10 +12654,178 @@ async function previewAllFilesItem(params: {
   key: AllExportFileKey;
   files: CombinerFileInput[];
   applyRules: boolean;
+  globalStrategy?: ErrorHandlingStrategy;
   overrides?: RowOverrideMap;
   wrapupMap?: WrapupMapping;
+  customColumns?: ColumnConfig[];
+  autoFix?: CombinedAutoFixOptions;
 }) {
-  const { key, files, applyRules, overrides, wrapupMap } = params;
+  const {
+    key,
+    files,
+    applyRules,
+    globalStrategy,
+    overrides,
+    wrapupMap,
+    autoFix,
+  } = params;
+
+  if (key === 'customerStatusCsv' || key === 'customerStatusExcel') {
+    const store = customerMappingCache;
+    if (!store) {
+      throw new Error('Customer Mapping Data is not built yet. Build Customer Mapping Data first.');
+    }
+    if (!store.joinedValid) {
+      syncOrderedStatsOnStore(store);
+    }
+    const hasRecentCols = Boolean(store.recentRangeLabel && store.recentRangeLabel.trim());
+    const headers = buildCustomerMappingHeaders(store.recentRangeLabel);
+    const limit = Math.min(store.count, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const rows: string[][] = [];
+    for (let pos = 0; pos < limit; pos++) {
+      rows.push(buildCustomerMappingPreviewRow(store, store.sortedIndices[pos], hasRecentCols));
+    }
+    const isCsv = key === 'customerStatusCsv';
+    self.postMessage({
+      type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+      key,
+      title: isCsv
+        ? 'Shift Price Customer Status New (CSV)'
+        : 'Shift Price Customer Status New (Excel)',
+      fileBaseName: isCsv ? 'customer_status_new.csv' : 'Shift Price Customer Status New.xlsx',
+      headers,
+      rows,
+      totalRows: store.count,
+      truncated: store.count > limit,
+    });
+    return;
+  }
+
+  if (key === 'combinedRawZip') {
+    if (!files || files.length === 0) {
+      throw new Error('No call-details files loaded.');
+    }
+    const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+    if (combinedPreviewPlanCache) {
+      const plan = combinedPreviewPlanCache;
+      const keepIndices = computeRawZipColumnIndices(plan.outHeaders, true, true);
+      const headers = keepIndices.map((i) => plan.outHeaders[i]);
+      const metas: CachedCombinerFileIndex[] = [];
+      for (let f = 0; f < files.length; f++) {
+        metas.push(await ensureCombinerFileIndexed(files[f].id, files[f].file));
+      }
+      const fileColToUnifieds = metas.map((m) =>
+        m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
+      );
+      const limit = Math.min(plan.totalUniqueRows, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+      const rows: string[][] = [];
+      for (let g = 0; g < limit; g++) {
+        const fIdx = plan.fileIdxs[g];
+        const rIdx = plan.rowIndices[g];
+        const meta = metas[fIdx];
+        const fileColToUnified = fileColToUnifieds[fIdx];
+        const aligned = new Array<string>(plan.unifiedHeaders.length).fill('');
+        if (meta.ext !== 'csv') {
+          const ex = await ensureExcelLoadedForCombinerPreview(meta.id, files[fIdx].file);
+          const sRow = ex.dense[ex.startRow + rIdx];
+          if (sRow) {
+            for (let c = 0; c < ex.colCount; c++) {
+              const t = fileColToUnified[c];
+              if (t >= 0) aligned[t] = cellToRawString(sRow[ex.startCol + c]);
+            }
+          }
+        } else {
+          const text = await files[fIdx].file
+            .slice(plan.offsets[g], plan.offsets[g] + plan.lens[g])
+            .text();
+          const src = new Array<string>(meta.headers.length);
+          splitCsvLineRangeInto(text, 0, text.length, meta.delimiter, meta.headers.length, src);
+          for (let c = 0; c < fileColToUnified.length; c++) {
+            const t = fileColToUnified[c];
+            if (t >= 0) aligned[t] = src[c] ?? '';
+          }
+        }
+        const ov = hasOverrides ? overrides![`${meta.id}:${rIdx}`] : undefined;
+        const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        const { cells } = toPreviewCells(
+          raw,
+          plan.perFileCols[fIdx],
+          applyRules,
+          globalStrategy ?? 'keep',
+          plan.perFileTimeCtx[fIdx],
+          wrapupMap,
+          autoFix,
+          ov
+        );
+        rows.push(keepIndices.map((ci) => cells[ci]?.display ?? ''));
+      }
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+        key,
+        title: 'Combined Raw Data (all_call_raw_new.csv)',
+        fileBaseName: 'all_call_raw_new.zip',
+        headers,
+        rows,
+        totalRows: plan.totalUniqueRows,
+        truncated: plan.totalUniqueRows > limit,
+      });
+      return;
+    }
+
+    const { unifiedHeaders, unifiedKeyMap } = await buildUnifiedSchema(files);
+    const keepIndices = computeRawZipColumnIndices(unifiedHeaders, true, true);
+    const headers = keepIndices.map((i) => unifiedHeaders[i]);
+    const rows: string[][] = [];
+    let totalRowsEst = 0;
+    for (let f = 0; f < files.length; f++) {
+      const meta = await ensureCombinerFileIndexed(files[f].id, files[f].file);
+      totalRowsEst += meta.rowCount;
+      if (rows.length >= ALL_EXPORT_PREVIEW_ROW_LIMIT) continue;
+      const map = meta.headers.map((h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1);
+      const take = Math.min(meta.rowCount, ALL_EXPORT_PREVIEW_ROW_LIMIT - rows.length);
+      if (meta.ext !== 'csv') {
+        const ex = await ensureExcelLoadedForCombinerPreview(meta.id, files[f].file);
+        for (let r = 0; r < take; r++) {
+          const sRow = ex.dense[ex.startRow + r];
+          const aligned = new Array<string>(unifiedHeaders.length).fill('');
+          if (sRow) {
+            for (let c = 0; c < ex.colCount; c++) {
+              const t = map[c];
+              if (t >= 0) aligned[t] = cellToRawString(sRow[ex.startCol + c]);
+            }
+          }
+          rows.push(keepIndices.map((ci) => aligned[ci] ?? ''));
+        }
+      } else {
+        const sliceEnd = Math.min(files[f].file.size, meta.headerEndByte + 512 * 1024);
+        const text = await files[f].file.slice(meta.headerEndByte, sliceEnd).text();
+        const lines = text.split(/\r?\n/);
+        for (let li = 0; li < lines.length && rows.length < ALL_EXPORT_PREVIEW_ROW_LIMIT; li++) {
+          const line = lines[li];
+          if (!line.trim()) continue;
+          const src = new Array<string>(meta.headers.length);
+          splitCsvLineRangeInto(line, 0, line.length, meta.delimiter, meta.headers.length, src);
+          const aligned = new Array<string>(unifiedHeaders.length).fill('');
+          for (let c = 0; c < map.length; c++) {
+            const t = map[c];
+            if (t >= 0) aligned[t] = src[c] ?? '';
+          }
+          rows.push(keepIndices.map((ci) => aligned[ci] ?? ''));
+        }
+      }
+    }
+    self.postMessage({
+      type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+      key,
+      title: 'Combined Raw Data (all_call_raw_new.csv)',
+      fileBaseName: 'all_call_raw_new.zip',
+      headers,
+      rows,
+      totalRows: totalRowsEst,
+      truncated: totalRowsEst > rows.length,
+    });
+    return;
+  }
 
   if (key === 'allOutputData') {
     const store = customerMappingCache;
@@ -12291,6 +12836,13 @@ async function previewAllFilesItem(params: {
     const allDndSlice = cached.allDnd.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
     const dispWiseSlice = cached.dispositionWise.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
     const uniqueDispSlice = cached.uniqueDisposition.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const dndPivot = buildDndPivotColumns(cached.allDnd);
+    const dndLimit = Math.min(dndPivot.maxLen, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const dndRows: string[][] = [];
+    const [d0, d1, d2, d3, d4] = dndPivot.columns;
+    for (let i = 0; i < dndLimit; i++) {
+      dndRows.push([d0[i] ?? '', d1[i] ?? '', d2[i] ?? '', d3[i] ?? '', d4[i] ?? '']);
+    }
 
     self.postMessage({
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
@@ -12320,6 +12872,12 @@ async function previewAllFilesItem(params: {
           headers: ['Wrap-up (Unique)'],
           rows: uniqueDispSlice.map((label) => [label]),
           totalRows: cached.uniqueDisposition.length,
+        },
+        {
+          sheetName: 'dnd',
+          headers: dndPivot.headers,
+          rows: dndRows,
+          totalRows: dndPivot.maxLen,
         },
       ],
     });
@@ -14173,8 +14731,11 @@ self.onmessage = async (e: MessageEvent) => {
             format: (msg.format as ExportFormat) ?? 'xlsx',
             files: (msg.files as CombinerFileInput[]) ?? [],
             applyRules: Boolean(msg.applyRules),
+            globalStrategy: msg.globalStrategy as ErrorHandlingStrategy | undefined,
             overrides: msg.overrides as RowOverrideMap | undefined,
             wrapupMap: msg.wrapupMap as WrapupMapping | undefined,
+            customColumns: msg.customColumns as ColumnConfig[] | undefined,
+            autoFix: msg.autoFix as CombinedAutoFixOptions | undefined,
           });
         } catch (err) {
           self.postMessage({
@@ -14195,8 +14756,11 @@ self.onmessage = async (e: MessageEvent) => {
             key: msg.key as AllExportFileKey,
             files: (msg.files as CombinerFileInput[]) ?? [],
             applyRules: Boolean(msg.applyRules),
+            globalStrategy: msg.globalStrategy as ErrorHandlingStrategy | undefined,
             overrides: msg.overrides as RowOverrideMap | undefined,
             wrapupMap: msg.wrapupMap as WrapupMapping | undefined,
+            customColumns: msg.customColumns as ColumnConfig[] | undefined,
+            autoFix: msg.autoFix as CombinedAutoFixOptions | undefined,
           });
         } catch (err) {
           self.postMessage({

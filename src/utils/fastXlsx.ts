@@ -93,8 +93,21 @@ export function escapeXmlAttr(val: string): string {
   return escaped.includes('"') ? escaped.replace(/"/g, '&quot;') : escaped;
 }
 
-function sanitizeSheetName(_raw: string, usedNames: Set<string>): string {
-  const candidate = 'Sheet1';
+function sanitizeSheetName(raw: string, usedNames: Set<string>): string {
+  let cleaned = (raw || 'Sheet1')
+    .replace(/[:\\/?*[\]]/g, ' ')
+    .replace(/^'+|'+$/g, '')
+    .trim();
+  if (!cleaned) cleaned = 'Sheet1';
+  if (cleaned.length > 31) cleaned = cleaned.slice(0, 31).trim() || 'Sheet1';
+
+  let candidate = cleaned;
+  let suffix = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    const tail = `_${suffix}`;
+    candidate = `${cleaned.slice(0, 31 - tail.length)}${tail}`;
+    suffix++;
+  }
   usedNames.add(candidate.toLowerCase());
   return candidate;
 }
@@ -245,7 +258,7 @@ function getDosDateTime(date: Date): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate };
 }
 
-class StreamingZipBuilder {
+export class StreamingZipBuilder {
   private parts: BlobPart[] = [];
   private entries: ZipEntryRecord[] = [];
   private offset = 0;
