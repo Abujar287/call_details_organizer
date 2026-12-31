@@ -34,6 +34,8 @@ const PERIOD_OPTIONS: ReadonlyArray<{
   { mode: 'thisYear', label: 'This Year' },
   { mode: 'last6Months', label: 'Last 6 Months' },
   { mode: 'last3Months', label: 'Last 3 Months' },
+  { mode: 'last2Months', label: 'Last 2 Months' },
+  { mode: 'lastMonth', label: 'Last Month' },
   { mode: 'monthRange', label: 'Month Range' },
   { mode: 'dateRange', label: 'Date Range' },
 ];
@@ -115,7 +117,9 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
       nextMode === 'lastYear' ||
       nextMode === 'thisYear' ||
       nextMode === 'last6Months' ||
-      nextMode === 'last3Months'
+      nextMode === 'last3Months' ||
+      nextMode === 'last2Months' ||
+      nextMode === 'lastMonth'
     ) {
       const range = computePresetDateRange(nextMode, maxYmd || anchorMaxDate);
       setDraftStartDate(range.startDate);

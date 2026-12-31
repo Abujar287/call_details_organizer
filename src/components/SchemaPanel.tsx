@@ -11,6 +11,91 @@ import {
   ErrorHandlingStrategy,
 } from '../types/schema';
 import { normalizeHeaderKey } from '../utils/formatters';
+import {
+  STANDARD_ORGANIZED_SCHEMA,
+  parseDatePartsSmart,
+  parseDurationSeconds,
+  isNullLikeValue,
+} from '../utils/typeEngine';
+
+const EXPECTED_SCHEMA_MAP = new Map(STANDARD_ORGANIZED_SCHEMA.map((f) => [f.key, f]));
+
+export function getExpectedFormatMismatch(
+  col: ColumnConfig,
+  sampleValue?: string
+): string | null {
+  const key = normalizeHeaderKey(col.name);
+  const spec = EXPECTED_SCHEMA_MAP.get(key);
+  if (!spec) return null;
+
+  const val = (sampleValue ?? '').trim();
+
+  if (spec.kind === 'datetime64') {
+    if (col.type !== 'date') {
+      return `Expected datetime64 (Date), got ${COLUMN_TYPE_LABELS[col.type]}`;
+    }
+    if (
+      col.dateFormat !== 'YYYY-MM-DD HH:mm:ss' &&
+      col.dateFormat !== 'ISO' &&
+      col.dateFormat !== 'custom'
+    ) {
+      return `Expected date+time format, got ${col.dateFormat}`;
+    }
+    if (val !== '' && !isNullLikeValue(val) && !parseDatePartsSmart(val, 'DMY', null)) {
+      return `Sample "${val}" is not a valid datetime`;
+    }
+    return null;
+  }
+
+  if (spec.kind === 'date') {
+    if (col.type !== 'date') {
+      return `Expected date, got ${COLUMN_TYPE_LABELS[col.type]}`;
+    }
+    if (val !== '' && !isNullLikeValue(val) && !parseDatePartsSmart(val, 'DMY', null)) {
+      return `Sample "${val}" is not a valid date`;
+    }
+    return null;
+  }
+
+  if (spec.kind === 'duration') {
+    if (col.type !== 'duration') {
+      return `Expected duration, got ${COLUMN_TYPE_LABELS[col.type]}`;
+    }
+    if (val !== '' && !isNullLikeValue(val) && parseDurationSeconds(val, false) === null) {
+      return `Sample "${val}" is not a valid duration`;
+    }
+    return null;
+  }
+
+  if (spec.kind === 'int') {
+    if (col.type !== 'integer') {
+      return `Expected integer, got ${COLUMN_TYPE_LABELS[col.type]}`;
+    }
+    if (val !== '' && !isNullLikeValue(val)) {
+      const num = Number(val);
+      if (!/^[+-]?\d+$/.test(val) || !Number.isInteger(num)) {
+        return `Sample "${val}" is not an integer`;
+      }
+      if (spec.maxInt !== undefined && (num < 0 || num > spec.maxInt)) {
+        return `Sample "${val}" outside 0–${spec.maxInt}`;
+      }
+    }
+    return null;
+  }
+
+  if (spec.kind === 'int_or_str') {
+    if (col.type !== 'integer' && col.type !== 'string') {
+      return `Expected int/str, got ${COLUMN_TYPE_LABELS[col.type]}`;
+    }
+    return null;
+  }
+
+  // kind === 'str'
+  if (col.type !== 'string' && col.type !== 'time_period' && col.type !== 'talktime_mapping') {
+    return `Expected text, got ${COLUMN_TYPE_LABELS[col.type]}`;
+  }
+  return null;
+}
 
 interface SchemaPanelProps {
   columns: ColumnConfig[];
@@ -238,6 +323,8 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                     (normName === 'wrapupdescription' ||
                       normName === 'wrapupdesc' ||
                       normName === 'wrapup');
+                  const mismatchReason = getExpectedFormatMismatch(col, fmtVal);
+                  const isMismatch = Boolean(mismatchReason);
 
                   return (
                     <tr
@@ -245,16 +332,25 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                       ref={(el) => {
                         rowRefs.current[col.id] = el;
                       }}
+                      title={mismatchReason ?? undefined}
                       onClick={() => onSelectColumn(col.id)}
                       className={`h-9 transition-colors cursor-pointer ${
-                        isSelected ? 'bg-[#ecfdf5]' : 'hover:bg-[#f8fafc]'
+                        isMismatch
+                          ? 'bg-[#b91c1c] text-white'
+                          : isSelected
+                            ? 'bg-[#ecfdf5]'
+                            : 'hover:bg-[#f8fafc]'
                       }`}
                     >
                       <td className="px-3 py-1.5 max-w-[140px]">
                         <div
-                          title={col.name}
+                          title={mismatchReason ? `${col.name} — ${mismatchReason}` : col.name}
                           className={`truncate text-[12px] ${
-                            isSelected ? 'font-semibold text-[#0f172a]' : 'font-medium text-[#334155]'
+                            isMismatch
+                              ? 'font-semibold text-white'
+                              : isSelected
+                                ? 'font-semibold text-[#0f172a]'
+                                : 'font-medium text-[#334155]'
                           }`}
                         >
                           {col.name}
@@ -380,12 +476,18 @@ export const SchemaPanel: React.FC<SchemaPanelProps> = ({
                       <td className="px-2 py-1.5 max-w-[140px]">
                         <div
                           title={
-                            rawVal && fmtVal && rawVal !== fmtVal
-                              ? `Original: ${rawVal} → Formatted: ${fmtVal}`
-                              : fmtVal || '—'
+                            mismatchReason
+                              ? `${mismatchReason}${fmtVal ? ` (Sample: ${fmtVal})` : ''}`
+                              : rawVal && fmtVal && rawVal !== fmtVal
+                                ? `Original: ${rawVal} → Formatted: ${fmtVal}`
+                                : fmtVal || '—'
                           }
                           className={`truncate font-mono text-[11px] tabular-nums ${
-                            fmtVal ? 'text-[#15803d] font-medium' : 'text-[#94a3b8]'
+                            isMismatch
+                              ? 'text-white font-semibold'
+                              : fmtVal
+                                ? 'text-[#15803d] font-medium'
+                                : 'text-[#94a3b8]'
                           }`}
                         >
                           {fmtVal || '—'}

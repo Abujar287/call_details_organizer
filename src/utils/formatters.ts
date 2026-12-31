@@ -317,6 +317,8 @@ export type CustomerMappingPeriodMode =
   | 'thisYear'
   | 'last6Months'
   | 'last3Months'
+  | 'last2Months'
+  | 'lastMonth'
   | 'monthRange'
   | 'dateRange';
 
@@ -359,7 +361,7 @@ export function normalizeAnchorYmd(anchorMaxYmd?: string | null): string {
 }
 
 export function computePresetDateRange(
-  mode: 'lastYear' | 'thisYear' | 'last6Months' | 'last3Months',
+  mode: 'lastYear' | 'thisYear' | 'last6Months' | 'last3Months' | 'last2Months' | 'lastMonth',
   anchorMaxYmd?: string | null
 ): { startDate: string; endDate: string } {
   const endDate = normalizeAnchorYmd(anchorMaxYmd);
@@ -367,7 +369,16 @@ export function computePresetDateRange(
   if (mode === 'thisYear') {
     return { startDate: `${e.year}-01-01`, endDate };
   }
-  const monthsBack = mode === 'lastYear' ? 11 : mode === 'last6Months' ? 5 : 2;
+  const monthsBack =
+    mode === 'lastYear'
+      ? 11
+      : mode === 'last6Months'
+        ? 5
+        : mode === 'last3Months'
+          ? 2
+          : mode === 'last2Months'
+            ? 1
+            : 0;
   const startUtc = new Date(Date.UTC(e.year, e.month - 1 - monthsBack, 1));
   const startDate = `${startUtc.getUTCFullYear()}-${pad2(startUtc.getUTCMonth() + 1)}-01`;
   return { startDate, endDate };

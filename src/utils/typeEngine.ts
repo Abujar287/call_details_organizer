@@ -480,7 +480,7 @@ function stripCurrency(input: string): { cleaned: string; symbol?: string; hadCu
   return { cleaned: s, symbol, hadCurrency };
 }
 
-function parseDurationSeconds(raw: string, allowRawNumeric: boolean): number | null {
+export function parseDurationSeconds(raw: string, allowRawNumeric: boolean): number | null {
   const s = raw.trim();
   if (!s) return null;
 
@@ -911,7 +911,7 @@ const MAX_DATE_PARSE_CACHE = 4096;
  * Parses a date string or Excel serial, resolving ambiguous DD/MM vs MM/DD dates
  * in favor of `expectedMonthKey` (e.g. "2023-12") when only one interpretation matches it.
  */
-function parseDatePartsSmart(
+export function parseDatePartsSmart(
   raw: string | undefined | null,
   orderHint: 'DMY' | 'MDY' = 'DMY',
   expectedMonthKey?: string | null

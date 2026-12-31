@@ -61,7 +61,8 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
-import { SchemaPanel } from './SchemaPanel';
+import { SchemaPanel, getExpectedFormatMismatch } from './SchemaPanel';
+import { DEFAULT_WRAPUP_MAPPING } from '../utils/defaultWrapupMapping';
 import { WrapupMappingPanel } from './WrapupMappingModal';
 import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
 import { CombinedSummaryPanel } from './CombinedSummaryPanel';
@@ -333,6 +334,7 @@ interface CombinerViewProps {
   onPreviewAllFile?: (key: AllExportFileKey) => void;
   onCloseAllExportPreview?: () => void;
   onExportAllFile?: (key: AllExportFileKey, format: ExportFormat) => void;
+  onExportWorkbook?: (name: 'all_output_data' | 'dnd') => void;
   onDismissAllExportError?: () => void;
   // Combine & export
   onCombine: (opts: {
@@ -713,6 +715,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onPreviewAllFile,
   onCloseAllExportPreview,
   onExportAllFile,
+  onExportWorkbook,
   onDismissAllExportError,
   onCombine,
   isCombining,
@@ -744,6 +747,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const cmPageCacheRef = useRef<Map<string, { rows: CustomerMappingRow[]; totalFiltered: number }>>(new Map());
   const [preCombinedSig, setPreCombinedSig] = useState<string>('');
   const [combinedRefreshTick, setCombinedRefreshTick] = useState(0);
+  const [extraRequiredLocked, setExtraRequiredLocked] = useState(false);
+  const autoAppliedWrapupRef = useRef(false);
   const [isDraggingUpload, setIsDraggingUpload] = useState(false);
   const [draggedFileId, setDraggedFileId] = useState<string | null>(null);
   const [dragOverFileId, setDragOverFileId] = useState<string | null>(null);
@@ -774,7 +779,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [cmSortDir, setCmSortDir] = useState<'asc' | 'desc'>('asc');
   const [cmLeadSourceFilter, setCmLeadSourceFilter] = useState<LeadSourceFilterKey>('all');
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
-  const [cmFileName, setCmFileName] = useState('Shift Wise Customer Status New.csv');
+  const [cmFileName, setCmFileName] = useState('Shift Price Customer Status New.csv');
   const cmFileNameEditedRef = useRef(false);
   const [cmIncludeBom, setCmIncludeBom] = useState(true);
 
@@ -1129,21 +1134,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     [files]
   );
 
-  const defaultCmBaseName = useMemo(() => {
-    const rawCombinedBase = (fileName || dynamicExportBase).replace(/\.(xlsx|xls|csv)$/i, '').trim();
-    const combinedBase = sanitizeExportBaseName(
-      rawCombinedBase || dynamicExportBase,
-      dynamicExportBase || 'combined_organized'
-    );
-    return `Shift Wise Customer Status New_${combinedBase}`;
-  }, [fileName, dynamicExportBase]);
+  const defaultCmBaseName = 'Shift Price Customer Status New';
 
   useEffect(() => {
     if (files.length === 0) {
       fileNameEditedRef.current = false;
       cmFileNameEditedRef.current = false;
       setFileName(`combined_organized.${format}`);
-      setCmFileName(`Shift Wise Customer Status New.${cmFormat}`);
+      setCmFileName(`Shift Price Customer Status New.${cmFormat}`);
       setSelectedErrorFileId('all');
       return;
     }
@@ -1413,6 +1411,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const handleOpenMappingTab = () => {
     setSubTab('mapping');
+    if (
+      !autoAppliedWrapupRef.current &&
+      onApplyWrapupMapping &&
+      Object.keys(combinerWrapupMap).length === 0
+    ) {
+      autoAppliedWrapupRef.current = true;
+      onApplyWrapupMapping({ ...DEFAULT_WRAPUP_MAPPING });
+    }
     if (
       files.length > 0 &&
       wrapupItems.length === 0 &&
@@ -1712,6 +1718,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) {
+            setExtraRequiredLocked(true);
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
             if (onStageFiles) {
@@ -1884,119 +1891,155 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       <div className={`flex-1 w-full min-h-0 ${subTab === 'files' ? 'overflow-auto' : 'overflow-hidden'}`}>
         {subTab === 'files' ? (
           <div className="w-full px-6 py-4 space-y-4">
-            {/* Single Horizontal Action Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
-              <div className="flex items-center gap-2 overflow-x-auto">
-                <button
-                  type="button"
-                  disabled={isCombining || isScanningErrors || isExportingCustomerMapping}
-                  onClick={() => refFolderInputRef.current?.click()}
-                  title="Select Extra Required Files (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List) — stages files until Upload is clicked"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>Extra Required Files</span>
-                </button>
+            {/* Single Horizontal Action Bar — Left: Extra Required Files + Select Files | Right: Upload Files + Combine All Data + Cancel */}
+            {(() => {
+              const hasAnyRefLoaded =
+                Boolean(effectiveRefs.mainCohort) ||
+                Boolean(effectiveRefs.allCityCold) ||
+                Boolean(effectiveRefs.metabaseDnd) ||
+                Boolean(effectiveRefs.kamTagged) ||
+                Boolean(effectiveRefs.manualExclude);
+              const hasStagedExtra = stagedFiles.some((f) => f.role !== 'main');
+              const isExtraLocked = extraRequiredLocked || hasAnyRefLoaded || hasStagedExtra;
+              const hasPendingMainFiles = stagedFiles.some((f) => f.role === 'main');
+              const showCombineAllData =
+                files.length > 0 && !isInspecting && !hasPendingMainFiles;
 
-                <button
-                  type="button"
-                  disabled={isCombining || isScanningErrors}
-                  onClick={() => inputRef.current?.click()}
-                  title="Select individual CSV or Excel files into the pending queue"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                  <span>Select Files</span>
-                </button>
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-0.5">
+                  {/* Left Group */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isExtraLocked}
+                      onClick={() => {
+                        if (isExtraLocked) return;
+                        refFolderInputRef.current?.click();
+                      }}
+                      title={
+                        isExtraLocked
+                          ? 'Extra Required Files already selected/loaded for this session'
+                          : 'Select Extra Required Files (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        isExtraLocked
+                          ? 'bg-[#e2e8f0] text-[#94a3b8] border border-[#cbd5e1] cursor-not-allowed'
+                          : 'bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer'
+                      }`}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Extra Required Files</span>
+                    </button>
 
-                <button
-                  type="button"
-                  disabled={
-                    stagedFiles.length === 0 ||
-                    isCombining ||
-                    isScanningErrors ||
-                    isInspecting ||
-                    isExportingCustomerMapping
-                  }
-                  onClick={() => onUploadStagedFiles?.()}
-                  title="Import and process all staged files in one action"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>
-                    {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
-                  </span>
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => inputRef.current?.click()}
+                      title="Select individual CSV or Excel files into the pending queue"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                      <span>Select Files</span>
+                    </button>
+                  </div>
 
-                <button
-                  type="button"
-                  disabled={
-                    files.length === 0 ||
-                    isInspecting ||
-                    isCombining ||
-                    isPreCombining ||
-                    isExportingCustomerMapping
-                  }
-                  onClick={handleCombineAllData}
-                  title="Pre-combine and pre-index all uploaded files once so subsequent tabs open instantly"
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
-                    isAllDataCombined
-                      ? 'border border-[#86efac] bg-[#f0fdf4] text-[#15803d] hover:bg-[#dcfce7]'
-                      : 'bg-[#0f172a] hover:bg-[#1e293b] text-white'
-                  }`}
-                >
-                  {isPreCombining ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : isAllDataCombined ? (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <Layers className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {isPreCombining
-                      ? `Combining ${Math.round(combineAllProgress?.percent ?? 0)}%`
-                      : isAllDataCombined
-                        ? 'All Data Combined'
-                        : 'Combine All Data'}
-                  </span>
-                </button>
+                  {/* Right Group (spaced apart with clear horizontal gap) */}
+                  <div className="flex items-center gap-2 shrink-0 ml-auto">
+                    {uploadCompleted && !isInspecting && !inspectBatchProgress && (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#15803d] whitespace-nowrap shrink-0 pr-1"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>Uploaded successfully</span>
+                      </span>
+                    )}
 
-                <button
-                  type="button"
-                  disabled={
-                    (stagedFiles.length === 0 && files.length === 0) ||
-                    isCombining ||
-                    isScanningErrors ||
-                    isInspecting ||
-                    isPreCombining ||
-                    isExportingCustomerMapping
-                  }
-                  onClick={() => {
-                    if (stagedFiles.length > 0) {
-                      onClearStagedFiles?.();
-                    } else {
-                      onClearAll();
-                    }
-                  }}
-                  title={stagedFiles.length > 0 ? 'Cancel pending selected files' : 'Cancel imported files'}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-3 py-1.5 text-xs font-semibold text-[#475569] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  <span>Cancel</span>
-                </button>
+                    <button
+                      type="button"
+                      disabled={
+                        stagedFiles.length === 0 ||
+                        isCombining ||
+                        isScanningErrors ||
+                        isInspecting ||
+                        isExportingCustomerMapping
+                      }
+                      onClick={() => onUploadStagedFiles?.()}
+                      title="Import and process all staged files in one action"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>
+                        {stagedFiles.length > 0
+                          ? `Upload Files (${stagedFiles.length})`
+                          : 'Upload Files'}
+                      </span>
+                    </button>
 
-                {uploadCompleted && !isInspecting && !inspectBatchProgress && (
-                  <span
-                    role="status"
-                    aria-live="polite"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#15803d] whitespace-nowrap shrink-0 pl-1"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>Uploaded successfully</span>
-                  </span>
-                )}
-              </div>
-            </div>
+                    {showCombineAllData && (
+                      <button
+                        type="button"
+                        disabled={
+                          isCombining ||
+                          isPreCombining ||
+                          isExportingCustomerMapping
+                        }
+                        onClick={handleCombineAllData}
+                        title="Pre-combine and pre-index all uploaded detail files once so subsequent tabs open instantly"
+                        className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
+                          isAllDataCombined
+                            ? 'border border-[#86efac] bg-[#f0fdf4] text-[#15803d] hover:bg-[#dcfce7]'
+                            : 'bg-[#0f172a] hover:bg-[#1e293b] text-white'
+                        }`}
+                      >
+                        {isPreCombining ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : isAllDataCombined ? (
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        ) : (
+                          <Layers className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isPreCombining
+                            ? `Combining ${Math.round(combineAllProgress?.percent ?? 0)}%`
+                            : isAllDataCombined
+                              ? 'All Data Combined'
+                              : 'Combine All Data'}
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={
+                        (stagedFiles.length === 0 && files.length === 0) ||
+                        isCombining ||
+                        isScanningErrors ||
+                        isInspecting ||
+                        isPreCombining ||
+                        isExportingCustomerMapping
+                      }
+                      onClick={() => {
+                        if (stagedFiles.length > 0) {
+                          onClearStagedFiles?.();
+                        } else {
+                          onClearAll();
+                        }
+                      }}
+                      title={
+                        stagedFiles.length > 0
+                          ? 'Cancel pending selected files'
+                          : 'Cancel imported files'
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-3 py-1.5 text-xs font-semibold text-[#475569] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
 
             {isPreCombining && combineAllProgress && (
               <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3 space-y-2">
@@ -2868,6 +2911,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             subTab === 'combinedPreview' ? combinerColumns[colIdx] : undefined;
                           const isSelectedCol =
                             matchedCol && combinerSelectedColId === matchedCol.id;
+                          const sampleFmt =
+                            subTab === 'combinedPreview'
+                              ? combinerFormattedSamples?.[colIdx] ?? ''
+                              : '';
+                          const mismatchReason = matchedCol
+                            ? getExpectedFormatMismatch(matchedCol, sampleFmt)
+                            : null;
                           return (
                             <th
                               key={`${h}-${colIdx}`}
@@ -2878,15 +2928,25 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 }
                               }}
                               title={
-                                subTab === 'combinedPreview' && matchedCol
-                                  ? `Click to format column "${h}" (${matchedCol.type})`
-                                  : h
+                                mismatchReason
+                                  ? `${h} — ${mismatchReason}`
+                                  : subTab === 'combinedPreview' && matchedCol
+                                    ? `Click to format column "${h}" (${matchedCol.type})`
+                                    : h
                               }
                               className={`border-r border-[#e2e8f0] px-2.5 py-2 font-semibold whitespace-nowrap ${
                                 subTab === 'combinedPreview' && matchedCol
-                                  ? 'cursor-pointer hover:bg-[#ecfdf5] transition-colors'
+                                  ? 'cursor-pointer transition-colors'
                                   : ''
-                              } ${isSelectedCol ? 'bg-[#ecfdf5] text-[#15803d]' : ''}`}
+                              } ${
+                                mismatchReason
+                                  ? 'bg-[#b91c1c] text-white'
+                                  : isSelectedCol
+                                    ? 'bg-[#ecfdf5] text-[#15803d]'
+                                    : subTab === 'combinedPreview' && matchedCol
+                                      ? 'hover:bg-[#ecfdf5]'
+                                      : ''
+                              }`}
                             >
                               {h}
                             </th>
@@ -2948,7 +3008,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                       : 'font-sans tabular-nums'
                                 } ${
                                   isErr
-                                    ? 'bg-[#fef3c7] text-[#92400e] font-semibold'
+                                    ? 'bg-[#b91c1c] text-white font-semibold'
                                     : isAutoFixed
                                       ? 'bg-[#ecfdf5] text-[#15803d]'
                                       : cell.display === ''
@@ -3314,9 +3374,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               ? `${(row.ansRatio * 100).toFixed(2)}%`
                               : ''}
                           </td>
-                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
-                            {row.lastTalkingDate}
-                          </td>
+                          <CustomerMappingLifetimeTalkCells row={row} />
                           <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                             {row.foundMonthCount.toLocaleString()}
                           </td>
@@ -3345,6 +3403,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             }`}
                           >
                             <span>{row.category || 'No Answer'}</span>
+                          </td>
+                          <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
+                            {row.lastTalkingDate}
                           </td>
                           <td
                             className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] font-semibold whitespace-nowrap ${
@@ -3432,7 +3493,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             {row.finalLeadMapping || 'Internal Lead'}
                           </td>
                           {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
-                          <CustomerMappingLifetimeTalkCells row={row} />
                         </tr>
                       );
                     })}
@@ -3460,6 +3520,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             onPreviewFile={(key) => onPreviewAllFile?.(key)}
             onClosePreview={() => onCloseAllExportPreview?.()}
             onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
+            onExportWorkbook={(name) => onExportWorkbook?.(name)}
             onDismissError={onDismissAllExportError}
           />
         ) : subTab === 'combinedSummary' ? (

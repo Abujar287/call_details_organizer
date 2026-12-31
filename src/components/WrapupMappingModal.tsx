@@ -146,6 +146,25 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
     return count;
   }, [effectiveItems, draft]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const hasUserChanges = useMemo(() => {
+    const clean = (m: WrapupMapping): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const k of Object.keys(m)) {
+        if (m[k] !== k) out[k] = m[k];
+      }
+      return out;
+    };
+    const d = clean(draft);
+    const a = clean(activeMapping);
+    const dKeys = Object.keys(d);
+    const aKeys = Object.keys(a);
+    if (dKeys.length !== aKeys.length) return true;
+    for (const k of dKeys) {
+      if (a[k] !== d[k]) return true;
+    }
+    return false;
+  }, [draft, activeMapping]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return effectiveItems.filter((it) => {
@@ -296,24 +315,24 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
         </datalist>
 
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-3.5 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
-              <Tag className="h-4 w-4" />
+        <div className="flex items-center justify-between gap-2 border-b border-[#e2e8f0] px-3.5 py-2.5 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+              <Tag className="h-3.5 w-3.5" />
             </div>
             <div className="min-w-0">
               <h2
                 id={inline ? undefined : 'wrapup-modal-title'}
-                className="text-sm sm:text-base font-semibold text-[#0f172a] truncate"
+                className="text-[13px] font-semibold text-[#0f172a] truncate"
               >
                 {inline ? 'Wrap Up Mapping' : `${columnName} · Unique Values & Mapping`}
               </h2>
-              <p className="text-xs font-numeric tabular-nums text-[#64748b] truncate">
+              <p className="text-[11px] font-numeric tabular-nums text-[#64748b] truncate">
                 {isLoading
                   ? 'Scanning unique values…'
                   : items.length > 0
-                    ? `${items.length.toLocaleString()} unique · ${totalRows.toLocaleString()} rows`
-                    : `${effectiveItems.length.toLocaleString()} default rules active · ${changedCount.toLocaleString()} mapped`}
+                    ? `${items.length.toLocaleString()} unique · ${totalRows.toLocaleString()} rows · ${changedCount.toLocaleString()} mapped`
+                    : `${effectiveItems.length.toLocaleString()} default rules applied · ${changedCount.toLocaleString()} mapped`}
               </p>
             </div>
           </div>
@@ -407,16 +426,16 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
         ) : (
           <>
             {/* Top Controls: Search, Filter Tabs, Auto Map & All Same */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] px-5 py-2.5 shrink-0">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <div className="relative">
                   <Search className="pointer-events-none h-3.5 w-3.5 text-[#64748b] absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Filter unique values…"
-                    className="w-48 sm:w-56 rounded-md border border-[#cbd5e1] bg-white pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                    placeholder="Filter values…"
+                    className="w-40 sm:w-48 rounded-md border border-[#cbd5e1] bg-white pl-7 pr-6 py-1 text-[12px] text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
                   />
                   {search && (
                     <button
@@ -529,8 +548,8 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
               ) : (
                 <table className="w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
-                    <tr>
-                      <th className="w-10 px-4 py-2 text-center">
+                    <tr className="text-[11px]">
+                      <th className="w-8 px-2.5 py-1.5 text-center">
                         <input
                           type="checkbox"
                           checked={allVisibleSelected}
@@ -545,11 +564,11 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                           className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer"
                         />
                       </th>
-                      <th className="px-3 py-2 font-semibold">Unique Value</th>
-                      <th className="w-24 px-3 py-2 font-semibold text-right">Rows</th>
-                      <th className="w-8 px-1 py-2 text-center" aria-hidden="true" />
-                      <th className="px-3 py-2 font-semibold">Mapped Output (Manual or Same)</th>
-                      <th className="w-28 px-4 py-2 font-semibold text-right">Quick Option</th>
+                      <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">Unique Value</th>
+                      <th className="w-16 px-2 py-1.5 font-semibold text-right whitespace-nowrap">Rows</th>
+                      <th className="w-5 px-0.5 py-1.5 text-center" aria-hidden="true" />
+                      <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">Mapped Output</th>
+                      <th className="w-20 px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
@@ -570,7 +589,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                                 : 'hover:bg-[#f8fafc]'
                           }
                         >
-                          <td className="px-4 py-2 text-center">
+                          <td className="px-2.5 py-1.5 text-center">
                             <input
                               type="checkbox"
                               checked={isChecked}
@@ -587,30 +606,30 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                             />
                           </td>
 
-                          <td className="px-3 py-2 max-w-[240px]">
+                          <td className="px-2.5 py-1.5 max-w-[200px]">
                             {isEmptySource ? (
-                              <span className="inline-block rounded bg-[#f1f5f9] px-2 py-0.5 font-mono text-[11px] text-[#64748b] italic">
+                              <span className="inline-block rounded bg-[#f1f5f9] px-1.5 py-0.5 font-mono text-[11px] text-[#64748b] italic">
                                 (Empty)
                               </span>
                             ) : (
                               <span
                                 title={item.value}
-                                className="font-medium text-[#0f172a] break-words"
+                                className="block truncate font-medium text-[12px] text-[#0f172a]"
                               >
                                 {item.value}
                               </span>
                             )}
                           </td>
 
-                          <td className="px-3 py-2 text-right font-mono tabular-nums text-[#64748b]">
+                          <td className="px-2 py-1.5 text-right font-mono text-[11px] tabular-nums text-[#64748b] whitespace-nowrap">
                             {items.length > 0 || item.count > 0 ? item.count.toLocaleString() : '—'}
                           </td>
 
-                          <td className="px-1 py-2 text-center text-[#94a3b8]">
-                            <ArrowRight className="h-3.5 w-3.5 inline" />
+                          <td className="px-0.5 py-1.5 text-center text-[#94a3b8]">
+                            <ArrowRight className="h-3 w-3 inline" />
                           </td>
 
-                          <td className="px-3 py-1.5">
+                          <td className="px-2.5 py-1">
                             <input
                               type="text"
                               list={datalistId}
@@ -618,7 +637,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                               placeholder={isEmptySource ? '(Empty)' : item.value}
                               onChange={(e) => setTarget(item.value, e.target.value)}
                               aria-label={`Map value for ${item.value || '(Empty)'}`}
-                              className={`w-full rounded-md border px-2.5 py-1.5 text-xs focus:outline-none ${
+                              className={`w-full rounded border px-2 py-1 text-[12px] focus:outline-none ${
                                 !isSame
                                   ? 'border-[#15803d] bg-white font-semibold text-[#14532d] focus:ring-1 focus:ring-[#15803d]'
                                   : 'border-[#cbd5e1] bg-white text-[#0f172a] focus:border-[#15803d]'
@@ -626,11 +645,11 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                             />
                           </td>
 
-                          <td className="px-4 py-1.5 text-right">
+                          <td className="px-2.5 py-1 text-right whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => setTarget(item.value, item.value)}
-                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                                 isSame
                                   ? 'border-[#86efac] bg-[#dcfce7] text-[#15803d]'
                                   : 'border-[#cbd5e1] bg-white text-[#475569] hover:border-[#15803d] hover:text-[#15803d]'
@@ -648,30 +667,34 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
               )}
             </div>
 
-            {/* Footer */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3 shrink-0">
-              <span className="text-xs font-mono text-[#475569]">
+            {/* Footer — Apply Mapping hidden until user changes a value */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2 shrink-0">
+              <span className="text-[11px] font-mono text-[#475569]">
                 {changedCount === 0
                   ? 'All values kept same'
-                  : `${changedCount} value${changedCount === 1 ? '' : 's'} mapped`}
+                  : hasUserChanges
+                    ? `${changedCount} mapped · unsaved changes`
+                    : `${changedCount} value${changedCount === 1 ? '' : 's'} applied by default`}
               </span>
               <div className="flex items-center gap-2">
                 {!inline && onClose && (
                   <button
                     type="button"
                     onClick={onClose}
-                    className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
+                    className="px-3 py-1 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
                   >
                     Cancel
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={handleSave}
-                  className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
-                >
-                  Apply Mapping
-                </button>
+                {hasUserChanges && (
+                  <button
+                    type="button"
+                    onClick={handleSave}
+                    className="px-3.5 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
+                  >
+                    Apply Mapping
+                  </button>
+                )}
               </div>
             </div>
           </>

@@ -1180,6 +1180,13 @@ export default function App() {
           });
           break;
         }
+        case 'ALL_EXPORT_WORKBOOK_READY': {
+          if (msg.blob) {
+            triggerDownloadLazy(msg.blob, msg.fileName);
+          }
+          showToast(`Downloaded ${msg.fileName}`);
+          break;
+        }
         case 'ALL_EXPORT_FILES_READY': {
           if (msg.blob) {
             triggerDownloadLazy(msg.blob, msg.fileName);
@@ -1205,6 +1212,8 @@ export default function App() {
             rows: msg.rows,
             totalRows: msg.totalRows ?? 0,
             truncated: Boolean(msg.truncated),
+            sheets: msg.sheets,
+            activeSheet: msg.activeSheet,
           });
           setActiveAllExportPreviewKey(msg.key as AllExportFileKey);
           break;
@@ -4136,6 +4145,18 @@ export default function App() {
     [combinerFiles, combinerApplyRules, combinerOverrides, combinerWrapupMap, ensureWorker]
   );
 
+  const handleExportWorkbook = useCallback(
+    (name: 'all_output_data' | 'dnd') => {
+      const worker = ensureWorker();
+      setAllExportError(null);
+      worker.postMessage({
+        type: 'EXPORT_ALL_OUTPUT_WORKBOOK',
+        name,
+      });
+    },
+    [ensureWorker]
+  );
+
   const handlePreviewAllFilesItem = useCallback(
     (key: AllExportFileKey) => {
       if (combinerFiles.length === 0) return;
@@ -4350,6 +4371,7 @@ export default function App() {
             onPreviewAllFile={handlePreviewAllFilesItem}
             onCloseAllExportPreview={handleCloseAllExportPreview}
             onExportAllFile={handleExportAllFilesItem}
+            onExportWorkbook={handleExportWorkbook}
             onDismissAllExportError={() => setAllExportError(null)}
             orderedCustomerRef={orderedCustomerRef}
             isLoadingOrderedCustomer={isLoadingOrderedCustomer}

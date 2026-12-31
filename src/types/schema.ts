@@ -187,9 +187,11 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Night (9PM-11PM)',
   'Time_Period',
   'Ans_Ratio',
-  'Last Talking Date',
+  'Total Talk Time (Lifetime)',
+  'Average Talk Time (Lifetime)',
   'Found Month Count',
   'Category',
+  'Last Talking Date',
   'Final Call Status',
   'Order_Count',
   'TS_Order',
@@ -201,8 +203,6 @@ export const CUSTOMER_MAPPING_HEADERS = [
   'Disconnected_Call_ratio',
   'Final_DND_Status',
   'Final_Lead_Mapping',
-  'Total Talk Time (Lifetime)',
-  'Average Talk Time (Lifetime)',
 ] as const;
 
 export interface CustomerMappingRow {
@@ -492,7 +492,8 @@ export type AllExportFileKey =
   | 'allDnd'
   | 'dispositionWise'
   | 'uniqueDisposition'
-  | 'outOfAreaNeverCallAgain';
+  | 'outOfAreaNeverCallAgain'
+  | 'allOutputData';
 
 export interface AllExportProgressState {
   key: AllExportFileKey;
@@ -500,6 +501,13 @@ export interface AllExportProgressState {
   percent: number;
   rowsDone?: number;
   totalRows?: number;
+}
+
+export interface AllExportSheetData {
+  sheetName: string;
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
 }
 
 export interface AllExportPreviewData {
@@ -510,6 +518,8 @@ export interface AllExportPreviewData {
   rows: string[][];
   totalRows: number;
   truncated: boolean;
+  sheets?: AllExportSheetData[];
+  activeSheet?: string;
 }
 
 export interface CombinedErrorRow {

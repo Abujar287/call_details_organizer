@@ -3196,6 +3196,7 @@ async function fixCombinedErrors(
 
   combinedPreviewPlanCache = null;
   customerMappingCache = null;
+  allOutputPrecomputedCache = null;
   streamingCustomerBuckets = null;
 
   const columnErrorSummaries = buildErrorColumnSummaries(columns, totalRemainingColCounts);
@@ -9683,6 +9684,7 @@ function finalizeCustomerStoreFromBuckets(
   syncOrderedStatsOnStore(store);
   sortCustomerStore(store, 'finalLeadMapping', 'asc');
   customerMappingCache = store;
+  allOutputPrecomputedCache = buildAllOutputPrecomputedCache(store);
 
   self.postMessage({
     type: 'CUSTOMER_MAPPING_READY',
@@ -9698,6 +9700,7 @@ async function buildCustomerMapping(
   wrapupMap?: WrapupMapping
 ) {
   customerMappingCache = null;
+  allOutputPrecomputedCache = null;
   streamingCustomerBuckets = null;
   if (!files || files.length === 0) {
     throw new Error('Please upload at least one file first.');
@@ -11147,9 +11150,11 @@ async function exportCustomerMapping(
         nightArr[idx] + ',' +
         escapeCsvCell(computeTimePeriodSummary(store, idx)) + ',' +
         ansRatioCsv + ',' +
-        escapeCsvCell(csvTalkDate) + ',' +
+        escapeCsvCell(formatTalkTimeSeconds(lifetimeTotalTalkSec)) + ',' +
+        escapeCsvCell(formatTalkTimeSeconds(lifetimeAvgTalkSec)) + ',' +
         foundMonthArr[idx] + ',' +
         escapeCsvCell(strTable[catIdArr[idx]] ?? 'No Answer') + ',' +
+        escapeCsvCell(csvTalkDate) + ',' +
         escapeCsvCell(computeFinalCallStatus(store, idx)) + ',' +
         (Number.isNaN(ocVal) ? '' : ocVal) + ',' +
         (Number.isNaN(tsVal) ? '' : tsVal) + ',' +
@@ -11161,8 +11166,7 @@ async function exportCustomerMapping(
         discRatioCsv + ',' +
         escapeCsvCell(strTable[dndIdArr[idx]] ?? 'Non DND') + ',' +
         escapeCsvCell(strTable[lmIdArr[idx]] ?? 'Internal Lead') +
-        recentCsvTail +
-        `,${escapeCsvCell(formatTalkTimeSeconds(lifetimeTotalTalkSec))},${escapeCsvCell(formatTalkTimeSeconds(lifetimeAvgTalkSec))}`;
+        recentCsvTail;
 
       buf.push(line);
       exportedCount++;
@@ -11333,62 +11337,57 @@ async function exportCustomerMapping(
       (dialed > 0 && ans > 0 && ansRatio > 0
         ? FastXlsxWriter.cellNumber(15, r, ansRatio, pctStyle)
         : '') +
-      (Number.isFinite(talkMs) && talkMs > 0
-        ? FastXlsxWriter.cellNumber(16, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
+      (Math.round(lifetimeTotalTalkSec) > 0
+        ? FastXlsxWriter.cellNumber(16, r, lifetimeTotalTalkSec / 86_400, durationStyle)
         : '') +
-      FastXlsxWriter.cellNumber(17, r, foundMonthArr[idx], intStyle) +
-      FastXlsxWriter.cellString(18, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
-      FastXlsxWriter.cellString(19, r, computeFinalCallStatus(store, idx), textStyle) +
+      (ans > 0 && Math.round(lifetimeAvgTalkSec) > 0
+        ? FastXlsxWriter.cellNumber(17, r, lifetimeAvgTalkSec / 86_400, durationStyle)
+        : '') +
+      FastXlsxWriter.cellNumber(18, r, foundMonthArr[idx], intStyle) +
+      FastXlsxWriter.cellString(19, r, strTable[catIdArr[idx]] ?? 'No Answer', textStyle) +
+      (Number.isFinite(talkMs) && talkMs > 0
+        ? FastXlsxWriter.cellNumber(20, r, Math.floor(talkMs / 86_400_000) + 25569, dateStyle)
+        : '') +
+      FastXlsxWriter.cellString(21, r, computeFinalCallStatus(store, idx), textStyle) +
       (!Number.isNaN(ocVal) && Number.isFinite(ocVal)
-        ? FastXlsxWriter.cellNumber(20, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(22, r, ocVal, Number.isInteger(ocVal) ? intStyle : dec2Style)
         : '') +
       (!Number.isNaN(tsVal) && Number.isFinite(tsVal)
-        ? FastXlsxWriter.cellNumber(21, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
+        ? FastXlsxWriter.cellNumber(23, r, tsVal, Number.isInteger(tsVal) ? intStyle : dec2Style)
         : '') +
       (leadConversionRatio !== null && Number.isFinite(leadConversionRatio)
-        ? FastXlsxWriter.cellNumber(22, r, leadConversionRatio, pctStyle)
+        ? FastXlsxWriter.cellNumber(24, r, leadConversionRatio, pctStyle)
         : '') +
-      (statusDetails ? FastXlsxWriter.cellString(23, r, statusDetails, textStyle) : '') +
-      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(24, r, notRequiredNow, intStyle) : '') +
-      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(25, r, disconnectedCall, intStyle) : '') +
+      (statusDetails ? FastXlsxWriter.cellString(25, r, statusDetails, textStyle) : '') +
+      (notRequiredNow > 0 ? FastXlsxWriter.cellNumber(26, r, notRequiredNow, intStyle) : '') +
+      (disconnectedCall > 0 ? FastXlsxWriter.cellNumber(27, r, disconnectedCall, intStyle) : '') +
       (ans > 0 && notRequiredNowRatio > 0
-        ? FastXlsxWriter.cellNumber(26, r, notRequiredNowRatio, pctStyle)
+        ? FastXlsxWriter.cellNumber(28, r, notRequiredNowRatio, pctStyle)
         : '') +
       (ans > 0 && disconnectedCallRatio > 0
-        ? FastXlsxWriter.cellNumber(27, r, disconnectedCallRatio, pctStyle)
+        ? FastXlsxWriter.cellNumber(29, r, disconnectedCallRatio, pctStyle)
         : '') +
-      FastXlsxWriter.cellString(28, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
-      (finalLeadMapping ? FastXlsxWriter.cellString(29, r, finalLeadMapping, textStyle) : '') +
+      FastXlsxWriter.cellString(30, r, strTable[dndIdArr[idx]] ?? 'Non DND', textStyle) +
+      (finalLeadMapping ? FastXlsxWriter.cellString(31, r, finalLeadMapping, textStyle) : '') +
       (hasRecentCols
-        ? (rIsNoDial
-            ? FastXlsxWriter.cellString(33, r, 'No Dial', textStyle) +
-              FastXlsxWriter.cellString(34, r, 'No Dial', textStyle)
-            : FastXlsxWriter.cellNumber(30, r, rDial, intStyle) +
-              FastXlsxWriter.cellNumber(31, r, rAns, intStyle) +
-              (rAns > 0 && rAnsRatio > 0
-                ? FastXlsxWriter.cellNumber(32, r, rAnsRatio, pctStyle)
-                : '') +
-              FastXlsxWriter.cellString(33, r, rTimePeriod, textStyle) +
-              FastXlsxWriter.cellString(34, r, rCategory, textStyle) +
-              (rFinalCallStatus ? FastXlsxWriter.cellString(35, r, rFinalCallStatus, textStyle) : '') +
-              (Math.round(rTotalTalkSec) > 0
-                ? FastXlsxWriter.cellNumber(36, r, rTotalTalkSec / 86_400, durationStyle)
-                : '') +
-              (rAns > 0 && Math.round(rAvgTalkSec) > 0
-                ? FastXlsxWriter.cellNumber(37, r, rAvgTalkSec / 86_400, durationStyle)
-                : '')) +
-          (Math.round(lifetimeTotalTalkSec) > 0
-            ? FastXlsxWriter.cellNumber(38, r, lifetimeTotalTalkSec / 86_400, durationStyle)
-            : '') +
-          (ans > 0 && Math.round(lifetimeAvgTalkSec) > 0
-            ? FastXlsxWriter.cellNumber(39, r, lifetimeAvgTalkSec / 86_400, durationStyle)
-            : '')
-        : (Math.round(lifetimeTotalTalkSec) > 0
-            ? FastXlsxWriter.cellNumber(30, r, lifetimeTotalTalkSec / 86_400, durationStyle)
-            : '') +
-          (ans > 0 && Math.round(lifetimeAvgTalkSec) > 0
-            ? FastXlsxWriter.cellNumber(31, r, lifetimeAvgTalkSec / 86_400, durationStyle)
-            : ''));
+        ? rIsNoDial
+          ? FastXlsxWriter.cellString(35, r, 'No Dial', textStyle) +
+            FastXlsxWriter.cellString(36, r, 'No Dial', textStyle)
+          : FastXlsxWriter.cellNumber(32, r, rDial, intStyle) +
+            FastXlsxWriter.cellNumber(33, r, rAns, intStyle) +
+            (rAns > 0 && rAnsRatio > 0
+              ? FastXlsxWriter.cellNumber(34, r, rAnsRatio, pctStyle)
+              : '') +
+            FastXlsxWriter.cellString(35, r, rTimePeriod, textStyle) +
+            FastXlsxWriter.cellString(36, r, rCategory, textStyle) +
+            (rFinalCallStatus ? FastXlsxWriter.cellString(37, r, rFinalCallStatus, textStyle) : '') +
+            (Math.round(rTotalTalkSec) > 0
+              ? FastXlsxWriter.cellNumber(38, r, rTotalTalkSec / 86_400, durationStyle)
+              : '') +
+            (rAns > 0 && Math.round(rAvgTalkSec) > 0
+              ? FastXlsxWriter.cellNumber(39, r, rAvgTalkSec / 86_400, durationStyle)
+              : '')
+        : '');
 
     writer.appendRawRow(rowXml);
     exportedCount++;
@@ -11783,6 +11782,185 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
   return rowsProcessed;
 }
 
+function computeAllDndRows(store: CustomerMappingStore): Array<{ msisdn: string; status: string }> {
+  const kamRef = referenceLookups.kamTagged;
+  const metabaseDndRef = referenceLookups.metabaseDnd;
+  const manualExcludeRef = referenceLookups.manualExclude;
+  const bestByMsisdn = new Map<string, { msisdn: string; rank: number; status: string }>();
+
+  for (let i = 0; i < store.count; i++) {
+    const rawMsisdn = getStoreMsisdnStr(store, i);
+    const keys = getLookupKeysForStoreRow(store, i);
+    const canonical =
+      keys.num !== null ? String(keys.num) : keys.str ?? formatNormalizedMsisdn(rawMsisdn);
+    if (!canonical) continue;
+
+    let rank = 0;
+    let status = '';
+    if (kamRef && hasMsisdnInRef(kamRef, keys)) {
+      rank = 1;
+      status = 'KAM Tagged';
+    } else if (metabaseDndRef && hasMsisdnInRef(metabaseDndRef, keys)) {
+      rank = 2;
+      status = 'Metabase DND';
+    } else if (manualExcludeRef && hasMsisdnInRef(manualExcludeRef, keys)) {
+      rank = 3;
+      status = 'Manual Exclude';
+    } else if (store.neverCallAgain[i] > 0) {
+      rank = 4;
+      status = 'Never Call Again';
+    } else if (store.outOfArea[i] > 0) {
+      rank = 5;
+      status = 'Out of Area';
+    }
+
+    if (rank === 0) continue;
+    const existing = bestByMsisdn.get(canonical);
+    if (!existing || rank < existing.rank) {
+      bestByMsisdn.set(canonical, { msisdn: canonical, rank, status });
+    }
+  }
+
+  const rows = Array.from(bestByMsisdn.values());
+  rows.sort((a, b) => a.rank - b.rank || compareMsisdnStrings(a.msisdn, b.msisdn));
+  return rows;
+}
+
+function computeDispositionWiseRows(store: CustomerMappingStore): Array<[string, number]> {
+  const counts = new Map<string, number>();
+  const strTable = store.joinedStrTable;
+  for (let i = 0; i < store.count; i++) {
+    const cat = strTable[store.categoryIdArr[i]] ?? 'No Answer';
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
+function computeUniqueDispositionRows(store: CustomerMappingStore): string[] {
+  return computeDispositionWiseRows(store).map(([label]) => label);
+}
+
+interface AllOutputPrecomputedCache {
+  allDnd: Array<{ msisdn: string; status: string }>;
+  dispositionWise: Array<[string, number]>;
+  uniqueDisposition: string[];
+}
+
+let allOutputPrecomputedCache: AllOutputPrecomputedCache | null = null;
+
+function buildAllOutputPrecomputedCache(store: CustomerMappingStore): AllOutputPrecomputedCache {
+  const allDnd = computeAllDndRows(store);
+  const dispositionWise = computeDispositionWiseRows(store);
+  const uniqueDisposition = dispositionWise.map(([label]) => label);
+  return { allDnd, dispositionWise, uniqueDisposition };
+}
+
+function getAllOutputCachedData(store: CustomerMappingStore): AllOutputPrecomputedCache {
+  if (!allOutputPrecomputedCache) {
+    allOutputPrecomputedCache = buildAllOutputPrecomputedCache(store);
+  }
+  return allOutputPrecomputedCache;
+}
+
+async function buildAllOutputDataWorkbook(): Promise<Blob> {
+  const store = customerMappingCache;
+  if (!store) throw new Error('Customer Mapping Data is not built yet.');
+  const cached = getAllOutputCachedData(store);
+  const writer = new FastXlsxWriter();
+  const textStyle = writer.registerStyle('@');
+  const intStyle = writer.registerStyle('0');
+
+  // Sheet 1: all_dnd
+  const allDndRows = cached.allDnd;
+  writer.beginSheet('all_dnd', ['MSISDN', 'Final DND Status'], [18, 24]);
+  for (let i = 0; i < allDndRows.length; i++) {
+    const item = allDndRows[i];
+    const r = writer.getNextRowNum();
+    writer.appendRawRow(
+      FastXlsxWriter.cellString(0, r, item.msisdn, textStyle) +
+      FastXlsxWriter.cellString(1, r, item.status, textStyle)
+    );
+  }
+  await writer.finishSheet();
+
+  // Sheet 2: disposition_wise
+  const dispWiseRows = cached.dispositionWise;
+  writer.beginSheet('disposition_wise', ['Wrap-up (Unique)', 'Count'], [40, 16]);
+  for (let i = 0; i < dispWiseRows.length; i++) {
+    const [label, count] = dispWiseRows[i];
+    const r = writer.getNextRowNum();
+    writer.appendRawRow(
+      FastXlsxWriter.cellString(0, r, label, textStyle) +
+      FastXlsxWriter.cellNumber(1, r, count, intStyle)
+    );
+  }
+  await writer.finishSheet();
+
+  // Sheet 3: unique_disposition
+  const uniqueDispRows = cached.uniqueDisposition;
+  writer.beginSheet('unique_disposition', ['Wrap-up (Unique)'], [42]);
+  for (let i = 0; i < uniqueDispRows.length; i++) {
+    const label = uniqueDispRows[i];
+    const r = writer.getNextRowNum();
+    writer.appendRawRow(FastXlsxWriter.cellString(0, r, label, textStyle));
+  }
+  await writer.finishSheet();
+
+  return await writer.buildBlob();
+}
+
+async function buildDndWorkbook(): Promise<Blob> {
+  const store = customerMappingCache;
+  if (!store) throw new Error('Customer Mapping Data is not built yet.');
+  const writer = new FastXlsxWriter();
+  const textStyle = writer.registerStyle('@');
+
+  const allDndRows = computeAllDndRows(store);
+  const camTagList: string[] = [];
+  const metaBizList: string[] = [];
+  const neverCallList: string[] = [];
+  const outOfAreaList: string[] = [];
+
+  for (const item of allDndRows) {
+    const st = item.status.toLowerCase();
+    if (st.includes('kam') || st.includes('manual')) {
+      camTagList.push(item.msisdn);
+    } else if (st.includes('meta')) {
+      metaBizList.push(item.msisdn);
+    } else if (st.includes('never')) {
+      neverCallList.push(item.msisdn);
+    } else if (st.includes('out')) {
+      outOfAreaList.push(item.msisdn);
+    }
+  }
+
+  const maxLen = Math.max(
+    camTagList.length,
+    metaBizList.length,
+    neverCallList.length,
+    outOfAreaList.length
+  );
+
+  writer.beginSheet(
+    'DND Summary',
+    ['Cam Tag', 'MetaBiz DND', 'Never Call Again', 'Out of Area'],
+    [20, 20, 20, 20]
+  );
+
+  for (let i = 0; i < maxLen; i++) {
+    const r = writer.getNextRowNum();
+    let rowXml = '';
+    if (camTagList[i]) rowXml += FastXlsxWriter.cellString(0, r, camTagList[i], textStyle);
+    if (metaBizList[i]) rowXml += FastXlsxWriter.cellString(1, r, metaBizList[i], textStyle);
+    if (neverCallList[i]) rowXml += FastXlsxWriter.cellString(2, r, neverCallList[i], textStyle);
+    if (outOfAreaList[i]) rowXml += FastXlsxWriter.cellString(3, r, outOfAreaList[i], textStyle);
+    writer.appendRawRow(rowXml);
+  }
+  await writer.finishSheet();
+
+  return await writer.buildBlob();
+}
+
 async function exportAllFilesItem(params: {
   key: AllExportFileKey;
   format: ExportFormat;
@@ -11792,6 +11970,17 @@ async function exportAllFilesItem(params: {
   wrapupMap?: WrapupMapping;
 }) {
   const { key, format, files, applyRules, overrides, wrapupMap } = params;
+
+  if (key === 'allOutputData') {
+    const blob = await buildAllOutputDataWorkbook();
+    self.postMessage({
+      type: 'ALL_EXPORT_WORKBOOK_READY',
+      name: 'all_output_data',
+      blob,
+      fileName: 'all_output_data.xlsx',
+    });
+    return;
+  }
 
   if (key === 'allDnd') {
     const store = customerMappingCache;
@@ -12093,53 +12282,57 @@ async function previewAllFilesItem(params: {
 }) {
   const { key, files, applyRules, overrides, wrapupMap } = params;
 
+  if (key === 'allOutputData') {
+    const store = customerMappingCache;
+    if (!store) {
+      throw new Error('Customer Mapping Data is not built yet. Build Customer Mapping Data first.');
+    }
+    const cached = getAllOutputCachedData(store);
+    const allDndSlice = cached.allDnd.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const dispWiseSlice = cached.dispositionWise.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const uniqueDispSlice = cached.uniqueDisposition.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+
+    self.postMessage({
+      type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+      key,
+      title: 'all_output_data.xlsx',
+      fileBaseName: 'all_output_data.xlsx',
+      headers: ['MSISDN', 'Final DND Status'],
+      rows: allDndSlice.map((item) => [item.msisdn, item.status]),
+      totalRows: cached.allDnd.length,
+      truncated: cached.allDnd.length > allDndSlice.length,
+      activeSheet: 'all_dnd',
+      sheets: [
+        {
+          sheetName: 'all_dnd',
+          headers: ['MSISDN', 'Final DND Status'],
+          rows: allDndSlice.map((item) => [item.msisdn, item.status]),
+          totalRows: cached.allDnd.length,
+        },
+        {
+          sheetName: 'disposition_wise',
+          headers: ['Wrap-up (Unique)', 'Count'],
+          rows: dispWiseSlice.map(([label, count]) => [label, count.toLocaleString()]),
+          totalRows: cached.dispositionWise.length,
+        },
+        {
+          sheetName: 'unique_disposition',
+          headers: ['Wrap-up (Unique)'],
+          rows: uniqueDispSlice.map((label) => [label]),
+          totalRows: cached.uniqueDisposition.length,
+        },
+      ],
+    });
+    return;
+  }
+
   if (key === 'allDnd') {
     const store = customerMappingCache;
     if (!store) {
       throw new Error('Customer Mapping Data is not built yet. Build Customer Mapping Data first.');
     }
-
-    const kamRef = referenceLookups.kamTagged;
-    const metabaseDndRef = referenceLookups.metabaseDnd;
-    const manualExcludeRef = referenceLookups.manualExclude;
-    const bestByMsisdn = new Map<string, { msisdn: string; rank: number; status: string }>();
-
-    for (let i = 0; i < store.count; i++) {
-      const rawMsisdn = getStoreMsisdnStr(store, i);
-      const keys = getLookupKeysForStoreRow(store, i);
-      const canonical =
-        keys.num !== null ? String(keys.num) : keys.str ?? formatNormalizedMsisdn(rawMsisdn);
-      if (!canonical) continue;
-
-      let rank = 0;
-      let status = '';
-      if (kamRef && hasMsisdnInRef(kamRef, keys)) {
-        rank = 1;
-        status = 'KAM Tagged';
-      } else if (metabaseDndRef && hasMsisdnInRef(metabaseDndRef, keys)) {
-        rank = 2;
-        status = 'Metabase DND';
-      } else if (manualExcludeRef && hasMsisdnInRef(manualExcludeRef, keys)) {
-        rank = 3;
-        status = 'Manual Exclude';
-      } else if (store.neverCallAgain[i] > 0) {
-        rank = 4;
-        status = 'Never Call Again';
-      } else if (store.outOfArea[i] > 0) {
-        rank = 5;
-        status = 'Out of Area';
-      }
-
-      if (rank === 0) continue;
-      const existing = bestByMsisdn.get(canonical);
-      if (!existing || rank < existing.rank) {
-        bestByMsisdn.set(canonical, { msisdn: canonical, rank, status });
-      }
-    }
-
-    const sorted = Array.from(bestByMsisdn.values());
-    sorted.sort((a, b) => a.rank - b.rank || compareMsisdnStrings(a.msisdn, b.msisdn));
-    const slice = sorted.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const cached = getAllOutputCachedData(store);
+    const slice = cached.allDnd.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
 
     self.postMessage({
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
@@ -12148,13 +12341,43 @@ async function previewAllFilesItem(params: {
       fileBaseName: 'All_DND',
       headers: ['MSISDN', 'Final DND Status'],
       rows: slice.map((item) => [item.msisdn, item.status]),
-      totalRows: sorted.length,
-      truncated: sorted.length > slice.length,
+      totalRows: cached.allDnd.length,
+      truncated: cached.allDnd.length > slice.length,
     });
     return;
   }
 
   if (key === 'dispositionWise' || key === 'uniqueDisposition') {
+    if (customerMappingCache) {
+      const cached = getAllOutputCachedData(customerMappingCache);
+      const dispWise = cached.dispositionWise;
+      const slice = dispWise.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+      if (key === 'dispositionWise') {
+        self.postMessage({
+          type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+          key,
+          title: 'Disposition Wise',
+          fileBaseName: 'Disposition_Wise',
+          headers: ['Wrap-up (Unique)', 'Count'],
+          rows: slice.map(([label, count]) => [label, count.toLocaleString()]),
+          totalRows: dispWise.length,
+          truncated: dispWise.length > slice.length,
+        });
+      } else {
+        self.postMessage({
+          type: 'ALL_EXPORT_FILES_PREVIEW_READY',
+          key,
+          title: 'Unique Disposition',
+          fileBaseName: 'Unique_Disposition',
+          headers: ['Wrap-up (Unique)'],
+          rows: slice.map(([label]) => [label]),
+          totalRows: dispWise.length,
+          truncated: dispWise.length > slice.length,
+        });
+      }
+      return;
+    }
+
     if (!files || files.length === 0) {
       throw new Error('No call-details files loaded.');
     }
@@ -12740,6 +12963,7 @@ self.onmessage = async (e: MessageEvent) => {
 
       case 'BEGIN_CUSTOMER_MAPPING_MERGE': {
         customerMappingCache = null;
+        allOutputPrecomputedCache = null;
         streamingCustomerBuckets = createMutableCustomerBuckets(262_144);
         pendingRecentRangeConfig = (msg.recentRangeConfig as CustomerMappingRecentRangeConfig | null | undefined) ?? null;
         streamingDuplicateState = { seen: new ShardedHash64Set(16, 16_384), duplicateRows: 0 };
@@ -13794,6 +14018,7 @@ self.onmessage = async (e: MessageEvent) => {
         }
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
+        allOutputPrecomputedCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -13803,6 +14028,7 @@ self.onmessage = async (e: MessageEvent) => {
         lastExcelCombinerCache = null;
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
+        allOutputPrecomputedCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -13810,6 +14036,7 @@ self.onmessage = async (e: MessageEvent) => {
       case 'INVALIDATE_COMBINER_DERIVED_CACHE': {
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
+        allOutputPrecomputedCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -13913,6 +14140,27 @@ self.onmessage = async (e: MessageEvent) => {
               err instanceof Error && err.message
                 ? err.message
                 : 'Failed to apply lead status mapping.',
+          });
+        }
+        break;
+      }
+
+      case 'EXPORT_ALL_OUTPUT_WORKBOOK': {
+        try {
+          const name = msg.name as 'all_output_data' | 'dnd';
+          const blob = name === 'dnd' ? await buildDndWorkbook() : await buildAllOutputDataWorkbook();
+          const fileName = `${name}.xlsx`;
+          self.postMessage({
+            type: 'ALL_EXPORT_WORKBOOK_READY',
+            name,
+            blob,
+            fileName,
+          });
+        } catch (err) {
+          self.postMessage({
+            type: 'ALL_EXPORT_FILES_ERROR',
+            key: msg.name,
+            message: err instanceof Error ? err.message : 'Failed to export workbook.',
           });
         }
         break;

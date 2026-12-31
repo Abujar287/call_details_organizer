@@ -110,7 +110,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   applyRules = true,
   onChangeApplyRules,
   showApplyRules = false,
-  defaultFileName = 'Shift Wise Customer Status.csv',
+  defaultFileName = 'Shift Price Customer Status New.csv',
   error = null,
   customerMappingStats,
   customerMappingRows,
@@ -255,7 +255,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     setCmFormat(nextFmt);
     setCmFileName((prev) => {
       const base =
-        prev.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Wise Customer Status';
+        prev.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Price Customer Status New';
       return `${base}.${nextFmt}`;
     });
   };
@@ -596,9 +596,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                         ? `${(row.ansRatio * 100).toFixed(2)}%`
                         : ''}
                     </td>
-                    <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
-                      {row.lastTalkingDate}
-                    </td>
+                    <CustomerMappingLifetimeTalkCells row={row} />
                     <td className="border-r border-[#f1f5f9] px-3 py-2 font-numeric tabular-nums text-right text-[#334155]">
                       {row.foundMonthCount.toLocaleString()}
                     </td>
@@ -627,6 +625,9 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       }`}
                     >
                       <span>{row.category || 'No Answer'}</span>
+                    </td>
+                    <td className="border-r border-[#f1f5f9] px-3 py-2 font-mono text-center text-[#334155]">
+                      {row.lastTalkingDate}
                     </td>
                     <td
                       className={`border-r border-[#f1f5f9] px-3 py-2 font-sans text-[12px] font-semibold whitespace-nowrap ${
@@ -714,7 +715,6 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       {row.finalLeadMapping || 'Internal Lead'}
                     </td>
                     {recentRangeLabel && <CustomerMappingRequiredCells row={row} />}
-                    <CustomerMappingLifetimeTalkCells row={row} />
                   </tr>
                 );
               })}
@@ -846,7 +846,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               onClick={() => {
                 const base =
                   cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() ||
-                  'Shift Wise Customer Status';
+                  'Shift Price Customer Status New';
                 const targetName =
                   cmHasFilter && cmFilterFileSuffix
                     ? `${base}_${cmFilterFileSuffix}.${cmFormat}`

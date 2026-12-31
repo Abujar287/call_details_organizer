@@ -33,6 +33,7 @@ export interface AllExportFilesPanelProps {
   onPreviewFile: (key: AllExportFileKey) => void;
   onClosePreview: () => void;
   onExportFile: (key: AllExportFileKey, format: ExportFormat) => void;
+  onExportWorkbook: (name: 'all_output_data' | 'dnd') => void;
   onDismissError?: () => void;
 }
 
@@ -73,6 +74,13 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
     columnsLabel: 'A:B Out of Area · C Blank · D:E Never Call Again',
     requiresCustomerMapping: false,
   },
+  {
+    key: 'allOutputData',
+    title: 'all_output_data.xlsx',
+    fileBaseName: 'all_output_data.xlsx',
+    columnsLabel: 'Sheets: all_dnd, disposition_wise, unique_disposition',
+    requiresCustomerMapping: true,
+  },
 ] as const;
 
 const PRIORITY_ITEMS = [
@@ -98,6 +106,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   onPreviewFile,
   onClosePreview,
   onExportFile,
+  onExportWorkbook,
   onDismissError,
 }) => {
   const isAnyExporting = activeExportKey !== null;
@@ -108,6 +117,32 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
     { label: 'Metabase DND', loaded: Boolean(referenceFiles.metabaseDnd) },
     { label: 'Manual Exclude', loaded: Boolean(referenceFiles.manualExclude) },
   ];
+
+  const [selectedSheetName, setSelectedSheetName] = React.useState<string>('');
+
+  React.useEffect(() => {
+    if (previewData?.sheets && previewData.sheets.length > 0) {
+      setSelectedSheetName((prev) =>
+        previewData.sheets!.some((s) => s.sheetName === prev)
+          ? prev
+          : previewData.activeSheet || previewData.sheets![0].sheetName
+      );
+    } else {
+      setSelectedSheetName('');
+    }
+  }, [previewData]);
+
+  const activeSheetObj =
+    previewData?.sheets && previewData.sheets.length > 0
+      ? previewData.sheets.find((s) => s.sheetName === selectedSheetName) || previewData.sheets[0]
+      : null;
+
+  const displayHeaders = activeSheetObj ? activeSheetObj.headers : (previewData?.headers ?? []);
+  const displayRows = activeSheetObj ? activeSheetObj.rows : (previewData?.rows ?? []);
+  const displayTotalRows = activeSheetObj ? activeSheetObj.totalRows : (previewData?.totalRows ?? 0);
+  const displayTruncated = activeSheetObj
+    ? activeSheetObj.totalRows > activeSheetObj.rows.length
+    : Boolean(previewData?.truncated);
 
   const showPreviewCard = isLoadingPreview || Boolean(previewData);
 
@@ -161,17 +196,37 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            disabled={fileCount === 0 || isBuildingCustomerMapping || isAnyExporting}
-            onClick={onBuildCustomerMapping}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <RefreshCw
-              className={`h-3 w-3 text-[#15803d] ${isBuildingCustomerMapping ? 'animate-spin' : ''}`}
-            />
-            <span>{isBuildingCustomerMapping ? 'Refreshing…' : 'Refresh Mapping'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping}
+              onClick={() => onExportWorkbook('all_output_data')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <FileSpreadsheet className="h-3 w-3" />
+              <span>all_output_data.xlsx</span>
+            </button>
+            <button
+              type="button"
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping}
+              onClick={() => onExportWorkbook('dnd')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <FileSpreadsheet className="h-3 w-3" />
+              <span>dnd.xlsx</span>
+            </button>
+            <button
+              type="button"
+              disabled={fileCount === 0 || isBuildingCustomerMapping || isAnyExporting}
+              onClick={onBuildCustomerMapping}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <RefreshCw
+                className={`h-3 w-3 text-[#15803d] ${isBuildingCustomerMapping ? 'animate-spin' : ''}`}
+              />
+              <span>{isBuildingCustomerMapping ? 'Refreshing…' : 'Refresh Mapping'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Single-line Priority Order Strip */}
@@ -274,23 +329,29 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                           )}
                           <span>Preview</span>
                         </button>
+                        {spec.key !== 'allOutputData' && (
+                          <button
+                            type="button"
+                            disabled={actionDisabled}
+                            onClick={() => onExportFile(spec.key, 'csv')}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            {isThisExporting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5 text-[#15803d]" />
+                            )}
+                            <span>Download CSV</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={actionDisabled}
-                          onClick={() => onExportFile(spec.key, 'csv')}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                        >
-                          {isThisExporting ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5 text-[#15803d]" />
-                          )}
-                          <span>Download CSV</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actionDisabled}
-                          onClick={() => onExportFile(spec.key, 'xlsx')}
+                          onClick={() =>
+                            spec.key === 'allOutputData'
+                              ? onExportWorkbook('all_output_data')
+                              : onExportFile(spec.key, 'xlsx')
+                          }
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {isThisExporting ? (
@@ -324,9 +385,9 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               {previewData && (
                 <span className="text-[11px] font-mono tabular-nums text-[#64748b] whitespace-nowrap">
                   ·{' '}
-                  {previewData.truncated
-                    ? `First ${previewData.rows.length.toLocaleString()} of ${previewData.totalRows.toLocaleString()} rows`
-                    : `${previewData.totalRows.toLocaleString()} rows`}
+                  {displayTruncated
+                    ? `First ${displayRows.length.toLocaleString()} of ${displayTotalRows.toLocaleString()} rows`
+                    : `${displayTotalRows.toLocaleString()} rows`}
                 </span>
               )}
             </div>
@@ -334,19 +395,25 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             <div className="flex items-center gap-1.5 shrink-0">
               {previewData && (
                 <>
+                  {previewData.key !== 'allOutputData' && (
+                    <button
+                      type="button"
+                      disabled={isAnyExporting || isBuildingCustomerMapping}
+                      onClick={() => onExportFile(previewData.key, 'csv')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Download className="h-3 w-3 text-[#15803d]" />
+                      <span>CSV</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={isAnyExporting || isBuildingCustomerMapping}
-                    onClick={() => onExportFile(previewData.key, 'csv')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                  >
-                    <Download className="h-3 w-3 text-[#15803d]" />
-                    <span>CSV</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isAnyExporting || isBuildingCustomerMapping}
-                    onClick={() => onExportFile(previewData.key, 'xlsx')}
+                    onClick={() =>
+                      previewData.key === 'allOutputData'
+                        ? onExportWorkbook('all_output_data')
+                        : onExportFile(previewData.key, 'xlsx')
+                    }
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Download className="h-3 w-3" />
@@ -366,12 +433,38 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             </div>
           </div>
 
+          {/* Multi-Sheet Tab Switcher for all_output_data.xlsx */}
+          {previewData?.sheets && previewData.sheets.length > 0 && (
+            <div className="flex items-center gap-1 px-4 py-1.5 border-b border-[#e2e8f0] bg-white shrink-0 overflow-x-auto">
+              {previewData.sheets.map((sheet) => {
+                const isActive = sheet.sheetName === (activeSheetObj?.sheetName ?? '');
+                return (
+                  <button
+                    key={sheet.sheetName}
+                    type="button"
+                    onClick={() => setSelectedSheetName(sheet.sheetName)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? 'border-[#15803d] bg-[#f0fdf4] text-[#15803d]'
+                        : 'border-transparent text-[#64748b] hover:text-[#0f172a] hover:bg-[#f8fafc]'
+                    }`}
+                  >
+                    <span>{sheet.sheetName}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      ({sheet.totalRows.toLocaleString()})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {isLoadingPreview ? (
             <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-[#64748b]">
               <Loader2 className="h-5 w-5 animate-spin text-[#15803d]" />
               <span>Preparing preview rows…</span>
             </div>
-          ) : previewData && previewData.rows.length === 0 ? (
+          ) : previewData && displayRows.length === 0 ? (
             <div className="py-10 text-center text-xs text-[#64748b]">
               No matching rows found for this export.
             </div>
@@ -383,7 +476,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                     <th className="w-12 px-3 py-2 font-semibold text-right border-r border-[#e2e8f0] text-[#94a3b8]">
                       #
                     </th>
-                    {previewData.headers.map((header, colIdx) => (
+                    {displayHeaders.map((header, colIdx) => (
                       <th
                         key={`${header}-${colIdx}`}
                         className={`px-3 py-2 font-semibold whitespace-nowrap border-r border-[#f1f5f9] last:border-r-0 ${
@@ -396,12 +489,12 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#f1f5f9]">
-                  {previewData.rows.map((row, rowIdx) => (
+                  {displayRows.map((row, rowIdx) => (
                     <tr key={rowIdx} className="hover:bg-[#f8fafc]">
                       <td className="px-3 py-1.5 text-right font-mono text-[11px] tabular-nums text-[#94a3b8] border-r border-[#f1f5f9]">
                         {rowIdx + 1}
                       </td>
-                      {previewData.headers.map((header, colIdx) => (
+                      {displayHeaders.map((header, colIdx) => (
                         <td
                           key={colIdx}
                           className={`px-3 py-1.5 whitespace-nowrap border-r border-[#f8fafc] last:border-r-0 font-mono text-[11px] text-[#0f172a] ${
