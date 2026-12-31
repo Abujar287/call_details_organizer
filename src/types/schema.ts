@@ -448,8 +448,10 @@ export interface CustomerMappingCombinedSummary {
   notRequiredNowCustomers: number;
   outOfArea: number;
   neverCallAgain: number;
+  notTargetedCustomer?: number;
   outOfAreaSum?: number;
   neverCallAgainSum?: number;
+  notTargetedCustomerSum?: number;
   outOfAreaUnique?: number;
   neverCallAgainUnique?: number;
   totalS30?: number;

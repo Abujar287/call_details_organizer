@@ -451,6 +451,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Internal Lead', value: internalLeads.toLocaleString() },
   ];
 
+  const notTargetedTotal = sum?.notTargetedCustomerSum ?? sum?.notTargetedCustomer ?? 0;
+
   const topKpiBar: KpiCardItem[] = hideConversionSummary
     ? [
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
@@ -459,6 +461,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
         { label: 'Never Call Again', value: neverCallAgainTotal.toLocaleString(), tone: 'deepRed' },
         { label: 'Out of Area', value: outOfAreaTotal.toLocaleString(), tone: 'deepRed' },
         { label: 'Never Answered', value: neverAnsweredTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Not Targeted Customer', value: notTargetedTotal.toLocaleString(), tone: 'deepRed' },
       ]
     : [
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
@@ -469,6 +472,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
         { label: 'Never Call Again', value: neverCallAgainTotal.toLocaleString(), tone: 'deepRed' },
         { label: 'Out of Area', value: outOfAreaTotal.toLocaleString(), tone: 'deepRed' },
         { label: 'Never Answered', value: neverAnsweredTotal.toLocaleString(), tone: 'deepRed' },
+        { label: 'Not Targeted Customer', value: notTargetedTotal.toLocaleString(), tone: 'deepRed' },
       ];
 
   const renderRowCard = (

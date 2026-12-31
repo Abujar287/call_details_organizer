@@ -88,7 +88,7 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   {
     key: 'outOfAreaNeverCallAgain',
     title: 'Out of Area & Never Call Again',
-    fileName: 'out_of_area.csv',
+    fileName: 'Out_Of_Area_DNC.csv',
     columnsLabel: 'A:B Out of Area · C Blank · D:E Never Call Again',
     requiresCustomerMapping: false,
     supportedFormat: 'csv',
