@@ -222,24 +222,24 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
       onClick={inline ? undefined : (e) => e.stopPropagation()}
     >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] px-5 py-3.5 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
-              <Tag className="h-4 w-4" />
+        <div className="flex items-center justify-between gap-2 border-b border-[#e2e8f0] px-2.5 py-1.5 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0] shrink-0">
+              <Tag className="h-3 w-3" />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 leading-tight">
               <h2
                 id={inline ? undefined : 'lead-status-modal-title'}
-                className="text-sm sm:text-base font-semibold text-[#0f172a] truncate"
+                className="text-[12px] font-semibold text-[#0f172a] truncate"
               >
                 {inline ? 'Lead Status Mapping' : 'Lead_Status Mapping (Acquisition / Old Customer)'}
               </h2>
-              <p className="text-xs font-numeric tabular-nums text-[#64748b] truncate">
+              <p className="text-[10.5px] font-numeric tabular-nums text-[#64748b] truncate">
                 {items.length > 0
                   ? `${items.length.toLocaleString()} unique · ${counts.acq} Acquisition · ${counts.old} Old Customer`
                   : `${Object.keys(DEFAULT_LEAD_STATUS_MAP).length} default auto-match rules active`}
                 {counts.unmatched > 0 && (
-                  <span className="ml-2 font-semibold text-[#dc2626]">
+                  <span className="ml-1.5 font-semibold text-[#dc2626]">
                     · {counts.unmatched} unmatched
                   </span>
                 )}
@@ -252,9 +252,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close"
-              className="rounded-md p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
+              className="rounded-md p-1 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] cursor-pointer"
             >
-              <X className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
@@ -263,10 +263,10 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
         {(applyError || error) && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-5 py-2 text-xs text-[#991b1b] shrink-0"
+            className="flex items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-[11px] text-[#991b1b] shrink-0"
           >
-            <div className="flex items-center gap-2 font-medium min-w-0">
-              <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
+            <div className="flex items-center gap-1.5 font-medium min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
               <span className="truncate">{applyError || error}</span>
             </div>
             {applyError && (
@@ -276,7 +276,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                 aria-label="Dismiss error"
                 className="rounded p-0.5 text-[#b91c1c] hover:bg-[#fee2e2] cursor-pointer shrink-0"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3 w-3" />
               </button>
             )}
           </div>
@@ -284,11 +284,11 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
 
         {/* Unmatched Warning Strip */}
         {counts.unmatched > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-5 py-2 text-xs text-[#991b1b] shrink-0">
-            <div className="flex items-center gap-2 font-medium">
-              <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0" />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-[11px] text-[#991b1b] shrink-0">
+            <div className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
               <span>
-                {counts.unmatched} unique Lead_Status value{counts.unmatched === 1 ? '' : 's'} did not auto-match. Highlighted rows need manual selection.
+                {counts.unmatched} unique Lead_Status value{counts.unmatched === 1 ? '' : 's'} did not auto-match.
               </span>
             </div>
             <button
@@ -302,34 +302,34 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
         )}
 
         {/* Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1.5 shrink-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="relative">
-              <Search className="pointer-events-none h-3.5 w-3.5 text-[#64748b] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="pointer-events-none h-3 w-3 text-[#64748b] absolute left-2 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search Lead_Status…"
-                className="w-40 sm:w-44 rounded-md border border-[#cbd5e1] bg-white pl-7 pr-6 py-1 text-[12px] text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                className="w-36 sm:w-40 rounded-md border border-[#cbd5e1] bg-white pl-6 pr-5 py-0.5 text-[11px] text-[#0f172a] placeholder:text-[#94a3b8] focus:border-[#15803d] focus:outline-none"
               />
               {search && (
                 <button
                   type="button"
                   onClick={() => setSearch('')}
                   aria-label="Clear search"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
                 >
                   <X className="h-3 w-3" />
                 </button>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center rounded-md border border-[#cbd5e1] bg-white p-0.5 text-xs">
+            <div className="flex flex-wrap items-center rounded-md border border-[#cbd5e1] bg-white p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setFilterMode('all')}
-                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                   filterMode === 'all'
                     ? 'bg-[#0f172a] text-white'
                     : 'text-[#64748b] hover:text-[#0f172a]'
@@ -340,7 +340,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setFilterMode('unmatched')}
-                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                   filterMode === 'unmatched'
                     ? 'bg-[#dc2626] text-white'
                     : counts.unmatched > 0
@@ -353,36 +353,36 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setFilterMode('Acquisition')}
-                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                   filterMode === 'Acquisition'
                     ? 'bg-[#0369a1] text-white'
                     : 'text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
-                Acquisition ({counts.acq})
+                Acq ({counts.acq})
               </button>
               <button
                 type="button"
                 onClick={() => setFilterMode('Old Customer')}
-                className={`px-2 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
+                className={`px-1.5 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
                   filterMode === 'Old Customer'
                     ? 'bg-[#15803d] text-white'
                     : 'text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
-                Old Customer ({counts.old})
+                Old ({counts.old})
               </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => commitMapping({})}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] transition-colors cursor-pointer whitespace-nowrap"
             >
-              <RotateCcw className="h-3.5 w-3.5 text-[#64748b]" />
-              Reset to Defaults
+              <RotateCcw className="h-3 w-3 text-[#64748b]" />
+              Reset Defaults
             </button>
           </div>
         </div>
@@ -390,7 +390,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
         {/* Add Custom Rule */}
         <form
           onSubmit={handleAddManualRule}
-          className="flex flex-wrap items-center gap-1.5 border-b border-[#e2e8f0] bg-white px-3.5 py-1.5 text-[12px] shrink-0"
+          className="flex flex-wrap items-center gap-1.5 border-b border-[#e2e8f0] bg-white px-2.5 py-1 text-[11px] shrink-0"
         >
           <span className="font-medium text-[#475569] whitespace-nowrap">Add rule:</span>
           <input
@@ -398,12 +398,12 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
             value={newStatusName}
             onChange={(e) => setNewStatusName(e.target.value)}
             placeholder="Exact Lead_Status value…"
-            className="w-44 rounded-md border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-2 py-1 text-[12px] text-[#0f172a] focus:border-[#15803d] focus:outline-none"
+            className="w-40 rounded-md border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-1.5 py-0.5 text-[11px] text-[#0f172a] focus:border-[#15803d] focus:outline-none"
           />
           <select
             value={newStatusGroup}
             onChange={(e) => setNewStatusGroup(e.target.value as LeadStatusGroup)}
-            className="rounded-md border border-[#cbd5e1] bg-white px-2.5 py-1 text-xs text-[#0f172a] cursor-pointer"
+            className="rounded-md border border-[#cbd5e1] bg-white px-2 py-0.5 text-[11px] text-[#0f172a] cursor-pointer"
           >
             <option value="Acquisition">Acquisition</option>
             <option value="Old Customer">Old Customer</option>
@@ -411,7 +411,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
           <button
             type="submit"
             disabled={!newStatusName.trim()}
-            className="inline-flex items-center gap-1 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-md bg-[#0f172a] hover:bg-[#1e293b] px-2 py-0.5 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
           >
             <Plus className="h-3 w-3" />
             Add
@@ -420,7 +420,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
 
         {/* Bulk bar */}
         {selectedValues.size > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#bbf7d0] bg-[#ecfdf5] px-5 py-2 text-xs shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-[11px] shrink-0">
             <span className="font-mono font-semibold text-[#15803d]">
               {selectedValues.size} selected
             </span>
@@ -461,8 +461,8 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
           ) : (
             <table className="w-full border-collapse text-left text-xs">
               <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
-                <tr className="text-[11px]">
-                  <th className="w-8 px-2.5 py-1.5 text-center">
+                <tr className="text-[10.5px]">
+                  <th className="w-7 px-2 py-1 text-center">
                     <input
                       type="checkbox"
                       checked={allVisibleSelected}
@@ -474,13 +474,13 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                         )
                       }
                       aria-label="Select all visible Lead_Status values"
-                      className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer"
+                      className="h-3 w-3 accent-[#15803d] cursor-pointer"
                     />
                   </th>
-                  <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">Lead_Status</th>
-                  <th className="w-20 px-2 py-1.5 font-semibold whitespace-nowrap">Match</th>
-                  <th className="w-16 px-2 py-1.5 font-semibold text-right whitespace-nowrap">Rows</th>
-                  <th className="w-48 px-2.5 py-1.5 font-semibold text-right whitespace-nowrap">Final_Lead_Mapping</th>
+                  <th className="px-2 py-1 font-semibold whitespace-nowrap">Lead_Status</th>
+                  <th className="w-18 px-1.5 py-1 font-semibold whitespace-nowrap">Match</th>
+                  <th className="w-14 px-1.5 py-1 font-semibold text-right whitespace-nowrap">Rows</th>
+                  <th className="w-40 px-2 py-1 font-semibold text-right whitespace-nowrap">Final_Lead_Mapping</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#f1f5f9]">
@@ -500,7 +500,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                             : 'hover:bg-[#f8fafc]'
                       }
                     >
-                      <td className="px-2.5 py-1.5 text-center">
+                      <td className="px-2 py-1 text-center">
                         <input
                           type="checkbox"
                           checked={isChecked}
@@ -513,14 +513,14 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                             })
                           }
                           aria-label={`Select ${item.value}`}
-                          className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer"
+                          className="h-3 w-3 accent-[#15803d] cursor-pointer"
                         />
                       </td>
-                      <td className="px-2.5 py-1.5 max-w-[200px]">
+                      <td className="px-2 py-1 max-w-[180px]">
                         <div className="flex items-center gap-1 min-w-0">
                           <span
                             title={item.value}
-                            className={`truncate text-[12px] font-medium ${
+                            className={`truncate text-[11px] font-medium ${
                               isUnmatched ? 'text-[#b91c1c] font-semibold' : 'text-[#0f172a]'
                             }`}
                           >
@@ -529,57 +529,57 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                           {item.sources.map((src) => (
                             <span
                               key={src}
-                              className="rounded bg-[#f1f5f9] border border-[#e2e8f0] px-1 py-0.5 text-[10px] font-mono text-[#475569] shrink-0 whitespace-nowrap"
+                              className="rounded bg-[#f1f5f9] border border-[#e2e8f0] px-1 py-0 text-[9.5px] font-mono text-[#475569] shrink-0 whitespace-nowrap"
                             >
                               {SOURCE_LABELS[src]}
                             </span>
                           ))}
                         </div>
                       </td>
-                      <td className="px-2 py-1.5 whitespace-nowrap">
+                      <td className="px-1.5 py-1 whitespace-nowrap">
                         {isUnmatched ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#fee2e2] border border-[#fecaca] px-1.5 py-0.5 text-[10px] font-semibold text-[#b91c1c]">
+                          <span className="inline-flex items-center gap-0.5 rounded bg-[#fee2e2] border border-[#fecaca] px-1 py-0 text-[10px] font-semibold text-[#b91c1c]">
                             <AlertTriangle className="h-2.5 w-2.5" />
                             Unmatched
                           </span>
                         ) : source === 'manual' ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#e0f2fe] border border-[#7dd3fc] px-1.5 py-0.5 text-[10px] font-semibold text-[#0369a1]">
+                          <span className="inline-flex items-center gap-0.5 rounded bg-[#e0f2fe] border border-[#7dd3fc] px-1 py-0 text-[10px] font-semibold text-[#0369a1]">
                             Manual
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#ecfdf5] border border-[#bbf7d0] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d]">
+                          <span className="inline-flex items-center gap-0.5 rounded bg-[#ecfdf5] border border-[#bbf7d0] px-1 py-0 text-[10px] font-semibold text-[#15803d]">
                             <Sparkles className="h-2.5 w-2.5" />
                             Auto
                           </span>
                         )}
                       </td>
-                      <td className="px-2 py-1.5 text-right font-mono text-[11px] tabular-nums text-[#64748b] whitespace-nowrap">
+                      <td className="px-1.5 py-1 text-right font-mono text-[10.5px] tabular-nums text-[#64748b] whitespace-nowrap">
                         {item.count > 0 ? item.count.toLocaleString() : '—'}
                       </td>
-                      <td className="px-2.5 py-1 text-right whitespace-nowrap">
+                      <td className="px-2 py-0.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center rounded border border-[#cbd5e1] bg-white p-0.5">
                           <button
                             type="button"
                             onClick={() => setMappingForValue(item.value, 'Acquisition')}
-                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                               group === 'Acquisition'
                                 ? 'bg-[#0369a1] text-white'
                                 : 'text-[#475569] hover:text-[#0369a1] hover:bg-[#f0f9ff]'
                             }`}
                           >
-                            {group === 'Acquisition' && <Check className="h-3 w-3" />}
+                            {group === 'Acquisition' && <Check className="h-2.5 w-2.5" />}
                             Acquisition
                           </button>
                           <button
                             type="button"
                             onClick={() => setMappingForValue(item.value, 'Old Customer')}
-                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                            className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                               group === 'Old Customer'
                                 ? 'bg-[#15803d] text-white'
                                 : 'text-[#475569] hover:text-[#15803d] hover:bg-[#f0fdf4]'
                             }`}
                           >
-                            {group === 'Old Customer' && <Check className="h-3 w-3" />}
+                            {group === 'Old Customer' && <Check className="h-2.5 w-2.5" />}
                             Old Customer
                           </button>
                         </div>
@@ -593,8 +593,8 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3 shrink-0">
-          <span className={`text-xs font-mono ${counts.unmatched > 0 ? 'font-semibold text-[#dc2626]' : 'text-[#475569]'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1.5 shrink-0">
+          <span className={`text-[10.5px] font-mono ${counts.unmatched > 0 ? 'font-semibold text-[#dc2626]' : 'text-[#475569]'}`}>
             {counts.unmatched > 0
               ? `${counts.unmatched} unmatched value${counts.unmatched === 1 ? '' : 's'} highlighted`
               : 'All values matched · Auto-applied'}

@@ -26,7 +26,7 @@ interface PreviewTableProps {
   totalFiltered: number;
   pageRows: PreviewRowItem[];
   page: number;
-  pageSize: 50 | 100;
+  pageSize: number;
   searchQuery: string;
   errorsOnly: boolean;
   isLoadingPage: boolean;
@@ -44,7 +44,7 @@ interface PreviewTableProps {
   ) => void;
   onSelectColumn: (colId: string) => void;
   onChangePage: (nextPage: number) => void;
-  onChangePageSize: (size: 50 | 100) => void;
+  onChangePageSize: (size: number) => void;
   onChangeSearch: (q: string) => void;
   onToggleErrorsOnly: () => void;
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;
@@ -573,14 +573,25 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
           <select
             aria-label="Rows per page"
             value={pageSize}
-            onChange={(e) => onChangePageSize(Number(e.target.value) as 50 | 100)}
+            onChange={(e) => onChangePageSize(Number(e.target.value))}
             className="rounded border border-[#cbd5e1] bg-white px-2 py-1 text-xs font-mono text-[#334155] focus:border-[#15803d] focus:outline-none cursor-pointer"
           >
+            <option value={5}>5 / page</option>
             <option value={50}>50 / page</option>
             <option value={100}>100 / page</option>
+            <option value={200}>200 / page</option>
           </select>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={safePage <= 1 || isLoadingPage}
+              onClick={() => onChangePage(1)}
+              aria-label="First page"
+              className="rounded border border-[#cbd5e1] bg-white px-1.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+            >
+              First
+            </button>
             <button
               type="button"
               disabled={safePage <= 1 || isLoadingPage}
@@ -590,9 +601,33 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
-            <span className="px-2 font-mono tabular-nums text-[#0f172a]">
-              {safePage.toLocaleString()} / {totalPages.toLocaleString()}
-            </span>
+            {(() => {
+              const pages: number[] = [];
+              const startP = Math.max(1, safePage - 2);
+              const endP = Math.min(totalPages, safePage + 2);
+              for (let p = startP; p <= endP; p++) pages.push(p);
+              return (
+                <>
+                  {startP > 1 && <span className="px-1 text-[#94a3b8]">…</span>}
+                  {pages.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      disabled={isLoadingPage}
+                      onClick={() => onChangePage(p)}
+                      className={`min-w-[26px] rounded border px-1.5 py-0.5 font-mono text-[11px] tabular-nums cursor-pointer ${
+                        p === safePage
+                          ? 'border-[#15803d] bg-[#15803d] font-bold text-white'
+                          : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f1f5f9]'
+                      }`}
+                    >
+                      {p.toLocaleString()}
+                    </button>
+                  ))}
+                  {endP < totalPages && <span className="px-1 text-[#94a3b8]">…</span>}
+                </>
+              );
+            })()}
             <button
               type="button"
               disabled={safePage >= totalPages || isLoadingPage}
@@ -602,6 +637,18 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
             >
               <ChevronRight className="h-4 w-4" />
             </button>
+            <button
+              type="button"
+              disabled={safePage >= totalPages || isLoadingPage}
+              onClick={() => onChangePage(totalPages)}
+              aria-label="Last page"
+              className="rounded border border-[#cbd5e1] bg-white px-1.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+            >
+              Last
+            </button>
+            <span className="ml-1 font-mono text-[11px] tabular-nums text-[#64748b]">
+              ({totalPages.toLocaleString()} pages)
+            </span>
           </div>
         </div>
       </div>

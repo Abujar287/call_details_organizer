@@ -3,6 +3,10 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Download,
   Eye,
   FileSpreadsheet,
@@ -41,7 +45,10 @@ export interface AllExportFilesPanelProps {
   previewData: AllExportPreviewData | null;
   error: string | null;
   onBuildCustomerMapping: () => void;
-  onPreviewFile: (key: AllExportFileKey) => void;
+  onPreviewFile: (
+    key: AllExportFileKey,
+    opts?: { page?: number; pageSize?: number; sheetName?: string }
+  ) => void;
   onClosePreview: () => void;
   onExportFile: (key: AllExportFileKey, format: ExportFormat) => void;
   onExportWorkbook: (name: 'all_output_data' | 'dnd') => void;
@@ -176,8 +183,14 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   ];
 
   const [selectedSheetName, setSelectedSheetName] = React.useState<string>('');
+  const [previewPage, setPreviewPage] = React.useState<number>(1);
+  const [previewPageSize, setPreviewPageSize] = React.useState<number>(200);
 
   React.useEffect(() => {
+    if (previewData) {
+      if (typeof previewData.page === 'number') setPreviewPage(previewData.page);
+      if (typeof previewData.pageSize === 'number') setPreviewPageSize(previewData.pageSize);
+    }
     if (previewData?.sheets && previewData.sheets.length > 0) {
       setSelectedSheetName((prev) =>
         previewData.sheets!.some((s) => s.sheetName === prev)
@@ -197,9 +210,24 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   const displayHeaders = activeSheetObj ? activeSheetObj.headers : (previewData?.headers ?? []);
   const displayRows = activeSheetObj ? activeSheetObj.rows : (previewData?.rows ?? []);
   const displayTotalRows = activeSheetObj ? activeSheetObj.totalRows : (previewData?.totalRows ?? 0);
-  const displayTruncated = activeSheetObj
-    ? activeSheetObj.totalRows > activeSheetObj.rows.length
-    : Boolean(previewData?.truncated);
+  const effectivePageSize = Math.max(1, previewPageSize || 200);
+  const totalPreviewPages = Math.max(1, Math.ceil(displayTotalRows / effectivePageSize));
+  const safePreviewPage = Math.min(Math.max(1, previewPage), totalPreviewPages);
+  const rowRangeStart = displayTotalRows === 0 ? 0 : (safePreviewPage - 1) * effectivePageSize + 1;
+  const rowRangeEnd = Math.min(safePreviewPage * effectivePageSize, displayTotalRows);
+
+  const requestPreviewPage = (nextPage: number, nextSize = effectivePageSize, nextSheet?: string) => {
+    const targetKey = previewData?.key ?? activePreviewKey;
+    if (!targetKey) return;
+    const clampedPage = Math.max(1, nextPage);
+    setPreviewPage(clampedPage);
+    setPreviewPageSize(nextSize);
+    onPreviewFile(targetKey, {
+      page: clampedPage,
+      pageSize: nextSize,
+      sheetName: nextSheet ?? (activeSheetObj ? activeSheetObj.sheetName : undefined),
+    });
+  };
 
   const showPreviewCard = isLoadingPreview || Boolean(previewData);
 
@@ -569,9 +597,9 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               {previewData && (
                 <span className="text-[11px] font-mono tabular-nums text-[#64748b] whitespace-nowrap">
                   ·{' '}
-                  {displayTruncated
-                    ? `First ${displayRows.length.toLocaleString()} of ${displayTotalRows.toLocaleString()} rows`
-                    : `${displayTotalRows.toLocaleString()} rows`}
+                  {displayTotalRows === 0
+                    ? '0 rows'
+                    : `Showing ${rowRangeStart.toLocaleString()}–${rowRangeEnd.toLocaleString()} of ${displayTotalRows.toLocaleString()} rows`}
                 </span>
               )}
             </div>
@@ -688,7 +716,10 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                   <button
                     key={sheet.sheetName}
                     type="button"
-                    onClick={() => setSelectedSheetName(sheet.sheetName)}
+                    onClick={() => {
+                      setSelectedSheetName(sheet.sheetName);
+                      requestPreviewPage(1, effectivePageSize, sheet.sheetName);
+                    }}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-t border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                       isActive
                         ? 'border-[#15803d] bg-[#f0fdf4] text-[#15803d]'
@@ -738,7 +769,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                   {displayRows.map((row, rowIdx) => (
                     <tr key={rowIdx} className="hover:bg-[#f8fafc]">
                       <td className="px-2.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#94a3b8] border-r border-[#f1f5f9]">
-                        {rowIdx + 1}
+                        {((safePreviewPage - 1) * effectivePageSize + rowIdx + 1).toLocaleString()}
                       </td>
                       {displayHeaders.map((header, colIdx) => (
                         <td
@@ -756,6 +787,105 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               </table>
             </div>
           ) : null}
+
+          {/* Full Dataset Pagination Footer */}
+          {previewData && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#e2e8f0] bg-[#f8fafc] px-3.5 py-2 text-[11px] text-[#475569] shrink-0">
+              <span className="font-mono tabular-nums">
+                {displayTotalRows === 0
+                  ? '0 rows'
+                  : `Showing ${rowRangeStart.toLocaleString()}–${rowRangeEnd.toLocaleString()} of ${displayTotalRows.toLocaleString()} rows`}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Rows per page"
+                  value={effectivePageSize}
+                  onChange={(e) => {
+                    const nextSize = Number(e.target.value);
+                    requestPreviewPage(1, nextSize);
+                  }}
+                  className="rounded border border-[#cbd5e1] bg-white px-2 py-1 font-mono text-[11px] text-[#0f172a] cursor-pointer"
+                >
+                  <option value={5}>5 / page</option>
+                  <option value={50}>50 / page</option>
+                  <option value={100}>100 / page</option>
+                  <option value={200}>200 / page</option>
+                </select>
+
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={safePreviewPage <= 1 || isLoadingPreview}
+                    onClick={() => requestPreviewPage(1)}
+                    aria-label="First page"
+                    className="rounded border border-[#cbd5e1] bg-white p-1 text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronsLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePreviewPage <= 1 || isLoadingPreview}
+                    onClick={() => requestPreviewPage(safePreviewPage - 1)}
+                    aria-label="Previous page"
+                    className="rounded border border-[#cbd5e1] bg-white p-1 text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+
+                  {(() => {
+                    const nums: number[] = [];
+                    const s = Math.max(1, safePreviewPage - 2);
+                    const e = Math.min(totalPreviewPages, safePreviewPage + 2);
+                    for (let p = s; p <= e; p++) nums.push(p);
+                    return (
+                      <>
+                        {s > 1 && <span className="px-1 text-[#94a3b8]">…</span>}
+                        {nums.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            disabled={isLoadingPreview}
+                            onClick={() => requestPreviewPage(p)}
+                            className={`min-w-[24px] rounded border px-1.5 py-0.5 font-mono text-[11px] tabular-nums cursor-pointer ${
+                              p === safePreviewPage
+                                ? 'border-[#15803d] bg-[#15803d] font-bold text-white'
+                                : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f1f5f9]'
+                            }`}
+                          >
+                            {p.toLocaleString()}
+                          </button>
+                        ))}
+                        {e < totalPreviewPages && <span className="px-1 text-[#94a3b8]">…</span>}
+                      </>
+                    );
+                  })()}
+
+                  <button
+                    type="button"
+                    disabled={safePreviewPage >= totalPreviewPages || isLoadingPreview}
+                    onClick={() => requestPreviewPage(safePreviewPage + 1)}
+                    aria-label="Next page"
+                    className="rounded border border-[#cbd5e1] bg-white p-1 text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safePreviewPage >= totalPreviewPages || isLoadingPreview}
+                    onClick={() => requestPreviewPage(totalPreviewPages)}
+                    aria-label="Last page"
+                    className="rounded border border-[#cbd5e1] bg-white p-1 text-[#334155] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronsRight className="h-3.5 w-3.5" />
+                  </button>
+
+                  <span className="ml-1 font-mono text-[11px] tabular-nums text-[#64748b] whitespace-nowrap">
+                    Page {safePreviewPage.toLocaleString()} / {totalPreviewPages.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
         </section>
       )}
     </div>

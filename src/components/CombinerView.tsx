@@ -13,6 +13,7 @@ import {
   Clock,
   Download,
   Eye,
+  Filter,
   FileSpreadsheet,
   FolderDown,
   FolderOpen,
@@ -214,7 +215,7 @@ interface CombinerViewProps {
   isCombiningAll?: boolean;
   combineAllProgress?: CombineAllProgressState | null;
   onCombineAllData?: (opts: {
-    previewPageSize: 50 | 100;
+    previewPageSize: number;
     skipPreview: boolean;
     configSig: string;
   }) => void;
@@ -283,6 +284,7 @@ interface CombinerViewProps {
     start: number;
     count: number;
     search: string;
+    columnFilters?: Record<number, string>;
   }) => void;
   // Customer Mapping Data (MSISDN grouped analytics)
   customerMappingStats: CustomerMappingSummaryStats | null;
@@ -339,6 +341,7 @@ interface CombinerViewProps {
   extraFolderPaths?: Partial<Record<ReferenceFileRole, string>>;
   extraFolderStatus?: OrganizerFolderScanStatus | null;
   resetVersion?: number;
+  openErrorsSignal?: number;
   onToggleAllCityColdFixed?: () => void;
   onUploadReferenceFile?: (role: ReferenceFileRole, file: File) => void;
   onClearReferenceFile?: (role: ReferenceFileRole) => void;
@@ -359,7 +362,10 @@ interface CombinerViewProps {
   isLoadingAllExportPreview?: boolean;
   allExportPreview?: AllExportPreviewData | null;
   allExportError?: string | null;
-  onPreviewAllFile?: (key: AllExportFileKey) => void;
+  onPreviewAllFile?: (
+    key: AllExportFileKey,
+    opts?: { page?: number; pageSize?: number; sheetName?: string }
+  ) => void;
   onCloseAllExportPreview?: () => void;
   onExportAllFile?: (key: AllExportFileKey, format: ExportFormat) => void;
   onExportWorkbook?: (name: 'all_output_data' | 'dnd') => void;
@@ -728,6 +734,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   extraFolderPaths,
   extraFolderStatus = null,
   resetVersion = 0,
+  openErrorsSignal = 0,
   onToggleAllCityColdFixed: _onToggleAllCityColdFixed,
   onUploadReferenceFile,
   onClearReferenceFile: _onClearReferenceFile,
@@ -800,6 +807,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     lastCombinedBaseSigRef.current = '';
     lastCombinedColsSigRef.current = '';
     lastCmQueryKeyRef.current = '';
+    setPreviewSearch('');
+    setDebouncedSearch('');
+    setColumnFilters({});
+    setDebouncedColumnFilters({});
+    setOpenFilterColIdx(null);
+    setShowColumnFilters(false);
     lastCmStatsRef.current = null;
   }, [resetVersion]);
   const [isDraggingUpload, setIsDraggingUpload] = useState(false);
@@ -817,14 +830,19 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [selectedFileId, setSelectedFileId] = useState<string | undefined>(undefined);
   const [showCombinerSchemaPanel, setShowCombinerSchemaPanel] = useState(true);
   const [previewPage, setPreviewPage] = useState(1);
-  const [previewPageSize, setPreviewPageSize] = useState<50 | 100>(50);
+  const [previewPageSize, setPreviewPageSize] = useState<number>(200);
   const [previewSearch, setPreviewSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [showColumnFilters, setShowColumnFilters] = useState(false);
+  const [columnFilters, setColumnFilters] = useState<Record<number, string>>({});
+  const [debouncedColumnFilters, setDebouncedColumnFilters] = useState<Record<number, string>>({});
+  const [openFilterColIdx, setOpenFilterColIdx] = useState<number | null>(null);
+  const [filterPopoverSearch, setFilterPopoverSearch] = useState('');
   const [pageJumpInput, setPageJumpInput] = useState('1');
 
   // Customer Mapping Data UI state
   const [cmPage, setCmPage] = useState(1);
-  const [cmPageSize, setCmPageSize] = useState<50 | 100>(50);
+  const [cmPageSize, setCmPageSize] = useState<number>(200);
   const [cmSearch, setCmSearch] = useState('');
   const [cmDebouncedSearch, setCmDebouncedSearch] = useState('');
   const [cmPageJumpInput, setCmPageJumpInput] = useState('1');
@@ -929,6 +947,47 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     }, 240);
     return () => window.clearTimeout(timer);
   }, [previewSearch]);
+
+  // Debounce per-column filter inputs
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedColumnFilters(columnFilters);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [columnFilters]);
+
+  const activeColumnFilterCount = useMemo(
+    () => Object.values(columnFilters).filter((v) => v.trim() !== '').length,
+    [columnFilters]
+  );
+
+  const columnFiltersSig = useMemo(() => {
+    const entries = Object.entries(debouncedColumnFilters)
+      .filter(([, v]) => v.trim() !== '')
+      .sort(([a], [b]) => Number(a) - Number(b));
+    return entries.map(([k, v]) => `${k}=${v.trim().toLowerCase()}`).join('|');
+  }, [debouncedColumnFilters]);
+
+  const normalizedDebouncedColFilters = useMemo<Record<number, string> | undefined>(() => {
+    const out: Record<number, string> = {};
+    let hasAny = false;
+    for (const [k, v] of Object.entries(debouncedColumnFilters)) {
+      const trimmed = v.trim();
+      if (trimmed) {
+        out[Number(k)] = trimmed;
+        hasAny = true;
+      }
+    }
+    return hasAny ? out : undefined;
+  }, [debouncedColumnFilters]);
+
+  useEffect(() => {
+    if (openErrorsSignal <= 0) return;
+    setSubTab('errors');
+    if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
+      onScanErrors();
+    }
+  }, [openErrorsSignal, files.length, hasScannedErrors, isScanningErrors, isInspecting, onScanErrors]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1090,17 +1149,25 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   }, [combinedBaseSig, combinerColumnsSig, combinedConfigSig, preCombinedSig]);
 
   const combinedPreviewCacheKey = useMemo(
-    () => `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}`,
-    [combinedConfigSig, previewPage, previewPageSize, debouncedSearch]
+    () =>
+      `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}::${columnFiltersSig}`,
+    [combinedConfigSig, previewPage, previewPageSize, debouncedSearch, columnFiltersSig]
   );
 
   // Persist Combined Preview responses in cache so switching tabs never re-combines
   useEffect(() => {
     if (previewData.mode === 'combined' && previewData.headers.length > 0) {
-      const k = `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}`;
+      const k = `${combinedConfigSig}::${previewPage}:${previewPageSize}:${debouncedSearch}::${columnFiltersSig}`;
       combinedPreviewCacheRef.current.set(k, previewData);
     }
-  }, [previewData, combinedConfigSig, previewPage, previewPageSize, debouncedSearch]);
+  }, [
+    previewData,
+    combinedConfigSig,
+    previewPage,
+    previewPageSize,
+    debouncedSearch,
+    columnFiltersSig,
+  ]);
 
   // Isolated Combine Preview loader — skips if already pre-combined or cached
   useEffect(() => {
@@ -1110,6 +1177,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     if (
       previewPage === 1 &&
       !debouncedSearch &&
+      !columnFiltersSig &&
       previewData.mode === 'combined' &&
       previewData.headers.length > 0 &&
       lastCombinedBaseSigRef.current === combinedBaseSig
@@ -1123,6 +1191,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       start: (previewPage - 1) * previewPageSize,
       count: previewPageSize,
       search: debouncedSearch,
+      columnFilters: normalizedDebouncedColFilters,
     });
   }, [
     subTab,
@@ -1133,6 +1202,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     previewPage,
     previewPageSize,
     debouncedSearch,
+    columnFiltersSig,
+    normalizedDebouncedColFilters,
     previewData,
     onRequestPreview,
     files.length,
@@ -1574,7 +1645,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const handleCombineAllData = () => {
     if (files.length === 0 || isInspecting || isCombining || isPreCombining) return;
     setPreCombinedSig(combinedConfigSig);
-    const pageOneKey = `${combinedConfigSig}::1:${previewPageSize}:`;
+    const pageOneKey = `${combinedConfigSig}::1:${previewPageSize}:::`;
     const hasCachedPageOne = combinedPreviewCacheRef.current.has(pageOneKey);
     if (!hasCachedPageOne) {
       setPreviewPage(1);
@@ -2572,10 +2643,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             )}
           </div>
         ) : subTab === 'mapping' ? (
-          /* MAPPING TAB — Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
-          <div className="w-full h-full bg-[#f8fafc] p-4 overflow-auto lg:overflow-hidden">
-            <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-4 min-h-0">
-              <div className="min-h-[420px] xl:min-h-0 xl:h-full">
+          /* MAPPING TAB — Compact Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
+          <div className="w-full h-full bg-[#f8fafc] p-2.5 overflow-auto lg:overflow-hidden">
+            <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-2.5 min-h-0">
+              <div className="min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
                 <Suspense fallback={CombinerPanelFallback}>
                   <WrapupMappingPanel
                     inline
@@ -2591,7 +2662,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   />
                 </Suspense>
               </div>
-              <div className="min-h-[420px] xl:min-h-0 xl:h-full">
+              <div className="min-h-[340px] max-h-[calc(100vh-148px)] xl:max-h-none xl:min-h-0 xl:h-full">
                 <Suspense fallback={CombinerPanelFallback}>
                   <LeadStatusMappingPanel
                     inline
@@ -2806,7 +2877,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       setPreviewPage(1);
                     }}
                     placeholder="Search preview rows…"
-                    className="w-48 sm:w-60 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                    className="w-44 sm:w-56 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white pl-8 pr-7 py-1.5 text-xs text-[#0f172a] placeholder-[#94a3b8] focus:border-[#15803d] focus:outline-none"
                   />
                   {previewSearch && (
                     <button
@@ -2822,6 +2893,47 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </button>
                   )}
                 </div>
+
+                {/* Combined Preview Filter Toggle & Clear Filter Buttons */}
+                {subTab === 'combinedPreview' && (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowColumnFilters((v) => !v);
+                        setOpenFilterColIdx(null);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                        showColumnFilters || activeColumnFilterCount > 0
+                          ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                          : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f8fafc]'
+                      }`}
+                      title="Toggle per-column filter row"
+                    >
+                      <Filter className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Filter{activeColumnFilterCount > 0 ? ` (${activeColumnFilterCount})` : ''}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeColumnFilterCount === 0 && !previewSearch}
+                      onClick={() => {
+                        setColumnFilters({});
+                        setDebouncedColumnFilters({});
+                        setPreviewSearch('');
+                        setDebouncedSearch('');
+                        setOpenFilterColIdx(null);
+                        setPreviewPage(1);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2.5 py-1.5 text-xs font-semibold text-[#475569] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                      title="Clear all column filters and search"
+                    >
+                      <X className="h-3.5 w-3.5 shrink-0" />
+                      <span>Clear Filter</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Pagination Controls */}
@@ -2833,21 +2945,28 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </span>
                 )}
 
-                <span className="font-mono tabular-nums text-[#64748b]">
-                  {activePreviewData.totalFiltered.toLocaleString()} rows
+                <span className="font-mono tabular-nums text-[#64748b] whitespace-nowrap">
+                  {activePreviewData.totalFiltered === 0
+                    ? '0 rows'
+                    : `Showing ${((previewPage - 1) * previewPageSize + 1).toLocaleString()}–${Math.min(
+                        previewPage * previewPageSize,
+                        activePreviewData.totalFiltered
+                      ).toLocaleString()} of ${activePreviewData.totalFiltered.toLocaleString()}`}
                 </span>
 
                 <select
                   aria-label="Rows per page"
                   value={previewPageSize}
                   onChange={(e) => {
-                    setPreviewPageSize(Number(e.target.value) as 50 | 100);
+                    setPreviewPageSize(Number(e.target.value));
                     setPreviewPage(1);
                   }}
                   className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 font-mono text-xs text-[#0f172a] cursor-pointer"
                 >
+                  <option value={5}>5 / page</option>
                   <option value={50}>50 / page</option>
                   <option value={100}>100 / page</option>
+                  <option value={200}>200 / page</option>
                 </select>
 
                 <div className="inline-flex items-center gap-1">
@@ -2996,6 +3115,27 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           const mismatchReason = matchedCol
                             ? getExpectedFormatMismatch(matchedCol, sampleFmt)
                             : null;
+                          const colFilterVal = columnFilters[colIdx] ?? '';
+                          const hasColFilter = colFilterVal.trim() !== '';
+                          const isPopoverOpen = openFilterColIdx === colIdx;
+                          const distinctSampleVals =
+                            isPopoverOpen && subTab === 'combinedPreview'
+                              ? Array.from(
+                                  new Set(
+                                    activePreviewData.rows
+                                      .map((r) => (r.cells[colIdx]?.display ?? '').trim())
+                                      .filter((v) => v !== '')
+                                  )
+                                )
+                                  .filter(
+                                    (v) =>
+                                      !filterPopoverSearch.trim() ||
+                                      v.toLowerCase().includes(filterPopoverSearch.trim().toLowerCase())
+                                  )
+                                  .sort((a, b) => a.localeCompare(b))
+                                  .slice(0, 80)
+                              : [];
+
                           return (
                             <th
                               key={`${h}-${colIdx}`}
@@ -3012,25 +3152,194 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                     ? `Click to format column "${h}" (${matchedCol.type})`
                                     : h
                               }
-                              className={`border-r border-[#e2e8f0] px-2.5 py-2 font-semibold whitespace-nowrap ${
+                              className={`relative border-r border-[#e2e8f0] px-2.5 py-2 font-semibold whitespace-nowrap ${
                                 subTab === 'combinedPreview' && matchedCol
                                   ? 'cursor-pointer transition-colors'
                                   : ''
                               } ${
                                 mismatchReason
                                   ? 'bg-[#b91c1c] text-white'
-                                  : isSelectedCol
+                                  : isSelectedCol || hasColFilter
                                     ? 'bg-[#ecfdf5] text-[#15803d]'
                                     : subTab === 'combinedPreview' && matchedCol
                                       ? 'hover:bg-[#ecfdf5]'
                                       : ''
                               }`}
                             >
-                              {h}
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span>{h}</span>
+                                {subTab === 'combinedPreview' && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Filter column ${h}`}
+                                    title={hasColFilter ? `Filtered: "${colFilterVal}"` : `Filter ${h}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (isPopoverOpen) {
+                                        setOpenFilterColIdx(null);
+                                      } else {
+                                        setOpenFilterColIdx(colIdx);
+                                        setFilterPopoverSearch('');
+                                      }
+                                    }}
+                                    className={`inline-flex items-center justify-center rounded p-0.5 transition-colors cursor-pointer shrink-0 ${
+                                      mismatchReason
+                                        ? 'text-white/90 hover:bg-white/20'
+                                        : hasColFilter || isPopoverOpen
+                                          ? 'bg-[#15803d] text-white'
+                                          : 'text-[#64748b] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
+                                    }`}
+                                  >
+                                    <Filter className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+
+                              {subTab === 'combinedPreview' && isPopoverOpen && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute left-0 top-full mt-1 z-50 w-56 rounded-lg border border-[#cbd5e1] bg-white p-2 shadow-xl text-left font-normal text-[#0f172a]"
+                                >
+                                  <div className="flex items-center justify-between gap-1 mb-1.5">
+                                    <span className="text-[11px] font-semibold truncate" title={h}>
+                                      Filter: {h}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setOpenFilterColIdx(null)}
+                                      aria-label="Close filter"
+                                      className="rounded p-0.5 text-[#64748b] hover:bg-[#f1f5f9] cursor-pointer"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={colFilterVal}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setColumnFilters((prev) => {
+                                        const next = { ...prev };
+                                        if (val) next[colIdx] = val;
+                                        else delete next[colIdx];
+                                        return next;
+                                      });
+                                      setFilterPopoverSearch(val);
+                                      setPreviewPage(1);
+                                    }}
+                                    placeholder={`Filter ${h}…`}
+                                    className="w-full rounded border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-2 py-1 text-[11px] focus:border-[#15803d] focus:outline-none mb-1.5"
+                                  />
+                                  {distinctSampleVals.length > 0 && (
+                                    <div className="max-h-36 overflow-y-auto border border-[#e2e8f0] rounded divide-y divide-[#f1f5f9] mb-1.5">
+                                      {distinctSampleVals.map((val) => (
+                                        <button
+                                          key={val}
+                                          type="button"
+                                          onClick={() => {
+                                            setColumnFilters((prev) => ({ ...prev, [colIdx]: val }));
+                                            setPreviewPage(1);
+                                            setOpenFilterColIdx(null);
+                                          }}
+                                          className={`w-full text-left px-2 py-1 text-[11px] truncate hover:bg-[#ecfdf5] cursor-pointer ${
+                                            colFilterVal === val
+                                              ? 'bg-[#dcfce7] font-semibold text-[#15803d]'
+                                              : 'text-[#334155]'
+                                          }`}
+                                          title={val}
+                                        >
+                                          {val}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!hasColFilter}
+                                      onClick={() => {
+                                        setColumnFilters((prev) => {
+                                          const next = { ...prev };
+                                          delete next[colIdx];
+                                          return next;
+                                        });
+                                        setFilterPopoverSearch('');
+                                        setPreviewPage(1);
+                                        setOpenFilterColIdx(null);
+                                      }}
+                                      className="rounded border border-[#cbd5e1] px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
+                                    >
+                                      Clear
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setOpenFilterColIdx(null)}
+                                      className="rounded bg-[#15803d] hover:bg-[#166534] px-2.5 py-0.5 text-[11px] font-semibold text-white cursor-pointer"
+                                    >
+                                      Done
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </th>
                           );
                         })}
                       </tr>
+                      {subTab === 'combinedPreview' && showColumnFilters && (
+                        <tr className="bg-[#f1f5f9] border-t border-[#e2e8f0]">
+                          <th className="sticky left-0 z-30 bg-[#f1f5f9] border-r border-[#e2e8f0] px-2 py-1" />
+                          <th className="sticky left-14 z-30 bg-[#f1f5f9] border-r border-[#e2e8f0] px-2 py-1 text-[10px] font-medium text-[#64748b]">
+                            Column Filter
+                          </th>
+                          {activePreviewData.headers.map((h, colIdx) => {
+                            const val = columnFilters[colIdx] ?? '';
+                            return (
+                              <th
+                                key={`filter-${colIdx}`}
+                                className="border-r border-[#e2e8f0] px-1.5 py-1 font-normal"
+                              >
+                                <div className="relative">
+                                  <input
+                                    type="text"
+                                    value={val}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      setColumnFilters((prev) => {
+                                        const next = { ...prev };
+                                        if (v) next[colIdx] = v;
+                                        else delete next[colIdx];
+                                        return next;
+                                      });
+                                      setPreviewPage(1);
+                                    }}
+                                    placeholder={`Filter ${h}…`}
+                                    aria-label={`Inline filter for ${h}`}
+                                    className="w-full min-w-[90px] rounded border border-[#cbd5e1] bg-white px-1.5 pr-5 py-0.5 text-[11px] text-[#0f172a] placeholder-[#94a3b8] focus:border-[#15803d] focus:outline-none"
+                                  />
+                                  {val && (
+                                    <button
+                                      type="button"
+                                      aria-label={`Clear ${h} filter`}
+                                      onClick={() => {
+                                        setColumnFilters((prev) => {
+                                          const next = { ...prev };
+                                          delete next[colIdx];
+                                          return next;
+                                        });
+                                        setPreviewPage(1);
+                                      }}
+                                      className="absolute right-1 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#0f172a] cursor-pointer"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      )}
                     </thead>
                     <tbody className="divide-y divide-[#f1f5f9]">
                       {activePreviewData.rows.map((row) => (
@@ -3191,13 +3500,15 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   aria-label="Customer rows per page"
                   value={cmPageSize}
                   onChange={(e) => {
-                    setCmPageSize(Number(e.target.value) as 50 | 100);
+                    setCmPageSize(Number(e.target.value));
                     setCmPage(1);
                   }}
                   className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 font-numeric tabular-nums text-xs text-[#0f172a] cursor-pointer"
                 >
+                  <option value={5}>5 / page</option>
                   <option value={50}>50 / page</option>
                   <option value={100}>100 / page</option>
+                  <option value={200}>200 / page</option>
                 </select>
 
                 <div className="inline-flex items-center gap-1">
@@ -3603,7 +3914,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 setCmPage(1);
                 onBuildCustomerMapping();
               }}
-              onPreviewFile={(key) => onPreviewAllFile?.(key)}
+              onPreviewFile={(key, opts) => onPreviewAllFile?.(key, opts)}
               onClosePreview={() => onCloseAllExportPreview?.()}
               onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
               onExportWorkbook={(name) => onExportWorkbook?.(name)}

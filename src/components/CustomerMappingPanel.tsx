@@ -138,7 +138,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   const [cmSortBy, setCmSortBy] = useState<CustomerMappingSortField>('dialed');
   const [cmSortDir, setCmSortDir] = useState<'asc' | 'desc'>('desc');
   const [cmPage, setCmPage] = useState(1);
-  const [cmPageSize, setCmPageSize] = useState<50 | 100>(50);
+  const [cmPageSize, setCmPageSize] = useState<number>(200);
   const [cmPageJumpInput, setCmPageJumpInput] = useState('1');
   const [cmFormat, setCmFormat] = useState<ExportFormat>('csv');
   const [cmFileName, setCmFileName] = useState(defaultFileName);
@@ -344,13 +344,15 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
             aria-label="Customer rows per page"
             value={cmPageSize}
             onChange={(e) => {
-              setCmPageSize(Number(e.target.value) as 50 | 100);
+              setCmPageSize(Number(e.target.value));
               setCmPage(1);
             }}
             className="rounded-md border border-[#cbd5e1] bg-white px-2 py-1 font-numeric tabular-nums text-xs text-[#0f172a] cursor-pointer"
           >
+            <option value={5}>5 / page</option>
             <option value={50}>50 / page</option>
             <option value={100}>100 / page</option>
+            <option value={200}>200 / page</option>
           </select>
 
           <div className="inline-flex items-center gap-1">

@@ -103,7 +103,7 @@ export interface OrganizerWorkspaceProps {
   pageRows: PreviewRowItem[];
   totalFiltered: number;
   page: number;
-  pageSize: 50 | 100;
+  pageSize: number;
   searchQuery: string;
   errorsOnly: boolean;
   isLoadingPage: boolean;
@@ -146,7 +146,7 @@ export interface OrganizerWorkspaceProps {
     updates: { rowIndex: number; colIndex: number; value: string }[]
   ) => void;
   onChangePage: (page: number) => void;
-  onChangePageSize: (size: 50 | 100) => void;
+  onChangePageSize: (size: number) => void;
   onChangeSearch: (q: string) => void;
   onToggleErrorsOnly: () => void;
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;

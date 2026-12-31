@@ -5081,6 +5081,7 @@ async function getCombinerPreviewPage(params: {
   start: number;
   count: number;
   search: string;
+  columnFilters?: Record<number, string>;
   applyRules: boolean;
   globalStrategy: ErrorHandlingStrategy;
   overrides?: RowOverrideMap;
@@ -5096,6 +5097,7 @@ async function getCombinerPreviewPage(params: {
     start,
     count,
     search,
+    columnFilters,
     applyRules,
     globalStrategy,
     overrides,
@@ -5106,6 +5108,16 @@ async function getCombinerPreviewPage(params: {
 
   activeCombinerPreviewReqId = requestId;
   const q = search.trim().toLowerCase();
+  const activeColFilters: Array<[number, string]> = [];
+  if (columnFilters) {
+    for (const [k, v] of Object.entries(columnFilters)) {
+      const idx = Number(k);
+      const val = typeof v === 'string' ? v.trim().toLowerCase() : '';
+      if (Number.isInteger(idx) && idx >= 0 && val) {
+        activeColFilters.push([idx, val]);
+      }
+    }
+  }
 
   if (!files || files.length === 0) {
     self.postMessage({
@@ -5912,7 +5924,7 @@ async function getCombinerPreviewPage(params: {
     };
   };
 
-  if (!q) {
+  if (!q && activeColFilters.length === 0) {
     const pageEnd = Math.min(plan.totalUniqueRows, start + count);
     const pageSlicePromises: (Promise<string> | null)[] = [];
     for (let g = start; g < pageEnd; g++) {
@@ -6014,11 +6026,27 @@ async function getCombinerPreviewPage(params: {
         } else {
           searchCells = raw;
         }
-        for (let c = 0; c < searchCells.length; c++) {
-          if ((searchCells[c] ?? '').toLowerCase().includes(q)) {
-            matchedGlobals.push(gIdx);
-            break;
+        let matches = true;
+        if (q) {
+          matches = false;
+          for (let c = 0; c < searchCells.length; c++) {
+            if ((searchCells[c] ?? '').toLowerCase().includes(q)) {
+              matches = true;
+              break;
+            }
           }
+        }
+        if (matches && activeColFilters.length > 0) {
+          for (let fi = 0; fi < activeColFilters.length; fi++) {
+            const [colIdx, needle] = activeColFilters[fi];
+            if (!(searchCells[colIdx] ?? '').toLowerCase().includes(needle)) {
+              matches = false;
+              break;
+            }
+          }
+        }
+        if (matches) {
+          matchedGlobals.push(gIdx);
         }
       }
     } else {
@@ -6082,11 +6110,27 @@ async function getCombinerPreviewPage(params: {
               } else {
                 searchCells = raw;
               }
-              for (let c = 0; c < searchCells.length; c++) {
-                if ((searchCells[c] ?? '').toLowerCase().includes(q)) {
-                  matchedGlobals.push(gIdx);
-                  break;
+              let matches = true;
+              if (q) {
+                matches = false;
+                for (let c = 0; c < searchCells.length; c++) {
+                  if ((searchCells[c] ?? '').toLowerCase().includes(q)) {
+                    matches = true;
+                    break;
+                  }
                 }
+              }
+              if (matches && activeColFilters.length > 0) {
+                for (let fi = 0; fi < activeColFilters.length; fi++) {
+                  const [colIdx, needle] = activeColFilters[fi];
+                  if (!(searchCells[colIdx] ?? '').toLowerCase().includes(needle)) {
+                    matches = false;
+                    break;
+                  }
+                }
+              }
+              if (matches) {
+                matchedGlobals.push(gIdx);
               }
             }
           }
@@ -12121,9 +12165,19 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
   wrapupMap?: WrapupMapping;
   key: AllExportFileKey;
   phasePrefix: string;
+  requireMsisdn?: boolean;
   onRow: (normMsisdn: string, mappedWrapup: string) => void;
 }): Promise<number> {
-  const { files, applyRules, overrides, wrapupMap, key, phasePrefix, onRow } = params;
+  const {
+    files,
+    applyRules,
+    overrides,
+    wrapupMap,
+    key,
+    phasePrefix,
+    requireMsisdn = true,
+    onRow,
+  } = params;
   if (!files || files.length === 0) return 0;
 
   const { unifiedHeaders, unifiedKeyMap } = await buildUnifiedSchema(files);
@@ -12163,7 +12217,7 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
           ? ov[unifiedMsisdnIdx]
           : rawMsisdn;
       const normMsisdn = formatNormalizedMsisdn(effMsisdn);
-      if (!normMsisdn) return;
+      if (requireMsisdn && !normMsisdn) return;
       const effWrap =
         unifiedWrapIdx >= 0 && ov && ov[unifiedWrapIdx] !== undefined
           ? ov[unifiedWrapIdx]
@@ -12178,7 +12232,7 @@ async function iterateCombinedCallDetailsWrapupRows(params: {
           : '';
       const mapped = resolved ? applyWrapupMap(resolved, wrapupMap, normWrapMap) : '';
       rowsProcessed++;
-      onRow(normMsisdn, mapped);
+      onRow(normMsisdn ?? '', mapped);
     };
 
     if (isCsv) {
@@ -12345,14 +12399,257 @@ function computeAllDndRows(store: CustomerMappingStore): Array<{ msisdn: string;
   return rows;
 }
 
-function computeDispositionWiseRows(store: CustomerMappingStore): Array<[string, number]> {
-  const counts = new Map<string, number>();
-  const strTable = store.joinedStrTable;
-  for (let i = 0; i < store.count; i++) {
-    const cat = strTable[store.categoryIdArr[i]] ?? 'No Answer';
-    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+let wrapupDispositionCache: {
+  sig: string;
+  rows: Array<[string, number]>;
+} | null = null;
+
+function buildWrapupDispositionSig(
+  files: CombinerFileInput[] | undefined,
+  applyRules: boolean,
+  overrides: RowOverrideMap | undefined,
+  wrapupMap: WrapupMapping | undefined
+): string {
+  const fileSig = (files ?? []).map((f) => `${f.id}:${f.file.size}:${f.file.lastModified}`).join('|');
+  const ovCount = overrides ? Object.keys(overrides).length : 0;
+  const wrapSig = wrapupMap
+    ? Object.entries(wrapupMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=>${v}`)
+        .join(';')
+    : '';
+  const planSig = combinedPreviewPlanCache ? String(combinedPreviewPlanCache.totalUniqueRows) : 'noplan';
+  return `${fileSig}::${applyRules ? 1 : 0}::${ovCount}::${wrapSig}::${planSig}`;
+}
+
+function normalizeDispositionLabel(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+async function computeWrapupDispositionCounts(params: {
+  files: CombinerFileInput[];
+  applyRules: boolean;
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+  key: AllExportFileKey;
+  phasePrefix: string;
+}): Promise<Array<[string, number]>> {
+  const { files, applyRules, overrides, wrapupMap, key, phasePrefix } = params;
+  const sig = buildWrapupDispositionSig(files, applyRules, overrides, wrapupMap);
+  if (wrapupDispositionCache && wrapupDispositionCache.sig === sig) {
+    return wrapupDispositionCache.rows;
   }
-  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+  const counts = new Map<string, number>();
+
+  // If Combined Preview plan cache exists, scan surviving deduplicated rows strictly from Wrap-Up Description
+  if (combinedPreviewPlanCache && files.length > 0) {
+    const plan = combinedPreviewPlanCache;
+    let unifiedWrapIdx = -1;
+    let unifiedTalkIdx = -1;
+    for (let i = 0; i < plan.unifiedHeaders.length; i++) {
+      const k = normKey(plan.unifiedHeaders[i]);
+      if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
+        unifiedWrapIdx = i;
+      } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
+        unifiedTalkIdx = i;
+      }
+    }
+
+    if (unifiedWrapIdx >= 0) {
+      const normWrapMap = buildNormalizedWrapupLookup(wrapupMap);
+      const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+      const metas: CachedCombinerFileIndex[] = [];
+      for (let f = 0; f < files.length; f++) {
+        metas.push(await ensureCombinerFileIndexed(files[f].id, files[f].file));
+      }
+      const perFileOffsets = new Map<number, Map<number, number>>();
+      for (let g = 0; g < plan.totalUniqueRows; g++) {
+        const fIdx = plan.fileIdxs[g];
+        let map = perFileOffsets.get(fIdx);
+        if (!map) {
+          map = new Map<number, number>();
+          perFileOffsets.set(fIdx, map);
+        }
+        map.set(plan.offsets[g], g);
+      }
+
+      const decoder = new TextDecoder('utf-8');
+      const totalBytes = Math.max(1, files.reduce((s, f) => s + f.file.size, 0));
+      let completedBytes = 0;
+      let rowsProcessed = 0;
+      let lastEmit = performance.now();
+
+      for (let f = 0; f < files.length; f++) {
+        const surviveMap = perFileOffsets.get(f);
+        if (!surviveMap || surviveMap.size === 0) {
+          completedBytes += files[f].file.size;
+          continue;
+        }
+        const meta = metas[f];
+        const fileColToUnified = meta.headers.map(
+          (h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
+        );
+        const fileWrapIdx = fileColToUnified.indexOf(unifiedWrapIdx);
+        const fileTalkIdx = unifiedTalkIdx >= 0 ? fileColToUnified.indexOf(unifiedTalkIdx) : -1;
+        if (fileWrapIdx < 0) {
+          completedBytes += files[f].file.size;
+          continue;
+        }
+
+        const recordWrapup = (rowIdx: number, rawWrap: string, rawTalk: string | undefined) => {
+          const ov = hasOverrides ? overrides![`${meta.id}:${rowIdx}`] : undefined;
+          const effWrap =
+            ov && ov[unifiedWrapIdx] !== undefined ? ov[unifiedWrapIdx] : rawWrap;
+          const effTalk =
+            fileTalkIdx >= 0 && ov && unifiedTalkIdx >= 0 && ov[unifiedTalkIdx] !== undefined
+              ? ov[unifiedTalkIdx]
+              : rawTalk;
+          const resolved = resolveEffectiveWrapupValue(effWrap, effTalk, fileTalkIdx >= 0, applyRules);
+          const mapped = resolved ? applyWrapupMap(resolved, wrapupMap, normWrapMap) : '';
+          const label = normalizeDispositionLabel(mapped);
+          if (label) {
+            counts.set(label, (counts.get(label) ?? 0) + 1);
+          }
+          rowsProcessed++;
+        };
+
+        if (meta.ext !== 'csv') {
+          const ex = await ensureExcelLoadedForCombinerPreview(meta.id, files[f].file);
+          for (const [physIdx] of surviveMap.entries()) {
+            const sRow = ex.dense[ex.startRow + physIdx];
+            if (!sRow) continue;
+            const rawWrap = cellToRawString(sRow[ex.startCol + fileWrapIdx]);
+            const rawTalk = fileTalkIdx >= 0 ? cellToRawString(sRow[ex.startCol + fileTalkIdx]) : undefined;
+            recordWrapup(physIdx, rawWrap, rawTalk);
+          }
+        } else {
+          const fileColCount = meta.headers.length;
+          const neededMask = new Uint8Array(fileColCount);
+          let maxNeededCol = -1;
+          for (const cIdx of [fileWrapIdx, fileTalkIdx]) {
+            if (cIdx >= 0 && cIdx < fileColCount) {
+              neededMask[cIdx] = 1;
+              if (cIdx > maxNeededCol) maxNeededCol = cIdx;
+            }
+          }
+          const srcScratch = new Array<string>(fileColCount);
+          let byteOffset = meta.headerEndByte;
+          let physRowIdx = 0;
+          const CHUNK = 16 * 1024 * 1024;
+          while (byteOffset < files[f].file.size) {
+            const end = Math.min(files[f].file.size, byteOffset + CHUNK);
+            const buf = await files[f].file.slice(byteOffset, end).arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let scanEnd = bytes.length;
+            if (end < files[f].file.size) {
+              const lastNl = bytes.lastIndexOf(10);
+              if (lastNl !== -1) scanEnd = lastNl + 1;
+            }
+            let pos = 0;
+            while (pos < scanEnd) {
+              const nlPos = bytes.indexOf(10, pos);
+              const lineEnd = nlPos !== -1 && nlPos < scanEnd ? nlPos : scanEnd;
+              let trimEnd = lineEnd;
+              if (trimEnd > pos && bytes[trimEnd - 1] === 13) trimEnd--;
+              let hasContent = false;
+              for (let i = pos; i < trimEnd; i++) {
+                const b = bytes[i];
+                if (b !== 32 && b !== 9) {
+                  hasContent = true;
+                  break;
+                }
+              }
+              if (hasContent) {
+                const curPhys = physRowIdx++;
+                if (surviveMap.has(byteOffset + pos)) {
+                  const lineText = decoder.decode(bytes.subarray(pos, trimEnd));
+                  splitCsvLineSelectedInto(
+                    lineText,
+                    0,
+                    lineText.length,
+                    meta.delimiter,
+                    fileColCount,
+                    neededMask,
+                    maxNeededCol,
+                    srcScratch
+                  );
+                  recordWrapup(
+                    curPhys,
+                    srcScratch[fileWrapIdx] ?? '',
+                    fileTalkIdx >= 0 ? (srcScratch[fileTalkIdx] ?? '') : undefined
+                  );
+                }
+              }
+              pos = nlPos !== -1 && nlPos < scanEnd ? nlPos + 1 : scanEnd;
+            }
+            byteOffset += scanEnd;
+            const now = performance.now();
+            if (now - lastEmit > 140) {
+              self.postMessage({
+                type: 'ALL_EXPORT_FILES_PROGRESS',
+                key,
+                phase: `${phasePrefix} (${f + 1}/${files.length}): ${meta.fileName}`,
+                percent: Math.min(92, Math.round((((completedBytes + byteOffset) / totalBytes) * 90) * 100) / 100),
+                rowsDone: rowsProcessed,
+              });
+              lastEmit = now;
+            }
+          }
+        }
+        completedBytes += files[f].file.size;
+      }
+    }
+  } else {
+    await iterateCombinedCallDetailsWrapupRows({
+      files,
+      applyRules,
+      overrides,
+      wrapupMap,
+      key,
+      phasePrefix,
+      requireMsisdn: false,
+      onRow: (_normMsisdn, mappedWrapup) => {
+        const label = normalizeDispositionLabel(mappedWrapup);
+        if (label) {
+          counts.set(label, (counts.get(label) ?? 0) + 1);
+        }
+      },
+    });
+  }
+
+  const sorted = Array.from(counts.entries()).sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+  );
+  wrapupDispositionCache = { sig, rows: sorted };
+
+  if (allOutputPrecomputedCache) {
+    allOutputPrecomputedCache.dispositionWise = sorted;
+    allOutputPrecomputedCache.uniqueDisposition = sorted.map(([label]) => label);
+    self.postMessage({
+      type: 'ALL_OUTPUT_COUNTS_READY',
+      counts: {
+        allDnd: allOutputPrecomputedCache.allDnd.length,
+        dispositionWise: sorted.length,
+        uniqueDisposition: sorted.length,
+        allOutputData: allOutputPrecomputedCache.allDnd.length + sorted.length + sorted.length,
+      },
+    });
+  } else {
+    self.postMessage({
+      type: 'ALL_OUTPUT_COUNTS_READY',
+      counts: {
+        dispositionWise: sorted.length,
+        uniqueDisposition: sorted.length,
+      },
+    });
+  }
+
+  return sorted;
+}
+
+function computeDispositionWiseRows(_store: CustomerMappingStore): Array<[string, number]> {
+  return wrapupDispositionCache ? wrapupDispositionCache.rows : [];
 }
 
 function computeUniqueDispositionRows(store: CustomerMappingStore): string[] {
@@ -12645,6 +12942,16 @@ async function exportAllFilesItem(params: {
   } = params;
 
   if (key === 'allOutputData') {
+    if (files && files.length > 0) {
+      await computeWrapupDispositionCounts({
+        files,
+        applyRules,
+        overrides,
+        wrapupMap,
+        key: 'allOutputData',
+        phasePrefix: 'Aggregating Wrap-Up Descriptions',
+      });
+    }
     const blob = await buildAllOutputDataWorkbook();
     if (activeExportAbortSignal.aborted) {
       throw new DOMException('Export cancelled', 'AbortError');
@@ -12821,23 +13128,14 @@ async function exportAllFilesItem(params: {
     if (!files || files.length === 0) {
       throw new Error('No call-details files loaded.');
     }
-    const counts = new Map<string, number>();
-    await iterateCombinedCallDetailsWrapupRows({
+    const sorted = await computeWrapupDispositionCounts({
       files,
       applyRules,
       overrides,
       wrapupMap,
       key,
-      phasePrefix: 'Aggregating mapped wrap-ups',
-      onRow: (_normMsisdn, mappedWrapup) => {
-        const label = mappedWrapup.trim() || '(Blank)';
-        counts.set(label, (counts.get(label) ?? 0) + 1);
-      },
+      phasePrefix: 'Aggregating Wrap-Up Descriptions',
     });
-
-    const sorted = Array.from(counts.entries()).sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
-    );
 
     if (key === 'dispositionWise') {
       await emitAllExportCsvOrXlsx({
@@ -12996,7 +13294,7 @@ async function exportAllFilesItem(params: {
   throw new Error(`Unknown export file key: ${String(key)}`);
 }
 
-const ALL_EXPORT_PREVIEW_ROW_LIMIT = 200;
+const DEFAULT_ALL_EXPORT_PAGE_SIZE = 200;
 
 async function previewAllFilesItem(params: {
   key: AllExportFileKey;
@@ -13007,6 +13305,9 @@ async function previewAllFilesItem(params: {
   wrapupMap?: WrapupMapping;
   customColumns?: ColumnConfig[];
   autoFix?: CombinedAutoFixOptions;
+  page?: number;
+  pageSize?: number;
+  sheetName?: string;
 }) {
   const {
     key,
@@ -13017,6 +13318,16 @@ async function previewAllFilesItem(params: {
     wrapupMap,
     autoFix,
   } = params;
+  const pageSize = Math.max(1, Math.min(500, Math.floor(Number(params.pageSize) || DEFAULT_ALL_EXPORT_PAGE_SIZE)));
+  const requestedPage = Math.max(1, Math.floor(Number(params.page) || 1));
+
+  const getSliceRange = (total: number) => {
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(requestedPage, totalPages);
+    const start = (safePage - 1) * pageSize;
+    const end = Math.min(total, start + pageSize);
+    return { safePage, start, end, truncated: end < total };
+  };
 
   if (key === 'customerStatusCsv' || key === 'customerStatusExcel') {
     const store = customerMappingCache;
@@ -13028,9 +13339,9 @@ async function previewAllFilesItem(params: {
     }
     const hasRecentCols = Boolean(store.recentRangeLabel && store.recentRangeLabel.trim());
     const headers = buildCustomerMappingHeaders(store.recentRangeLabel);
-    const limit = Math.min(store.count, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const { safePage, start, end, truncated } = getSliceRange(store.count);
     const rows: string[][] = [];
-    for (let pos = 0; pos < limit; pos++) {
+    for (let pos = start; pos < end; pos++) {
       rows.push(buildCustomerMappingPreviewRow(store, store.sortedIndices[pos], hasRecentCols));
     }
     const isCsv = key === 'customerStatusCsv';
@@ -13044,7 +13355,9 @@ async function previewAllFilesItem(params: {
       headers,
       rows,
       totalRows: store.count,
-      truncated: store.count > limit,
+      page: safePage,
+      pageSize,
+      truncated,
     });
     return;
   }
@@ -13065,9 +13378,9 @@ async function previewAllFilesItem(params: {
       const fileColToUnifieds = metas.map((m) =>
         m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
       );
-      const limit = Math.min(plan.totalUniqueRows, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+      const { safePage, start, end, truncated } = getSliceRange(plan.totalUniqueRows);
       const rows: string[][] = [];
-      for (let g = 0; g < limit; g++) {
+      for (let g = start; g < end; g++) {
         const fIdx = plan.fileIdxs[g];
         const rIdx = plan.rowIndices[g];
         const meta = metas[fIdx];
@@ -13115,13 +13428,15 @@ async function previewAllFilesItem(params: {
         headers,
         rows,
         totalRows: plan.totalUniqueRows,
+        page: safePage,
+        pageSize,
         rowsBeforeDedup: plan.totalUniqueRows + plan.duplicatesRemoved,
         duplicatesRemoved: plan.duplicatesRemoved,
         sourceFileCount: files.length,
         expectedFileCount: files.length,
         minDateTime: plan.minDate,
         maxDateTime: plan.maxDate,
-        truncated: plan.totalUniqueRows > limit,
+        truncated,
       });
       return;
     }
@@ -13129,7 +13444,7 @@ async function previewAllFilesItem(params: {
     const { unifiedHeaders, unifiedKeyMap } = await buildUnifiedSchema(files);
     const keepIndices = computeRawZipColumnIndices(unifiedHeaders, true, true);
     const headers = keepIndices.map((i) => unifiedHeaders[i]);
-    const rows: string[][] = [];
+    const metas: CachedCombinerFileIndex[] = [];
     let totalRowsEst = 0;
     let minTs = Infinity;
     let maxTs = -Infinity;
@@ -13137,6 +13452,7 @@ async function previewAllFilesItem(params: {
     let fallbackMaxDate: string | null = null;
     for (let f = 0; f < files.length; f++) {
       const meta = await ensureCombinerFileIndexed(files[f].id, files[f].file);
+      metas.push(meta);
       totalRowsEst += meta.rowCount;
       if (meta.minTimestamp !== undefined && meta.minTimestamp !== null && Number.isFinite(meta.minTimestamp)) {
         if (meta.minTimestamp < minTs) minTs = meta.minTimestamp;
@@ -13148,12 +13464,27 @@ async function previewAllFilesItem(params: {
       } else if (meta.maxDate && (!fallbackMaxDate || meta.maxDate > fallbackMaxDate)) {
         fallbackMaxDate = meta.maxDate;
       }
-      if (rows.length >= ALL_EXPORT_PREVIEW_ROW_LIMIT) continue;
+    }
+
+    const { safePage, start, end, truncated } = getSliceRange(totalRowsEst);
+    const rows: string[][] = [];
+    let globalCursor = 0;
+    const decoder = new TextDecoder('utf-8');
+
+    for (let f = 0; f < files.length && globalCursor < end; f++) {
+      const meta = metas[f];
+      const fileStart = globalCursor;
+      const fileEnd = globalCursor + meta.rowCount;
+      globalCursor = fileEnd;
+      if (fileEnd <= start) continue;
+
+      const localStart = Math.max(0, start - fileStart);
+      const localEnd = Math.min(meta.rowCount, end - fileStart);
       const map = meta.headers.map((h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1);
-      const take = Math.min(meta.rowCount, ALL_EXPORT_PREVIEW_ROW_LIMIT - rows.length);
+
       if (meta.ext !== 'csv') {
         const ex = await ensureExcelLoadedForCombinerPreview(meta.id, files[f].file);
-        for (let r = 0; r < take; r++) {
+        for (let r = localStart; r < localEnd; r++) {
           const sRow = ex.dense[ex.startRow + r];
           const aligned = new Array<string>(unifiedHeaders.length).fill('');
           if (sRow) {
@@ -13165,23 +13496,53 @@ async function previewAllFilesItem(params: {
           rows.push(keepIndices.map((ci) => aligned[ci] ?? ''));
         }
       } else {
-        const sliceEnd = Math.min(files[f].file.size, meta.headerEndByte + 512 * 1024);
-        const text = await files[f].file.slice(meta.headerEndByte, sliceEnd).text();
-        const lines = text.split(/\r?\n/);
-        for (let li = 0; li < lines.length && rows.length < ALL_EXPORT_PREVIEW_ROW_LIMIT; li++) {
-          const line = lines[li];
-          if (!line.trim()) continue;
-          const src = new Array<string>(meta.headers.length);
-          splitCsvLineRangeInto(line, 0, line.length, meta.delimiter, meta.headers.length, src);
-          const aligned = new Array<string>(unifiedHeaders.length).fill('');
-          for (let c = 0; c < map.length; c++) {
-            const t = map[c];
-            if (t >= 0) aligned[t] = src[c] ?? '';
+        let byteOffset = meta.headerEndByte;
+        let rowIdx = 0;
+        const CHUNK = 8 * 1024 * 1024;
+        const src = new Array<string>(meta.headers.length);
+        while (byteOffset < files[f].file.size && rowIdx < localEnd) {
+          const sliceEnd = Math.min(files[f].file.size, byteOffset + CHUNK);
+          const buf = await files[f].file.slice(byteOffset, sliceEnd).arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let scanEnd = bytes.length;
+          if (sliceEnd < files[f].file.size) {
+            const lastNl = bytes.lastIndexOf(10);
+            if (lastNl !== -1) scanEnd = lastNl + 1;
           }
-          rows.push(keepIndices.map((ci) => aligned[ci] ?? ''));
+          let pos = 0;
+          while (pos < scanEnd && rowIdx < localEnd) {
+            const nlPos = bytes.indexOf(10, pos);
+            const lineEnd = nlPos !== -1 && nlPos < scanEnd ? nlPos : scanEnd;
+            let trimEnd = lineEnd;
+            if (trimEnd > pos && bytes[trimEnd - 1] === 13) trimEnd--;
+            let hasContent = false;
+            for (let i = pos; i < trimEnd; i++) {
+              const b = bytes[i];
+              if (b !== 32 && b !== 9) {
+                hasContent = true;
+                break;
+              }
+            }
+            if (hasContent) {
+              if (rowIdx >= localStart) {
+                const line = decoder.decode(bytes.subarray(pos, trimEnd));
+                splitCsvLineRangeInto(line, 0, line.length, meta.delimiter, meta.headers.length, src);
+                const aligned = new Array<string>(unifiedHeaders.length).fill('');
+                for (let c = 0; c < map.length; c++) {
+                  const t = map[c];
+                  if (t >= 0) aligned[t] = src[c] ?? '';
+                }
+                rows.push(keepIndices.map((ci) => aligned[ci] ?? ''));
+              }
+              rowIdx++;
+            }
+            pos = nlPos !== -1 && nlPos < scanEnd ? nlPos + 1 : scanEnd;
+          }
+          byteOffset += scanEnd;
         }
       }
     }
+
     const minDateTime = Number.isFinite(minTs) ? formatTimestampUtc(minTs) : fallbackMinDate;
     const maxDateTime = Number.isFinite(maxTs) ? formatTimestampUtc(maxTs) : fallbackMaxDate;
     self.postMessage({
@@ -13192,12 +13553,14 @@ async function previewAllFilesItem(params: {
       headers,
       rows,
       totalRows: totalRowsEst,
+      page: safePage,
+      pageSize,
       rowsBeforeDedup: totalRowsEst,
       sourceFileCount: files.length,
       expectedFileCount: files.length,
       minDateTime,
       maxDateTime,
-      truncated: totalRowsEst > rows.length,
+      truncated,
     });
     return;
   }
@@ -13207,17 +13570,56 @@ async function previewAllFilesItem(params: {
     if (!store) {
       throw new Error('Customer Mapping Data is not built yet. Build Customer Mapping Data first.');
     }
+    const dispWise =
+      files && files.length > 0
+        ? await computeWrapupDispositionCounts({
+            files,
+            applyRules,
+            overrides,
+            wrapupMap,
+            key: 'allOutputData',
+            phasePrefix: 'Loading Wrap-Up Description counts',
+          })
+        : getAllOutputCachedData(store).dispositionWise;
+    const uniqueDisp = dispWise.map(([label]) => label);
     const cached = getAllOutputCachedData(store);
-    const allDndSlice = cached.allDnd.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
-    const dispWiseSlice = cached.dispositionWise.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
-    const uniqueDispSlice = cached.uniqueDisposition.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
     const dndPivot = buildDndPivotColumns(cached.allDnd);
-    const dndLimit = Math.min(dndPivot.maxLen, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+
+    const activeSheet = params.sheetName || 'all_dnd';
+    const allDndRange = getSliceRange(cached.allDnd.length);
+    const dispRange = getSliceRange(dispWise.length);
+    const uniqRange = getSliceRange(uniqueDisp.length);
+    const dndRange = getSliceRange(dndPivot.maxLen);
+
+    const allDndSlice =
+      activeSheet === 'all_dnd'
+        ? cached.allDnd.slice(allDndRange.start, allDndRange.end)
+        : cached.allDnd.slice(0, pageSize);
+    const dispWiseSlice =
+      activeSheet === 'disposition_wise'
+        ? dispWise.slice(dispRange.start, dispRange.end)
+        : dispWise.slice(0, pageSize);
+    const uniqueDispSlice =
+      activeSheet === 'unique_disposition'
+        ? uniqueDisp.slice(uniqRange.start, uniqRange.end)
+        : uniqueDisp.slice(0, pageSize);
+
+    const dndStart = activeSheet === 'dnd' ? dndRange.start : 0;
+    const dndEnd = activeSheet === 'dnd' ? dndRange.end : Math.min(dndPivot.maxLen, pageSize);
     const dndRows: string[][] = [];
     const [d0, d1, d2, d3, d4] = dndPivot.columns;
-    for (let i = 0; i < dndLimit; i++) {
+    for (let i = dndStart; i < dndEnd; i++) {
       dndRows.push([d0[i] ?? '', d1[i] ?? '', d2[i] ?? '', d3[i] ?? '', d4[i] ?? '']);
     }
+
+    const activeRange =
+      activeSheet === 'disposition_wise'
+        ? dispRange
+        : activeSheet === 'unique_disposition'
+          ? uniqRange
+          : activeSheet === 'dnd'
+            ? dndRange
+            : allDndRange;
 
     self.postMessage({
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
@@ -13227,8 +13629,10 @@ async function previewAllFilesItem(params: {
       headers: ['MSISDN', 'Final DND Status'],
       rows: allDndSlice.map((item) => [item.msisdn, item.status]),
       totalRows: cached.allDnd.length,
-      truncated: cached.allDnd.length > allDndSlice.length,
-      activeSheet: 'all_dnd',
+      page: activeRange.safePage,
+      pageSize,
+      truncated: activeRange.truncated,
+      activeSheet,
       sheets: [
         {
           sheetName: 'all_dnd',
@@ -13240,13 +13644,13 @@ async function previewAllFilesItem(params: {
           sheetName: 'disposition_wise',
           headers: ['Wrap-up (Unique)', 'Count'],
           rows: dispWiseSlice.map(([label, count]) => [label, count.toLocaleString()]),
-          totalRows: cached.dispositionWise.length,
+          totalRows: dispWise.length,
         },
         {
           sheetName: 'unique_disposition',
           headers: ['Wrap-up (Unique)'],
           rows: uniqueDispSlice.map((label) => [label]),
-          totalRows: cached.uniqueDisposition.length,
+          totalRows: uniqueDisp.length,
         },
         {
           sheetName: 'dnd',
@@ -13265,7 +13669,8 @@ async function previewAllFilesItem(params: {
       throw new Error('Customer Mapping Data is not built yet. Build Customer Mapping Data first.');
     }
     const cached = getAllOutputCachedData(store);
-    const slice = cached.allDnd.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const { safePage, start, end, truncated } = getSliceRange(cached.allDnd.length);
+    const slice = cached.allDnd.slice(start, end);
 
     self.postMessage({
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
@@ -13275,63 +13680,27 @@ async function previewAllFilesItem(params: {
       headers: ['MSISDN', 'Final DND Status'],
       rows: slice.map((item) => [item.msisdn, item.status]),
       totalRows: cached.allDnd.length,
-      truncated: cached.allDnd.length > slice.length,
+      page: safePage,
+      pageSize,
+      truncated,
     });
     return;
   }
 
   if (key === 'dispositionWise' || key === 'uniqueDisposition') {
-    if (customerMappingCache) {
-      const cached = getAllOutputCachedData(customerMappingCache);
-      const dispWise = cached.dispositionWise;
-      const slice = dispWise.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
-      if (key === 'dispositionWise') {
-        self.postMessage({
-          type: 'ALL_EXPORT_FILES_PREVIEW_READY',
-          key,
-          title: 'Disposition Wise',
-          fileBaseName: 'Disposition_Wise',
-          headers: ['Wrap-up (Unique)', 'Count'],
-          rows: slice.map(([label, count]) => [label, count.toLocaleString()]),
-          totalRows: dispWise.length,
-          truncated: dispWise.length > slice.length,
-        });
-      } else {
-        self.postMessage({
-          type: 'ALL_EXPORT_FILES_PREVIEW_READY',
-          key,
-          title: 'Unique Disposition',
-          fileBaseName: 'Unique_Disposition',
-          headers: ['Wrap-up (Unique)'],
-          rows: slice.map(([label]) => [label]),
-          totalRows: dispWise.length,
-          truncated: dispWise.length > slice.length,
-        });
-      }
-      return;
-    }
-
     if (!files || files.length === 0) {
       throw new Error('No call-details files loaded.');
     }
-    const counts = new Map<string, number>();
-    await iterateCombinedCallDetailsWrapupRows({
+    const sorted = await computeWrapupDispositionCounts({
       files,
       applyRules,
       overrides,
       wrapupMap,
       key,
-      phasePrefix: 'Loading wrap-up preview',
-      onRow: (_normMsisdn, mappedWrapup) => {
-        const label = mappedWrapup.trim() || '(Blank)';
-        counts.set(label, (counts.get(label) ?? 0) + 1);
-      },
+      phasePrefix: 'Loading Wrap-Up Description preview',
     });
-
-    const sorted = Array.from(counts.entries()).sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
-    );
-    const slice = sorted.slice(0, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const { safePage, start, end, truncated } = getSliceRange(sorted.length);
+    const slice = sorted.slice(start, end);
 
     if (key === 'dispositionWise') {
       self.postMessage({
@@ -13342,7 +13711,9 @@ async function previewAllFilesItem(params: {
         headers: ['Wrap-up (Unique)', 'Count'],
         rows: slice.map(([label, count]) => [label, count.toLocaleString()]),
         totalRows: sorted.length,
-        truncated: sorted.length > slice.length,
+        page: safePage,
+        pageSize,
+        truncated,
       });
     } else {
       self.postMessage({
@@ -13353,7 +13724,9 @@ async function previewAllFilesItem(params: {
         headers: ['Wrap-up (Unique)'],
         rows: slice.map(([label]) => [label]),
         totalRows: sorted.length,
-        truncated: sorted.length > slice.length,
+        page: safePage,
+        pageSize,
+        truncated,
       });
     }
     return;
@@ -13371,6 +13744,7 @@ async function previewAllFilesItem(params: {
         wrapupMap,
         key,
         phasePrefix: 'Loading Out of Area & Never Call Again preview',
+        requireMsisdn: true,
         onRow: (normMsisdn, mappedWrapup) => {
           const normLabel = mappedWrapup
             .trim()
@@ -13407,9 +13781,9 @@ async function previewAllFilesItem(params: {
       compareMsisdnStrings(a[0], b[0])
     );
     const maxLen = Math.max(outOfAreaRows.length, neverCallRows.length);
-    const limit = Math.min(maxLen, ALL_EXPORT_PREVIEW_ROW_LIMIT);
+    const { safePage, start, end, truncated } = getSliceRange(maxLen);
     const previewRows: string[][] = [];
-    for (let i = 0; i < limit; i++) {
+    for (let i = start; i < end; i++) {
       const left = outOfAreaRows[i];
       const right = neverCallRows[i];
       previewRows.push([
@@ -13435,7 +13809,9 @@ async function previewAllFilesItem(params: {
       ],
       rows: previewRows,
       totalRows: maxLen,
-      truncated: maxLen > limit,
+      page: safePage,
+      pageSize,
+      truncated,
     });
     return;
   }
@@ -14923,6 +15299,7 @@ self.onmessage = async (e: MessageEvent) => {
           start: msg.start,
           count: msg.count,
           search: msg.search ?? '',
+          columnFilters: msg.columnFilters,
           applyRules: Boolean(msg.applyRules),
           globalStrategy: msg.globalStrategy ?? 'keep',
           overrides: msg.overrides,
@@ -14952,6 +15329,7 @@ self.onmessage = async (e: MessageEvent) => {
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
+        wrapupDispositionCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -14962,6 +15340,7 @@ self.onmessage = async (e: MessageEvent) => {
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
+        wrapupDispositionCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -14970,6 +15349,7 @@ self.onmessage = async (e: MessageEvent) => {
         combinedPreviewPlanCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
+        wrapupDispositionCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -15149,6 +15529,9 @@ self.onmessage = async (e: MessageEvent) => {
             wrapupMap: msg.wrapupMap as WrapupMapping | undefined,
             customColumns: msg.customColumns as ColumnConfig[] | undefined,
             autoFix: msg.autoFix as CombinedAutoFixOptions | undefined,
+            page: typeof msg.page === 'number' ? msg.page : 1,
+            pageSize: typeof msg.pageSize === 'number' ? msg.pageSize : 200,
+            sheetName: typeof msg.sheetName === 'string' ? msg.sheetName : undefined,
           });
         } catch (err) {
           self.postMessage({

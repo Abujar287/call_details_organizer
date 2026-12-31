@@ -205,9 +205,10 @@ export default function App() {
   const [pageRows, setPageRows] = useState<PreviewRowItem[]>([]);
   const [totalFiltered, setTotalFiltered] = useState(0);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<50 | 100>(50);
+  const [pageSize, setPageSize] = useState<number>(200);
   const [searchQuery, setSearchQuery] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(false);
+  const [openErrorsSignal, setOpenErrorsSignal] = useState(0);
   const [isLoadingPage, setIsLoadingPage] = useState(false);
   const [singleOverrides, setSingleOverrides] = useState<RowOverrideMap>({});
 
@@ -1331,6 +1332,8 @@ export default function App() {
             rows: msg.rows,
             totalRows: msg.totalRows ?? 0,
             truncated: Boolean(msg.truncated),
+            page: typeof msg.page === 'number' ? msg.page : 1,
+            pageSize: typeof msg.pageSize === 'number' ? msg.pageSize : 200,
             sheets: msg.sheets,
             activeSheet: msg.activeSheet,
             minDateTime: msg.minDateTime ?? null,
@@ -3212,6 +3215,7 @@ export default function App() {
       start: number;
       count: number;
       search: string;
+      columnFilters?: Record<number, string>;
     }) => {
       if (opts.mode === 'reference') {
         if (!opts.role) return;
@@ -3230,10 +3234,6 @@ export default function App() {
         return;
       }
       if (combinerFiles.length === 0) return;
-      if (totalErrors > 0) {
-        showToast(`Error found — fix ${totalErrors.toLocaleString()} error${totalErrors === 1 ? '' : 's'} before exporting.`);
-        return;
-      }
       const worker = ensureWorker();
       const reqId = ++combinerPreviewReqIdRef.current;
       setIsLoadingCombinerPreview(true);
@@ -3247,6 +3247,7 @@ export default function App() {
         start: opts.start,
         count: opts.count,
         search: opts.search,
+        columnFilters: opts.columnFilters,
         applyRules: combinerApplyRules,
         globalStrategy: globalErrorHandling,
         overrides: combinerOverrides,
@@ -3815,7 +3816,7 @@ export default function App() {
   }, [combinerFiles, combinerOverrides, combinerApplyRules, handleBuildCustomerMappingForFiles]);
 
   const handleCombineAllData = useCallback(
-    async (opts: { previewPageSize: 50 | 100; skipPreview: boolean; configSig: string }) => {
+    async (opts: { previewPageSize: number; skipPreview: boolean; configSig: string }) => {
       if (combinerFiles.length === 0) return;
       const token = ++combineAllTokenRef.current;
       const startedAt = Date.now();
@@ -4574,7 +4575,7 @@ export default function App() {
   );
 
   const handlePreviewAllFilesItem = useCallback(
-    (key: AllExportFileKey) => {
+    (key: AllExportFileKey, opts?: { page?: number; pageSize?: number; sheetName?: string }) => {
       if (combinerFiles.length === 0) return;
       const worker = ensureWorker();
       const customCols = combinerColumnsRef.current;
@@ -4584,6 +4585,9 @@ export default function App() {
       worker.postMessage({
         type: 'PREVIEW_ALL_FILES_ITEM',
         key,
+        page: opts?.page ?? 1,
+        pageSize: opts?.pageSize ?? 200,
+        sheetName: opts?.sheetName,
         files: combinerFiles.map((f) => ({ id: f.id, file: f.file })),
         applyRules: combinerApplyRules,
         globalStrategy: globalErrorHandling,
@@ -4709,44 +4713,33 @@ export default function App() {
               <span>Reset</span>
             </button>
           )}
-        </div>
-      </header>
-
-      {/* Blinking Top Error Alert Banner — blocks exports until all errors are fixed */}
-      {((activeTab === 'combiner' && totalErrors > 0) ||
-        (activeTab === 'organizer' && singleErrorRowCount > 0)) && (() => {
-        const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
-        return (
-          <div
-            role="alert"
-            aria-live="assertive"
-            className="w-full shrink-0 border-b-2 border-[#dc2626] bg-[#fef2f2] px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#991b1b]"
-          >
-            <div className="flex items-center gap-2 font-bold">
-              <AlertTriangle className="h-4 w-4 text-[#dc2626] animate-pulse shrink-0" />
-              <span className="animate-pulse">
-                Error found — fix the errors ({blockingCount.toLocaleString()})
-              </span>
-              <span className="font-medium text-[#b91c1c]">
-                · Export is blocked until all errors are resolved.
-              </span>
-            </div>
-            {activeTab === 'organizer' && (
+          {(() => {
+            const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
+            if (blockingCount <= 0) return null;
+            return (
               <button
                 type="button"
+                role="alert"
+                aria-live="assertive"
                 onClick={() => {
-                  setOrganizerSubTab('filePreview');
-                  setErrorsOnly(true);
-                  setPage(1);
+                  if (activeTab === 'combiner') {
+                    setOpenErrorsSignal((s) => s + 1);
+                  } else {
+                    setOrganizerSubTab('filePreview');
+                    setErrorsOnly(true);
+                    setPage(1);
+                  }
                 }}
-                className="px-2.5 py-0.5 rounded border border-[#f87171] bg-white hover:bg-[#fee2e2] text-[11px] font-bold text-[#dc2626] cursor-pointer shrink-0"
+                title="Errors found — click to open Error Data tab"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#7f1d1d] hover:bg-[#991b1b] text-white px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer shadow-sm animate-pulse transition-colors"
               >
-                Show Errors
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Error Found ({blockingCount.toLocaleString()})</span>
               </button>
-            )}
-          </div>
-        );
-      })()}
+            );
+          })()}
+        </div>
+      </header>
 
       {/* Persistent Non-Blocking Top Header Export/Combine Progress Strip (visible across all tabs) */}
       {((isExporting && exportProgress) ||
@@ -4953,6 +4946,7 @@ export default function App() {
             extraFolderPaths={extraFolderPaths}
             extraFolderStatus={extraFolderStatus}
             resetVersion={combinerResetVersion}
+            openErrorsSignal={openErrorsSignal}
             onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
             onUploadReferenceFile={handleLoadReferenceFile}
             onClearReferenceFile={handleClearReferenceFile}

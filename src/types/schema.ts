@@ -547,6 +547,8 @@ export interface AllExportPreviewData {
   rows: string[][];
   totalRows: number;
   truncated: boolean;
+  page?: number;
+  pageSize?: number;
   sheets?: AllExportSheetData[];
   activeSheet?: string;
   minDateTime?: string | null;
