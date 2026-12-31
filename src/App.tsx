@@ -189,7 +189,7 @@ export default function App() {
   const singleFileRef = useRef<File | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('organizer');
+  const [activeTab, setActiveTab] = useState<AppTab>('tsCallCombine');
   const [tsCombineResetSignal, setTsCombineResetSignal] = useState(0);
   const [organizerSubTab, setOrganizerSubTab] = useState<OrganizerSubTab>('filesFolders');
   const [lastOrganizerExport, setLastOrganizerExport] =
@@ -4790,6 +4790,25 @@ export default function App() {
         <nav aria-label="Workspace pages" className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onPointerEnter={() => {
+              void import('./components/TsCallDetailsCombineView');
+            }}
+            onFocus={() => {
+              void import('./components/TsCallDetailsCombineView');
+            }}
+            onClick={() => setActiveTab('tsCallCombine')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'tsCallCombine'
+                ? 'bg-[#15803d] text-white shadow-sm'
+                : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
+            }`}
+          >
+            <CalendarRange className="h-4 w-4" />
+            <span>TS Call Details Combined</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('organizer')}
             className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'organizer'
@@ -4798,7 +4817,7 @@ export default function App() {
             }`}
           >
             <FileSpreadsheet className="h-4 w-4" />
-            <span>File Data Organizer</span>
+            <span>File Organizer</span>
           </button>
 
           <button
@@ -4823,26 +4842,7 @@ export default function App() {
             }`}
           >
             <Layers className="h-4 w-4" />
-            <span>Combined and Organized File</span>
-          </button>
-
-          <button
-            type="button"
-            onPointerEnter={() => {
-              void import('./components/TsCallDetailsCombineView');
-            }}
-            onFocus={() => {
-              void import('./components/TsCallDetailsCombineView');
-            }}
-            onClick={() => setActiveTab('tsCallCombine')}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'tsCallCombine'
-                ? 'bg-[#15803d] text-white shadow-sm'
-                : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
-            }`}
-          >
-            <CalendarRange className="h-4 w-4" />
-            <span>TS Call Details Combine</span>
+            <span>Combine and Organized File</span>
           </button>
         </nav>
 
@@ -4880,7 +4880,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setTsCombineResetSignal((s) => s + 1)}
-              title="Reset TS Call Details Combine tab"
+              title="Reset TS Call Details Combined tab"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" />

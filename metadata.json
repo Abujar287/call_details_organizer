@@ -1,6 +1,6 @@
 {
-  "name": "SheetType",
-  "description": "Client-side Excel and CSV schema inspector, data type converter, live validator, and type-safe exporter.",
+  "name": "File Data Organizer",
+  "description": "Import, reorder, validate, fix, combine, and export Excel and CSV files.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

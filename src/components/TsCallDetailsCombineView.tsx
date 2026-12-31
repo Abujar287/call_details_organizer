@@ -23,7 +23,7 @@ import { formatBytes } from '../utils/formatters';
 import {
   countFileDataRows,
   DEFAULT_GLOBAL_COLUMN_FORMATS,
-  discoverTsCallDetailsFiles,
+  discoverTsCallDetailsFilesWithSummary,
   exportCombinedSheetCsv,
   exportCombinedSheetsXlsx,
   formatCellForDisplay,
@@ -36,9 +36,20 @@ import {
   saveGlobalColumnFormats,
   type CombinedSheetData,
   type TsColumnFormat,
+  type TsCombineDiagnostics,
   type TsFileProcessStatus,
   type TsProcessProgress,
 } from '../utils/tsCallDetailsCombiner';
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  temp_or_hidden: 'Temp / Hidden',
+  unsupported_extension: 'Invalid Ext',
+  pattern_mismatch: 'Pattern Mismatch',
+  invalid_date: 'Invalid Date',
+  invalid_date_range: 'Invalid Range',
+  before_start_date: 'Before Start',
+  after_end_date: 'After End',
+};
 
 interface TsCallDetailsCombineViewProps {
   resetSignal?: number;
@@ -112,8 +123,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   const [combinedSheets, setCombinedSheets] = useState<CombinedSheetData[]>([]);
   const [processedFileCount, setProcessedFileCount] = useState(0);
+  const [combineDiagnostics, setCombineDiagnostics] = useState<TsCombineDiagnostics | null>(null);
   const [selectedSheetKey, setSelectedSheetKey] = useState('');
   const [showFormatPanel, setShowFormatPanel] = useState(true);
+  const [showSkippedDetails, setShowSkippedDetails] = useState(false);
   const [columnSearch, setColumnSearch] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -151,6 +164,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       countingActiveRef.current.clear();
       setCombinedSheets([]);
       setProcessedFileCount(0);
+      setCombineDiagnostics(null);
       setSelectedSheetKey('');
       setError(null);
       setProcessProgress(null);
@@ -159,20 +173,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setColumnFilters({});
       setOpenFilterColIdx(null);
       setColumnSearch('');
+      setShowSkippedDetails(false);
       setPage(1);
     }
   }, [resetSignal]);
 
-  const discoveredFiles = useMemo(
-    () => discoverTsCallDetailsFiles(rawFiles, startDate, endDate),
+  const discoverySummary = useMemo(
+    () => discoverTsCallDetailsFilesWithSummary(rawFiles, startDate, endDate, 12),
     [rawFiles, startDate, endDate]
   );
 
   // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
-  const inRangeFiles = useMemo(
-    () => discoveredFiles.filter((f) => f.inRange),
-    [discoveredFiles]
-  );
+  const inRangeFiles = discoverySummary.matchedFiles;
 
   // Lazily count rows for matched in-range files so Row Count column fills accurately
   useEffect(() => {
@@ -362,13 +374,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   }, [activeSheet, columnSearch]);
 
   const handleFilesAdded = (fileList: FileList | File[], isFolder: boolean) => {
-    const arr = Array.from(fileList).filter((f) => !f.name.startsWith('~$'));
+    const arr = Array.from(fileList);
     if (arr.length === 0) return;
     setError(null);
     setRawFiles(arr);
     setFileRowCounts({});
     setCountingIds({});
     setFileProcessMap({});
+    setCombineDiagnostics(null);
+    setShowSkippedDetails(false);
     countingActiveRef.current.clear();
 
     if (isFolder) {
@@ -379,15 +393,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setFolderPathLabel(`${arr.length} file${arr.length === 1 ? '' : 's'} selected`);
     }
 
-    const preview = discoverTsCallDetailsFiles(arr, startDate, endDate);
-    const matched = preview.filter((f) => f.matchedPattern && f.parsedDate);
-    const inRange = preview.filter((f) => f.inRange);
-    if (matched.length > 0 && inRange.length === 0) {
-      const dates = matched.map((f) => f.parsedDate!).sort();
-      setStartDate(dates[0]);
-      setEndDate(dates[dates.length - 1]);
+    const summary = discoverTsCallDetailsFilesWithSummary(arr, startDate, endDate, 5);
+    if (summary.rangeError) {
+      setError(summary.rangeError);
+    } else if (summary.matchedCount === 0) {
       onShowToast?.(
-        `Adjusted date range to ${dates[0]} – ${dates[dates.length - 1]} to match ${matched.length} file(s).`
+        `0 of ${summary.totalFiles} file(s) matched telesales_call_details_<DD-MMM-YYYY> in the selected date range.`
+      );
+    } else {
+      onShowToast?.(
+        `Matched ${summary.matchedCount} file(s); skipped ${summary.skippedCount} file(s).`
       );
     }
   };
@@ -407,13 +422,13 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setError('Please select a folder or files first.');
       return;
     }
-    if (startDate && endDate && startDate > endDate) {
-      setError('Start Date must be on or before End Date.');
+    if (discoverySummary.rangeError) {
+      setError(discoverySummary.rangeError);
       return;
     }
     if (inRangeFiles.length === 0) {
       setError(
-        'No files matching Telesales_Call_Details_<DD-Month-YYYY> fall within the selected Start Date–End Date range.'
+        '0 files matched telesales_call_details_<DD-MMM-YYYY>.(csv|xlsx|xls) within the selected Start Date–End Date range.'
       );
       return;
     }
@@ -434,7 +449,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     });
 
     try {
-      const { sheets, fileRowCounts: exactCounts } = await processAndCombineTsWorkbooks(
+      const { sheets, fileRowCounts: exactCounts, diagnostics } = await processAndCombineTsWorkbooks(
         inRangeFiles,
         globalFormats,
         setProcessProgress,
@@ -449,6 +464,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setFileRowCounts((prev) => ({ ...prev, ...exactCounts }));
       setCombinedSheets(sheets);
       setProcessedFileCount(inRangeFiles.length);
+      setCombineDiagnostics(diagnostics);
       setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
       setSearchQuery('');
       setColumnFilters({});
@@ -456,7 +472,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setColumnSearch('');
       setPage(1);
       setSubTab('combine');
-      onShowToast?.(`Combined ${sheets.length} sheet(s) from ${inRangeFiles.length} file(s).`);
+      const totalCombinedRows = sheets.reduce((sum, s) => sum + s.rows.length, 0);
+      onShowToast?.(
+        `Successfully combined ${totalCombinedRows.toLocaleString()} row(s) from ${inRangeFiles.length} file(s) across ${sheets.length} sheet(s).`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
     } finally {
@@ -732,7 +751,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            <span>Combine</span>
+            <span>Combined</span>
             {combinedSheets.length > 0 && (
               <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-[#0f172a] text-white text-[10px] font-mono tabular-nums">
                 {combinedSheets.length} tabs
@@ -912,15 +931,129 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             )}
           </section>
 
+          {/* Dry-Run File Discovery Summary (always shown once a folder/files are selected) */}
+          {rawFiles.length > 0 && (
+            <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#f8fafc] border-b border-[#e2e8f0] text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#0f172a]">Dry-Run Summary:</span>
+                  <span className="px-2 py-0.5 rounded bg-[#ecfdf5] border border-[#bbf7d0] text-[#15803d] font-mono tabular-nums font-semibold">
+                    {discoverySummary.matchedCount} matched
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] text-[#475569] font-mono tabular-nums font-semibold">
+                    {discoverySummary.skippedCount} skipped
+                  </span>
+                  <span className="text-[11px] text-[#64748b] font-mono">
+                    of {discoverySummary.totalFiles} scanned
+                  </span>
+                </div>
+                {discoverySummary.skippedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSkippedDetails((v) => !v)}
+                    className="text-[11px] font-semibold text-[#15803d] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    {showSkippedDetails ? 'Hide skipped reasons' : 'View skipped reasons'}
+                  </button>
+                )}
+              </div>
+
+              {discoverySummary.skippedCount > 0 && (
+                <div className="px-4 py-2 flex flex-wrap items-center gap-1.5 bg-white text-[11px]">
+                  {Object.entries(discoverySummary.skippedByReason).map(([reason, count]) => (
+                    <span
+                      key={reason}
+                      className="px-2 py-0.5 rounded border border-[#e2e8f0] bg-[#f8fafc] text-[#475569] font-mono tabular-nums"
+                    >
+                      {SKIP_REASON_LABELS[reason] ?? reason}: {count}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {showSkippedDetails && discoverySummary.sampleSkipped.length > 0 && (
+                <div className="border-t border-[#e2e8f0] bg-[#fcfcfd] max-h-52 overflow-y-auto">
+                  <table className="w-full text-[11px] text-left border-collapse">
+                    <thead className="sticky top-0 bg-[#f1f5f9] text-[#475569] border-b border-[#e2e8f0]">
+                      <tr>
+                        <th className="px-4 py-1.5 font-semibold whitespace-nowrap">Skipped File</th>
+                        <th className="px-4 py-1.5 font-semibold whitespace-nowrap">Category</th>
+                        <th className="px-4 py-1.5 font-semibold whitespace-nowrap">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#f1f5f9]">
+                      {discoverySummary.sampleSkipped.map((item, i) => (
+                        <tr key={`${item.fileName}-${i}`}>
+                          <td className="px-4 py-1 font-mono text-[#334155] whitespace-nowrap">
+                            {item.fileName}
+                          </td>
+                          <td className="px-4 py-1 whitespace-nowrap text-[#64748b]">
+                            {SKIP_REASON_LABELS[item.reason] ?? item.reason}
+                          </td>
+                          <td className="px-4 py-1 text-[#64748b]">{item.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {discoverySummary.skippedCount > discoverySummary.sampleSkipped.length && (
+                    <div className="px-4 py-1.5 text-[10.5px] text-[#64748b] border-t border-[#e2e8f0]">
+                      Showing first {discoverySummary.sampleSkipped.length} of{' '}
+                      {discoverySummary.skippedCount} skipped file(s).
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Filtered Matched Files Table (ONLY files strictly within Start Date–End Date, full-width) */}
           {rawFiles.length > 0 && inRangeFiles.length === 0 ? (
             <div className="w-full rounded-xl border border-[#fde68a] bg-[#fffbeb] px-4 py-3 text-xs font-medium text-[#92400e]">
-              No files matching{' '}
-              <span className="font-mono">Telesales_Call_Details_&lt;DD-Month-YYYY&gt;</span> found
-              in {startDate || 'any'} to {endDate || 'any'}.
+              {discoverySummary.rangeError ? (
+                <span>{discoverySummary.rangeError}. 0 files selected.</span>
+              ) : (
+                <span>
+                  0 files matching{' '}
+                  <span className="font-mono">
+                    telesales_call_details_&lt;DD-MMM-YYYY&gt;.(csv|xlsx|xls)
+                  </span>{' '}
+                  found in {startDate || 'any'} to {endDate || 'any'}. All other files were skipped.
+                </span>
+              )}
             </div>
           ) : inRangeFiles.length > 0 ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
+              {combineDiagnostics && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#f0fdf4] border-b border-[#bbf7d0] text-xs">
+                  <div className="flex items-center gap-2 text-[#15803d] font-semibold">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[#16a34a]" />
+                    <span>
+                      Pipeline Complete: {combineDiagnostics.filesProcessed} of {combineDiagnostics.totalFiles} File(s) Processed
+                    </span>
+                    <span className="text-[#94a3b8]">|</span>
+                    <span className="font-mono tabular-nums text-[#0f172a]">
+                      {combineDiagnostics.totalRowsCombined.toLocaleString()} combined data rows
+                    </span>
+                    {combineDiagnostics.matchedFileDates.length > 0 && (
+                      <>
+                        <span className="text-[#94a3b8]">|</span>
+                        <span className="font-mono tabular-nums text-[#334155]">
+                          {combineDiagnostics.matchedFileDates[0].dateLabel} –{' '}
+                          {combineDiagnostics.matchedFileDates[combineDiagnostics.matchedFileDates.length - 1].dateLabel}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {combineDiagnostics.fileStats.some((s) => s.status === 'warning' || s.status === 'error') && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#b45309] bg-[#fef3c7] px-2 py-0.5 rounded border border-[#fde68a]">
+                      <AlertCircle className="h-3 w-3 shrink-0" />
+                      <span>
+                        {combineDiagnostics.fileStats.filter((s) => s.status !== 'ok').length} file(s) had warnings
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="flex items-center justify-between gap-4 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
                 <span className="text-xs font-semibold text-[#0f172a]">
                   Matched Files ({inRangeFiles.length})
@@ -936,6 +1069,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   <thead className="sticky top-0 bg-[#f8fafc] border-b border-[#e2e8f0] text-[11px] font-semibold text-[#475569]">
                     <tr>
                       <th className="px-4 py-2 whitespace-nowrap">File Name</th>
+                      <th className="px-4 py-2 whitespace-nowrap">Filename Date</th>
                       <th className="px-4 py-2 whitespace-nowrap">Type</th>
                       <th
                         className="px-4 py-2 whitespace-nowrap text-right"
@@ -957,6 +1091,13 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                           <td className="px-4 py-2 font-medium text-[#0f172a] whitespace-nowrap">
                             {f.fileName}
                           </td>
+                          <td className="px-4 py-2 font-mono tabular-nums text-[#334155] whitespace-nowrap">
+                            {f.dateLabel ? (
+                              <span title={`ISO: ${f.parsedDate}`}>{f.dateLabel}</span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
                           <td className="px-4 py-2 whitespace-nowrap">
                             <span className="px-1.5 py-0.5 rounded border border-[#e2e8f0] bg-[#f8fafc] font-mono text-[10px] font-semibold uppercase text-[#475569]">
                               {f.ext.toUpperCase()}
@@ -964,7 +1105,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                           </td>
                           <td className="px-4 py-2 font-mono tabular-nums text-right text-[#0f172a] whitespace-nowrap">
                             {rc !== undefined && rc >= 0 ? (
-                              rc.toLocaleString()
+                              <span
+                                className={
+                                  rc === 0 && fp?.status === 'done'
+                                    ? 'text-[#b45309] font-medium'
+                                    : 'font-semibold text-[#0f172a]'
+                                }
+                              >
+                                {rc.toLocaleString()}
+                              </span>
                             ) : isCounting ? (
                               <span className="inline-flex items-center gap-1 text-[#64748b]">
                                 <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
@@ -1032,7 +1181,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           ) : (
             <>
               {/* Shared Sheet Tabs Bar */}
-              <div className="shrink-0 px-5 pt-2.5 pb-2 bg-[#f6f8fa] border-b border-[#e2e8f0]">
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 pt-2.5 pb-2 bg-[#f6f8fa] border-b border-[#e2e8f0]">
                 <div className="flex flex-wrap gap-1.5">
                   {combinedSheets.map((s) => {
                     const isSelected = s.normalizedKey === activeSheet.normalizedKey;
@@ -1073,6 +1222,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                     );
                   })}
                 </div>
+                {activeSheet.sourceFiles.length > 0 && (
+                  <span
+                    className="text-[11px] font-mono tabular-nums text-[#475569] whitespace-nowrap"
+                    title={activeSheet.sourceFiles
+                      .map((sf) => `${sf.fileName} (${sf.dateLabel} · ${sf.rowsParsed} rows)`)
+                      .join('\n')}
+                  >
+                    Matched Dates: {activeSheet.sourceFiles[0].dateLabel} –{' '}
+                    {activeSheet.sourceFiles[activeSheet.sourceFiles.length - 1].dateLabel} (
+                    {activeSheet.sourceFiles.length} file
+                    {activeSheet.sourceFiles.length === 1 ? '' : 's'})
+                  </span>
+                )}
               </div>
 
               {/* Action Toolbar for Active Single Sheet */}

@@ -22,17 +22,50 @@ export interface TsColumnFormatConfig {
   overrideFormat: TsColumnFormat | null; // null = use inferredFormat (or global default)
 }
 
+export type TsFileSkipReason =
+  | 'temp_or_hidden'
+  | 'unsupported_extension'
+  | 'pattern_mismatch'
+  | 'invalid_date'
+  | 'invalid_date_range'
+  | 'before_start_date'
+  | 'after_end_date';
+
+export interface TsMatchedFileMetadata {
+  fileName: string;
+  parsedDate: string; // YYYY-MM-DD
+  dateLabel: string; // DD-MMM-YYYY
+  rowsParsed: number;
+}
+
 export interface DiscoveredTsFile {
   id: string;
   file: File;
   fileName: string;
   relativePath: string;
   parsedDate: string | null; // YYYY-MM-DD
-  dateLabel: string | null;
+  dateLabel: string | null; // DD-MMM-YYYY
+  rawDateSuffix: string | null;
   matchedPattern: boolean;
   inRange: boolean;
+  skipReason: TsFileSkipReason | null;
+  skipDetail: string | null;
   size: number;
   ext: 'xlsx' | 'xls' | 'csv';
+}
+
+export interface TsDiscoverySummary {
+  totalFiles: number;
+  matchedFiles: DiscoveredTsFile[];
+  skippedFiles: DiscoveredTsFile[];
+  allDiscovered: DiscoveredTsFile[];
+  matchedCount: number;
+  skippedCount: number;
+  skippedByReason: Record<string, number>;
+  sampleSkipped: Array<{ fileName: string; reason: string; detail: string }>;
+  rangeError: string | null;
+  effectiveStartDate: string | null;
+  effectiveEndDate: string | null;
 }
 
 export interface CombinedSheetData {
@@ -42,6 +75,7 @@ export interface CombinedSheetData {
   rows: string[][];
   sourceFileCount: number;
   sourceFileNames: string[];
+  sourceFiles: TsMatchedFileMetadata[];
   columns: TsColumnFormatConfig[];
   sampleValues: string[][];
 }
@@ -141,135 +175,281 @@ export function resetGlobalColumnFormats(): Record<string, TsColumnFormat> {
   return fresh;
 }
 
-const MONTH_NAME_MAP: Record<string, number> = {
+const STRICT_MONTH_ABBR_MAP: Record<string, number> = {
   jan: 1,
-  january: 1,
   feb: 2,
-  february: 2,
   mar: 3,
-  march: 3,
   apr: 4,
-  april: 4,
   may: 5,
   jun: 6,
-  june: 6,
   jul: 7,
-  july: 7,
   aug: 8,
-  august: 8,
   sep: 9,
-  sept: 9,
-  september: 9,
   oct: 10,
-  october: 10,
   nov: 11,
-  november: 11,
   dec: 12,
-  december: 12,
 };
 
-const FULL_MONTH_LABELS = [
-  'January',
-  'February',
-  'March',
-  'April',
+const SHORT_MONTH_LABELS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
   'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ] as const;
 
-// Matches e.g.:
-//   Telesales_Call_Details_31-December-2026.xlsx
+// Strictly matches renamed files ending with DD-MMM-YYYY:
 //   telesales_call_details_31-Dec-2026.xlsx
-//   Telesales Call Details 05_Jan_2026.csv
-const TS_CALL_DETAILS_FILE_RE =
-  /telesales[\s_-]+call[\s_-]+details[\s_-]+(\d{1,2})[\s_-]+([a-zA-Z]+)[\s_-]+(\d{4})/i;
+//   Telesales_Call_Details_05-jan-2026.csv
+//   TELESALES_CALL_DETAILS_1-Feb-2026.xls
+// Rejects unrenamed files, missing date suffixes, extra trailing text, full month names,
+// numeric months, ISO dates, or invalid extensions/temp/backup files.
+const STRICT_TS_CALL_DETAILS_STEM_RE = /^telesales_call_details_(\d{1,2})-([a-z]{3})-(\d{4})$/i;
+const STRICT_TS_PREFIX_WITH_DATE_CANDIDATE_RE = /^telesales_call_details_(.+)$/i;
+const VALID_EXT_RE = /\.(xlsx|xls|csv)$/i;
+const ISO_DATE_INPUT_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-export function parseTsCallDetailsFileDate(fileName: string): {
-  isoDate: string;
-  dateLabel: string;
-} | null {
-  const base = fileName.replace(/\.(xlsx|xls|csv)$/i, '');
-  const match = base.match(TS_CALL_DETAILS_FILE_RE);
+function isValidUtcCalendarDate(year: number, monthIdx: number, day: number): boolean {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(monthIdx) ||
+    !Number.isInteger(day) ||
+    year < 1900 ||
+    year > 2200 ||
+    monthIdx < 1 ||
+    monthIdx > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const check = new Date(Date.UTC(year, monthIdx - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === monthIdx - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+/**
+ * Validates a YYYY-MM-DD date string strictly via UTC calendar rules so comparisons
+ * are immune to local timezone offsets and DST day-boundary shifts.
+ */
+export function normalizeIsoDateInput(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(ISO_DATE_INPUT_RE);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const monthIdx = Number(m[2]);
+  const day = Number(m[3]);
+  if (!isValidUtcCalendarDate(year, monthIdx, day)) return null;
+  return `${year}-${pad2(monthIdx)}-${pad2(day)}`;
+}
+
+export interface ParsedTsFileDateResult {
+  isoDate: string; // YYYY-MM-DD
+  dateLabel: string; // DD-MMM-YYYY
+  rawDateSuffix: string; // exact suffix matched in filename
+}
+
+export function parseTsCallDetailsFileDate(fileName: string): ParsedTsFileDateResult | null {
+  const trimmedName = fileName.trim();
+  if (!trimmedName || trimmedName.startsWith('~$') || trimmedName.startsWith('.')) {
+    return null;
+  }
+  if (!VALID_EXT_RE.test(trimmedName)) {
+    return null;
+  }
+  const stem = trimmedName.replace(VALID_EXT_RE, '');
+  const match = stem.match(STRICT_TS_CALL_DETAILS_STEM_RE);
   if (!match) return null;
 
   const day = Number(match[1]);
-  const monthIdx = MONTH_NAME_MAP[match[2].toLowerCase()];
+  const monthToken = match[2].toLowerCase();
+  const monthIdx = STRICT_MONTH_ABBR_MAP[monthToken];
   const year = Number(match[3]);
 
-  if (!monthIdx || !Number.isInteger(day) || day < 1 || day > 31 || year < 1900 || year > 2200) {
-    return null;
-  }
-
-  const check = new Date(Date.UTC(year, monthIdx - 1, day));
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== monthIdx - 1 ||
-    check.getUTCDate() !== day
-  ) {
+  if (!monthIdx || !isValidUtcCalendarDate(year, monthIdx, day)) {
     return null;
   }
 
   const isoDate = `${year}-${pad2(monthIdx)}-${pad2(day)}`;
-  const dateLabel = `${pad2(day)}-${FULL_MONTH_LABELS[monthIdx - 1]}-${year}`;
-  return { isoDate, dateLabel };
+  const dateLabel = `${pad2(day)}-${SHORT_MONTH_LABELS[monthIdx - 1]}-${year}`;
+  const rawDateSuffix = `${match[1]}-${match[2]}-${match[3]}`;
+  return { isoDate, dateLabel, rawDateSuffix };
 }
 
-export function discoverTsCallDetailsFiles(
-  fileList: File[],
-  startDate: string,
-  endDate: string
-): DiscoveredTsFile[] {
-  const normStart = startDate.trim();
-  const normEnd = endDate.trim();
-  const hasRangeOrder = normStart && normEnd && normStart <= normEnd;
-  const effStart = hasRangeOrder ? normStart : normStart && !normEnd ? normStart : normEnd || normStart;
-  const effEnd = hasRangeOrder ? normEnd : normEnd && !normStart ? normEnd : normStart || normEnd;
+function classifyTsFile(
+  file: File,
+  index: number,
+  effStart: string | null,
+  effEnd: string | null,
+  rangeError: string | null
+): DiscoveredTsFile {
+  const fileName = file?.name ?? '';
+  const trimmedName = fileName.trim();
+  const rel = (
+    (file as File & { webkitRelativePath?: string }).webkitRelativePath || fileName
+  ).replace(/\\/g, '/');
 
-  const discovered: DiscoveredTsFile[] = [];
+  const extMatch = trimmedName.toLowerCase().match(VALID_EXT_RE);
+  const ext = (extMatch ? extMatch[1] : 'csv') as 'xlsx' | 'xls' | 'csv';
+  const baseObj = {
+    id: `${rel}::${file.size}::${file.lastModified}::${index}`,
+    file,
+    fileName,
+    relativePath: rel,
+    size: file.size,
+    ext,
+  };
 
-  for (let i = 0; i < fileList.length; i++) {
-    const file = fileList[i];
-    if (!file || file.name.startsWith('~$')) continue;
-    const lower = file.name.toLowerCase();
-    const extMatch = lower.match(/\.(xlsx|xls|csv)$/);
-    if (!extMatch) continue;
-    const ext = extMatch[1] as 'xlsx' | 'xls' | 'csv';
-    const rel = (
-      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
-    ).replace(/\\/g, '/');
-
-    const parsed = parseTsCallDetailsFileDate(file.name);
-    const matchedPattern = parsed !== null;
-    const parsedDate = parsed?.isoDate ?? null;
-
-    let inRange = false;
-    if (matchedPattern && parsedDate) {
-      const afterStart = !effStart || parsedDate >= effStart;
-      const beforeEnd = !effEnd || parsedDate <= effEnd;
-      inRange = afterStart && beforeEnd;
-    }
-
-    discovered.push({
-      id: `${rel}::${file.size}::${file.lastModified}::${i}`,
-      file,
-      fileName: file.name,
-      relativePath: rel,
-      parsedDate,
-      dateLabel: parsed?.dateLabel ?? null,
-      matchedPattern,
-      inRange,
-      size: file.size,
-      ext,
-    });
+  if (!trimmedName || trimmedName.startsWith('~$') || trimmedName.startsWith('.')) {
+    return {
+      ...baseObj,
+      parsedDate: null,
+      dateLabel: null,
+      rawDateSuffix: null,
+      matchedPattern: false,
+      inRange: false,
+      skipReason: 'temp_or_hidden',
+      skipDetail: 'Temporary lock file or hidden file',
+    };
   }
 
-  discovered.sort((a, b) => {
+  if (!extMatch) {
+    return {
+      ...baseObj,
+      parsedDate: null,
+      dateLabel: null,
+      rawDateSuffix: null,
+      matchedPattern: false,
+      inRange: false,
+      skipReason: 'unsupported_extension',
+      skipDetail: 'Unsupported extension (expected .csv, .xlsx, or .xls)',
+    };
+  }
+
+  const stem = trimmedName.replace(VALID_EXT_RE, '');
+  const strictMatch = stem.match(STRICT_TS_CALL_DETAILS_STEM_RE);
+  if (!strictMatch) {
+    const candidateMatch = stem.match(STRICT_TS_PREFIX_WITH_DATE_CANDIDATE_RE);
+    const detail = candidateMatch
+      ? `Filename suffix "${candidateMatch[1]}" does not match <DD-MMM-YYYY>`
+      : 'Does not match telesales_call_details_<DD-MMM-YYYY>';
+    return {
+      ...baseObj,
+      parsedDate: null,
+      dateLabel: null,
+      rawDateSuffix: null,
+      matchedPattern: false,
+      inRange: false,
+      skipReason: 'pattern_mismatch',
+      skipDetail: detail,
+    };
+  }
+
+  const parsed = parseTsCallDetailsFileDate(trimmedName);
+  if (!parsed) {
+    const rawSuffix = `${strictMatch[1]}-${strictMatch[2]}-${strictMatch[3]}`;
+    return {
+      ...baseObj,
+      parsedDate: null,
+      dateLabel: null,
+      rawDateSuffix: rawSuffix,
+      matchedPattern: false,
+      inRange: false,
+      skipReason: 'invalid_date',
+      skipDetail: `Invalid calendar date "${rawSuffix}" (expected valid DD-MMM-YYYY)`,
+    };
+  }
+
+  if (rangeError) {
+    return {
+      ...baseObj,
+      parsedDate: parsed.isoDate,
+      dateLabel: parsed.dateLabel,
+      rawDateSuffix: parsed.rawDateSuffix,
+      matchedPattern: true,
+      inRange: false,
+      skipReason: 'invalid_date_range',
+      skipDetail: rangeError,
+    };
+  }
+
+  if (effStart && parsed.isoDate < effStart) {
+    return {
+      ...baseObj,
+      parsedDate: parsed.isoDate,
+      dateLabel: parsed.dateLabel,
+      rawDateSuffix: parsed.rawDateSuffix,
+      matchedPattern: true,
+      inRange: false,
+      skipReason: 'before_start_date',
+      skipDetail: `Date ${parsed.isoDate} is before Start Date ${effStart}`,
+    };
+  }
+
+  if (effEnd && parsed.isoDate > effEnd) {
+    return {
+      ...baseObj,
+      parsedDate: parsed.isoDate,
+      dateLabel: parsed.dateLabel,
+      rawDateSuffix: parsed.rawDateSuffix,
+      matchedPattern: true,
+      inRange: false,
+      skipReason: 'after_end_date',
+      skipDetail: `Date ${parsed.isoDate} is after End Date ${effEnd}`,
+    };
+  }
+
+  return {
+    ...baseObj,
+    parsedDate: parsed.isoDate,
+    dateLabel: parsed.dateLabel,
+    rawDateSuffix: parsed.rawDateSuffix,
+    matchedPattern: true,
+    inRange: true,
+    skipReason: null,
+    skipDetail: null,
+  };
+}
+
+export function discoverTsCallDetailsFilesWithSummary(
+  fileList: File[],
+  startDate: string,
+  endDate: string,
+  sampleSkipLimit = 10
+): TsDiscoverySummary {
+  const rawStart = startDate.trim();
+  const rawEnd = endDate.trim();
+  const effStart = rawStart ? normalizeIsoDateInput(rawStart) : null;
+  const effEnd = rawEnd ? normalizeIsoDateInput(rawEnd) : null;
+
+  let rangeError: string | null = null;
+  if (rawStart && !effStart) {
+    rangeError = `Invalid Start Date "${rawStart}" (expected YYYY-MM-DD)`;
+  } else if (rawEnd && !effEnd) {
+    rangeError = `Invalid End Date "${rawEnd}" (expected YYYY-MM-DD)`;
+  } else if (effStart && effEnd && effStart > effEnd) {
+    rangeError = `Start Date (${effStart}) is after End Date (${effEnd})`;
+  }
+
+  const allDiscovered: DiscoveredTsFile[] = [];
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i];
+    if (!file) continue;
+    allDiscovered.push(classifyTsFile(file, i, effStart, effEnd, rangeError));
+  }
+
+  allDiscovered.sort((a, b) => {
     if (a.inRange !== b.inRange) return a.inRange ? -1 : 1;
     if (a.matchedPattern !== b.matchedPattern) return a.matchedPattern ? -1 : 1;
     if (a.parsedDate && b.parsedDate && a.parsedDate !== b.parsedDate) {
@@ -278,7 +458,41 @@ export function discoverTsCallDetailsFiles(
     return a.fileName.localeCompare(b.fileName);
   });
 
-  return discovered;
+  const matchedFiles = allDiscovered.filter((f) => f.inRange);
+  const skippedFiles = allDiscovered.filter((f) => !f.inRange);
+  const skippedByReason: Record<string, number> = {};
+  for (const s of skippedFiles) {
+    const key = s.skipReason ?? 'pattern_mismatch';
+    skippedByReason[key] = (skippedByReason[key] ?? 0) + 1;
+  }
+
+  const sampleSkipped = skippedFiles.slice(0, sampleSkipLimit).map((s) => ({
+    fileName: s.fileName,
+    reason: s.skipReason ?? 'pattern_mismatch',
+    detail: s.skipDetail ?? 'Did not match required pattern',
+  }));
+
+  return {
+    totalFiles: allDiscovered.length,
+    matchedFiles,
+    skippedFiles,
+    allDiscovered,
+    matchedCount: matchedFiles.length,
+    skippedCount: skippedFiles.length,
+    skippedByReason,
+    sampleSkipped,
+    rangeError,
+    effectiveStartDate: effStart,
+    effectiveEndDate: effEnd,
+  };
+}
+
+export function discoverTsCallDetailsFiles(
+  fileList: File[],
+  startDate: string,
+  endDate: string
+): DiscoveredTsFile[] {
+  return discoverTsCallDetailsFilesWithSummary(fileList, startDate, endDate).allDiscovered;
 }
 
 const ZIP_EOCD_SIG = 0x06054b50;
@@ -322,9 +536,11 @@ interface ZipCentralEntry {
 
 export function getTargetCustomerStatusPriority(sheetName: string): number {
   const k = normalizeHeaderKey(sheetName);
-  if (k === 'customerstatuswisedetails') return 3;
-  if (k === 'customerstatusdetails') return 2;
-  if (k.includes('customerstatuswisedetails') || k.includes('customerstatusdetails')) return 1;
+  if (k === 'customerstatuswisedetails') return 5;
+  if (k === 'customerstatusdetails') return 4;
+  if (k === 'calldetails' || k === 'telesalescalldetails' || k === 'telesales') return 3;
+  if (k.includes('customerstatuswisedetails') || k.includes('customerstatusdetails')) return 2;
+  if (k.includes('calldetails') || k.includes('customerstatus')) return 1;
   return 0;
 }
 
@@ -339,6 +555,32 @@ export function pickTargetStatusSheetName(sheetNames: string[]): string | null {
     }
   }
   return bestName;
+}
+
+export function canonicalizeTsSheetName(
+  rawName: string,
+  totalSheetsInFile: number
+): { canonicalName: string; canonicalKey: string } {
+  const norm = normalizeHeaderKey(rawName);
+  const prio = getTargetCustomerStatusPriority(rawName);
+  if (
+    prio > 0 ||
+    totalSheetsInFile === 1 ||
+    norm === 'sheet1' ||
+    norm === 'data' ||
+    norm === 'calldetails' ||
+    norm === 'telesales' ||
+    norm === 'export'
+  ) {
+    return {
+      canonicalName: 'Customer Status Wise Details',
+      canonicalKey: 'customerstatuswisedetails',
+    };
+  }
+  return {
+    canonicalName: rawName.trim() || 'Sheet1',
+    canonicalKey: norm || rawName.toLowerCase().trim(),
+  };
 }
 
 async function readZipEntryText(
@@ -533,7 +775,7 @@ async function countXlsxRowsFromDimension(file: File): Promise<number | null> {
     if (!dimMatch) return null;
     const startRow = Number(dimMatch[2]);
     const endRow = dimMatch[4] ? Number(dimMatch[4]) : startRow;
-    if (!Number.isFinite(startRow) || !Number.isFinite(endRow) || endRow < startRow) {
+    if (!Number.isFinite(startRow) || !Number.isFinite(endRow) || endRow <= startRow) {
       return null;
     }
     return Math.max(0, endRow - startRow);
@@ -554,7 +796,7 @@ export async function countFileDataRows(item: DiscoveredTsFile): Promise<number>
 
   if (item.ext === 'xlsx') {
     const fastCount = await countXlsxRowsFromDimension(item.file);
-    if (fastCount !== null) return fastCount;
+    if (fastCount !== null && fastCount > 0) return fastCount;
   }
 
   const XLSXMod = await import('xlsx');
@@ -1106,16 +1348,142 @@ function cellObjectToRawString(val: unknown): string {
   return String(val);
 }
 
+function extractSheetJsCell(
+  ws: Record<string, unknown>,
+  r: number,
+  c: number,
+  XLSX: typeof import('xlsx')
+): { rawStr: string; val: unknown; type?: string } {
+  let cellObj: { t?: string; v?: unknown; w?: string } | undefined = undefined;
+
+  // 1. Check if worksheet is dense array-of-rows
+  if (Array.isArray((ws as unknown as Record<number, unknown>)[r])) {
+    cellObj = ((ws as unknown as Record<number, unknown[]>)[r])[c] as
+      | { t?: string; v?: unknown; w?: string }
+      | undefined;
+  } else if (
+    (ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })[
+      '!data'
+    ] &&
+    Array.isArray(
+      (ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })[
+        '!data'
+      ]![r]
+    )
+  ) {
+    cellObj = (
+      ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> }
+    )['!data']![r]?.[c];
+  } else {
+    // 2. Standard sparse address key (e.g. A1, B2)
+    const addr = XLSX.utils.encode_cell({ r, c });
+    cellObj = ws[addr] as { t?: string; v?: unknown; w?: string } | undefined;
+  }
+
+  if (!cellObj || (cellObj.v === undefined && !cellObj.w)) {
+    return { rawStr: '', val: undefined, type: undefined };
+  }
+
+  const rawStr =
+    cellObj.w !== undefined && cellObj.w !== ''
+      ? cellObj.w
+      : cellObjectToRawString(cellObj.v);
+
+  return { rawStr, val: cellObj.v, type: cellObj.t };
+}
+
+export interface TsFileStat {
+  id: string;
+  fileName: string;
+  parsedDate: string | null;
+  dateLabel: string | null;
+  rowsParsed: number;
+  sheetsFound: string[];
+  status: 'ok' | 'warning' | 'error';
+  message?: string;
+}
+
+export interface TsCombineDiagnostics {
+  totalFiles: number;
+  filesProcessed: number;
+  skippedInvalidFiles: number;
+  totalRowsParsed: number;
+  totalRowsCombined: number;
+  matchedFileDates: TsMatchedFileMetadata[];
+  fileStats: TsFileStat[];
+}
+
 export async function processAndCombineTsWorkbooks(
   files: DiscoveredTsFile[],
   globalFormats: Record<string, TsColumnFormat>,
   onProgress?: (progress: TsProcessProgress) => void,
   onFileProgress?: (fileId: string, status: TsFileProcessStatus) => void
-): Promise<{ sheets: CombinedSheetData[]; fileRowCounts: Record<string, number> }> {
-  if (files.length === 0) return { sheets: [], fileRowCounts: {} };
+): Promise<{
+  sheets: CombinedSheetData[];
+  fileRowCounts: Record<string, number>;
+  diagnostics: TsCombineDiagnostics;
+}> {
+  if (files.length === 0) {
+    return {
+      sheets: [],
+      fileRowCounts: {},
+      diagnostics: {
+        totalFiles: 0,
+        filesProcessed: 0,
+        skippedInvalidFiles: 0,
+        totalRowsParsed: 0,
+        totalRowsCombined: 0,
+        matchedFileDates: [],
+        fileStats: [],
+      },
+    };
+  }
 
-  const needsXlsx = files.some((f) => f.ext === 'xlsx' || f.ext === 'xls');
-  const needsCsv = files.some((f) => f.ext === 'csv');
+  // Defense-in-depth: strictly enforce renamed filename pattern before reading any file.
+  const eligibleFiles: Array<{ item: DiscoveredTsFile; parsed: ParsedTsFileDateResult }> = [];
+  const rejectedStats: TsFileStat[] = [];
+  for (const item of files) {
+    const parsed = parseTsCallDetailsFileDate(item.fileName);
+    if (!parsed) {
+      rejectedStats.push({
+        id: item.id,
+        fileName: item.fileName,
+        parsedDate: null,
+        dateLabel: null,
+        rowsParsed: 0,
+        sheetsFound: [],
+        status: 'warning',
+        message: 'Skipped: filename does not match telesales_call_details_<DD-MMM-YYYY>.<ext>',
+      });
+      onFileProgress?.(item.id, {
+        percent: 100,
+        status: 'error',
+        rows: 0,
+        error: 'Filename does not match telesales_call_details_<DD-MMM-YYYY>',
+      });
+      continue;
+    }
+    eligibleFiles.push({ item, parsed });
+  }
+
+  if (eligibleFiles.length === 0) {
+    return {
+      sheets: [],
+      fileRowCounts: {},
+      diagnostics: {
+        totalFiles: files.length,
+        filesProcessed: 0,
+        skippedInvalidFiles: rejectedStats.length,
+        totalRowsParsed: 0,
+        totalRowsCombined: 0,
+        matchedFileDates: [],
+        fileStats: rejectedStats,
+      },
+    };
+  }
+
+  const needsXlsx = eligibleFiles.some(({ item }) => item.ext === 'xlsx' || item.ext === 'xls');
+  const needsCsv = eligibleFiles.some(({ item }) => item.ext === 'csv');
 
   const [XLSXMod, PapaMod] = await Promise.all([
     needsXlsx ? import('xlsx') : Promise.resolve(null),
@@ -1140,122 +1508,133 @@ export async function processAndCombineTsWorkbooks(
     headerIndexMap: Map<string, number>;
     rows: string[][];
     sourceFileNames: Set<string>;
+    sourceFileMetaMap: Map<string, TsMatchedFileMetadata>;
     sampleValues: string[][];
   }
 
   const sheetMap = new Map<string, Accumulator>();
   const sheetOrder: string[] = [];
   const fileRowCounts: Record<string, number> = {};
+  const fileStats: TsFileStat[] = [...rejectedStats];
+  const matchedFileDates: TsMatchedFileMetadata[] = [];
   let totalRowsLoaded = 0;
 
-  for (let fi = 0; fi < files.length; fi++) {
-    const item = files[fi];
+  for (let fi = 0; fi < eligibleFiles.length; fi++) {
+    const { item, parsed: parsedFileDate } = eligibleFiles[fi];
     onFileProgress?.(item.id, { percent: 10, status: 'processing' });
     onProgress?.({
       phase: `Reading ${item.fileName}…`,
       fileIndex: fi + 1,
-      totalFiles: files.length,
+      totalFiles: eligibleFiles.length,
       fileName: item.fileName,
-      percent: Math.round((fi / files.length) * 90),
+      percent: Math.round((fi / eligibleFiles.length) * 90),
       rowsLoaded: totalRowsLoaded,
     });
 
     await new Promise((r) => setTimeout(r, 0));
 
     const sheetsToAdd: { sheetName: string; grid: string[][] }[] = [];
+    let fileError: string | null = null;
 
-    if (item.ext === 'csv' && Papa) {
-      const text = await item.file.text();
-      const parsed = Papa.parse<string[]>(text, {
-        header: false,
-        skipEmptyLines: true,
-        dynamicTyping: false,
-      });
-      const sheetBase = item.fileName.replace(/\.csv$/i, '').trim() || 'Sheet1';
-      sheetsToAdd.push({ sheetName: sheetBase, grid: parsed.data ?? [] });
-    } else if (XLSX) {
-      const buf = await item.file.arrayBuffer();
-      const wb = XLSX.read(buf, {
-        type: 'array',
-        dense: true,
-        cellDates: false,
-        cellText: true,
-        cellNF: false,
-        cellStyles: false,
-      });
-      for (let si = 0; si < wb.SheetNames.length; si++) {
-        const sheetName = wb.SheetNames[si];
-        const ws = wb.Sheets[sheetName];
-        if (!ws || !ws['!ref']) continue;
-        const rng = XLSX.utils.decode_range(ws['!ref']);
-        const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
-        if (colCount === 0 || rng.e.r < rng.s.r) continue;
-        const denseData = (ws as unknown as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })['!data'];
-        const headerRowArr: string[] = [];
-        for (let c = 0; c < colCount; c++) {
-          const cellObj = denseData
-            ? denseData[rng.s.r]?.[rng.s.c + c]
-            : (ws[XLSX.utils.encode_cell({ r: rng.s.r, c: rng.s.c + c })] as
-                | { t?: string; v?: unknown; w?: string }
-                | undefined);
-          const rawStr = cellObj?.w !== undefined && cellObj.w !== '' ? cellObj.w : cellObjectToRawString(cellObj?.v);
-          headerRowArr.push(rawStr);
-        }
-        const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
-        const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
+    try {
+      if (item.ext === 'csv' && Papa) {
+        const text = await item.file.text();
+        const parsed = Papa.parse<string[]>(text, {
+          header: false,
+          skipEmptyLines: true,
+          dynamicTyping: false,
+        });
+        const grid = (parsed.data ?? []).filter(
+          (r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== '')
+        );
+        // Daily Call Details CSV files belong in the primary Customer Status Wise Details sheet
+        sheetsToAdd.push({ sheetName: 'Customer Status Wise Details', grid });
+      } else if (XLSX) {
+        const buf = await item.file.arrayBuffer();
+        const wb = XLSX.read(buf, {
+          type: 'array',
+          cellDates: false,
+          cellText: true,
+          cellNF: true,
+          cellStyles: false,
+        });
+        const totalSheets = wb.SheetNames.length;
+        for (let si = 0; si < totalSheets; si++) {
+          const rawSheetName = wb.SheetNames[si];
+          const ws = wb.Sheets[rawSheetName];
+          if (!ws || !ws['!ref']) continue;
+          const rng = XLSX.utils.decode_range(ws['!ref']);
+          const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+          if (colCount === 0 || rng.e.r < rng.s.r) continue;
 
-        const grid: string[][] = [headerRowArr];
-        for (let r = rng.s.r + 1; r <= rng.e.r; r++) {
-          const denseRow = denseData ? denseData[r] : undefined;
-          if (denseData && !denseRow) continue;
-          const outRow = new Array<string>(colCount);
-          let hasVal = false;
-          for (let c = 0; c < colCount; c++) {
-            const cellObj = denseData
-              ? denseRow![rng.s.c + c]
-              : (ws[XLSX.utils.encode_cell({ r, c: rng.s.c + c })] as
-                  | { t?: string; v?: unknown; w?: string }
-                  | undefined);
-            if (!cellObj || (cellObj.v === undefined && !cellObj.w)) {
-              outRow[c] = '';
-              continue;
+          // Probe for best header row in the first 4 rows to skip any title or banner metadata
+          let startR = rng.s.r;
+          let bestHeaderRow = startR;
+          let bestHeaderCount = 0;
+          for (let testR = startR; testR <= Math.min(startR + 3, rng.e.r); testR++) {
+            let count = 0;
+            for (let c = 0; c < colCount; c++) {
+              const { rawStr } = extractSheetJsCell(ws, testR, rng.s.c + c, XLSX);
+              if (rawStr.trim()) count++;
             }
-            let strVal = '';
-            if (colIsDur[c] && cellObj.t === 'n' && typeof cellObj.v === 'number') {
-              if (cellObj.v >= 0 && cellObj.v < 1) {
-                strVal = formatSecondsToElapsedHms(Math.round(cellObj.v * 86_400));
-              } else if (cellObj.w && (cellObj.w.includes(':') || cellObj.w.includes('-'))) {
-                const parsed = formatDurationHms(cellObj.w);
-                strVal = parsed ? parsed.formatted : cellObj.w;
-              } else {
-                strVal = cellObjectToRawString(cellObj.v);
-              }
-            } else if (colIsMsisdn[c] && cellObj.t === 'n' && typeof cellObj.v === 'number') {
-              strVal = Math.round(cellObj.v).toString();
-            } else if (cellObj.w !== undefined && cellObj.w !== '') {
-              strVal = cellObj.w;
-            } else {
-              strVal = cellObjectToRawString(cellObj.v);
+            if (count > bestHeaderCount) {
+              bestHeaderCount = count;
+              bestHeaderRow = testR;
             }
-            if (strVal !== '') hasVal = true;
-            outRow[c] = strVal;
           }
-          if (hasVal) grid.push(outRow);
+          startR = bestHeaderRow;
+
+          const headerRowArr: string[] = [];
+          for (let c = 0; c < colCount; c++) {
+            const { rawStr } = extractSheetJsCell(ws, startR, rng.s.c + c, XLSX);
+            headerRowArr.push(rawStr.trim());
+          }
+          const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
+          const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
+
+          const grid: string[][] = [headerRowArr];
+          for (let r = startR + 1; r <= rng.e.r; r++) {
+            const outRow = new Array<string>(colCount);
+            let hasVal = false;
+            for (let c = 0; c < colCount; c++) {
+              const { rawStr, val, type } = extractSheetJsCell(ws, r, rng.s.c + c, XLSX);
+              let strVal = '';
+              if (colIsDur[c] && type === 'n' && typeof val === 'number') {
+                if (val >= 0 && val < 1) {
+                  strVal = formatSecondsToElapsedHms(Math.round(val * 86_400));
+                } else if (rawStr && (rawStr.includes(':') || rawStr.includes('-'))) {
+                  const parsed = formatDurationHms(rawStr);
+                  strVal = parsed ? parsed.formatted : rawStr;
+                } else {
+                  strVal = cellObjectToRawString(val);
+                }
+              } else if (colIsMsisdn[c] && type === 'n' && typeof val === 'number') {
+                strVal = Math.round(val).toString();
+              } else if (rawStr !== '') {
+                strVal = rawStr;
+              } else {
+                strVal = cellObjectToRawString(val);
+              }
+              if (strVal.trim() !== '') hasVal = true;
+              outRow[c] = strVal;
+            }
+            if (hasVal) grid.push(outRow);
+          }
+
+          const { canonicalName } = canonicalizeTsSheetName(rawSheetName, totalSheets);
+          sheetsToAdd.push({ sheetName: canonicalName, grid });
+          const sheetPct = 20 + Math.round(((si + 1) / Math.max(1, totalSheets)) * 65);
+          onFileProgress?.(item.id, { percent: sheetPct, status: 'processing' });
         }
-        sheetsToAdd.push({ sheetName, grid });
-        const sheetPct = 20 + Math.round(((si + 1) / Math.max(1, wb.SheetNames.length)) * 65);
-        onFileProgress?.(item.id, { percent: sheetPct, status: 'processing' });
       }
+    } catch (err) {
+      fileError = err instanceof Error ? err.message : String(err);
+      console.error(`[TS Call Details Combined] Error reading file ${item.fileName}:`, err);
     }
 
-    const targetStatusSheet =
-      pickTargetStatusSheetName(sheetsToAdd.map((s) => s.sheetName)) ??
-      sheetsToAdd[0]?.sheetName ??
-      '';
     let thisFileRows = 0;
     for (const { sheetName, grid } of sheetsToAdd) {
-      if (grid.length === 0) continue;
-      const isTargetCountSheet = sheetName === targetStatusSheet;
+      if (grid.length <= 1) continue;
       const rawHeaders = (grid[0] ?? []).map(
         (h, idx) => String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`
       );
@@ -1276,6 +1655,7 @@ export async function processAndCombineTsWorkbooks(
           headerIndexMap,
           rows: [],
           sourceFileNames: new Set<string>(),
+          sourceFileMetaMap: new Map<string, TsMatchedFileMetadata>(),
           sampleValues: rawHeaders.map(() => []),
         };
         sheetMap.set(normSheetKey, acc);
@@ -1302,6 +1682,7 @@ export async function processAndCombineTsWorkbooks(
         colMapping.every((targetIdx, srcIdx) => targetIdx === srcIdx);
 
       acc.sourceFileNames.add(item.fileName);
+      let sheetRowsFromFile = 0;
 
       for (let r = 1; r < grid.length; r++) {
         const srcRow = grid[r];
@@ -1332,22 +1713,59 @@ export async function processAndCombineTsWorkbooks(
         if (hasAnyValue) {
           acc.rows.push(outRow);
           totalRowsLoaded++;
-          if (isTargetCountSheet) {
-            thisFileRows++;
-          }
+          thisFileRows++;
+          sheetRowsFromFile++;
         }
       }
+
+      const prevMeta = acc.sourceFileMetaMap.get(item.id);
+      acc.sourceFileMetaMap.set(item.id, {
+        fileName: item.fileName,
+        parsedDate: parsedFileDate.isoDate,
+        dateLabel: parsedFileDate.dateLabel,
+        rowsParsed: (prevMeta?.rowsParsed ?? 0) + sheetRowsFromFile,
+      });
     }
 
     fileRowCounts[item.id] = thisFileRows;
-    onFileProgress?.(item.id, { percent: 100, status: 'done', rows: thisFileRows });
+    const statStatus = fileError ? 'error' : thisFileRows === 0 ? 'warning' : 'ok';
+    const statMsg = fileError ?? (thisFileRows === 0 ? '0 data rows extracted' : undefined);
+    fileStats.push({
+      id: item.id,
+      fileName: item.fileName,
+      parsedDate: parsedFileDate.isoDate,
+      dateLabel: parsedFileDate.dateLabel,
+      rowsParsed: thisFileRows,
+      sheetsFound: sheetsToAdd.map((s) => s.sheetName),
+      status: statStatus,
+      message: statMsg,
+    });
+    matchedFileDates.push({
+      fileName: item.fileName,
+      parsedDate: parsedFileDate.isoDate,
+      dateLabel: parsedFileDate.dateLabel,
+      rowsParsed: thisFileRows,
+    });
+
+    console.log(
+      `[TS Call Details Combined] File ${fi + 1}/${eligibleFiles.length}: ${item.fileName} ` +
+        `[date=${parsedFileDate.isoDate} (${parsedFileDate.dateLabel})] -> ${thisFileRows} rows parsed ` +
+        `(${sheetsToAdd.map((s) => s.sheetName).join(', ')})`
+    );
+
+    onFileProgress?.(item.id, {
+      percent: 100,
+      status: statStatus === 'error' ? 'error' : 'done',
+      rows: thisFileRows,
+      error: fileError ?? undefined,
+    });
 
     onProgress?.({
       phase: `Loaded ${item.fileName}`,
       fileIndex: fi + 1,
-      totalFiles: files.length,
+      totalFiles: eligibleFiles.length,
       fileName: item.fileName,
-      percent: Math.round(((fi + 1) / files.length) * 95),
+      percent: Math.round(((fi + 1) / eligibleFiles.length) * 95),
       rowsLoaded: totalRowsLoaded,
     });
   }
@@ -1376,21 +1794,41 @@ export async function processAndCombineTsWorkbooks(
       rows: acc.rows,
       sourceFileCount: acc.sourceFileNames.size,
       sourceFileNames: Array.from(acc.sourceFileNames),
+      sourceFiles: Array.from(acc.sourceFileMetaMap.values()).sort((a, b) =>
+        a.parsedDate.localeCompare(b.parsedDate) || a.fileName.localeCompare(b.fileName)
+      ),
       columns,
       sampleValues: acc.sampleValues,
     };
   });
 
+  console.log(
+    `[TS Call Details Combined] Finished combining ${eligibleFiles.length} file(s) ` +
+      `(${rejectedStats.length} skipped invalid): ${totalRowsLoaded} rows extracted across ${combinedSheets.length} sheet(s).`
+  );
+
   onProgress?.({
     phase: 'Combined successfully',
-    fileIndex: files.length,
-    totalFiles: files.length,
+    fileIndex: eligibleFiles.length,
+    totalFiles: eligibleFiles.length,
     fileName: '',
     percent: 100,
     rowsLoaded: totalRowsLoaded,
   });
 
-  return { sheets: combinedSheets, fileRowCounts };
+  const diagnostics: TsCombineDiagnostics = {
+    totalFiles: files.length,
+    filesProcessed: eligibleFiles.length,
+    skippedInvalidFiles: rejectedStats.length,
+    totalRowsParsed: totalRowsLoaded,
+    totalRowsCombined: combinedSheets.reduce((sum, s) => sum + s.rows.length, 0),
+    matchedFileDates: matchedFileDates.sort((a, b) =>
+      a.parsedDate.localeCompare(b.parsedDate) || a.fileName.localeCompare(b.fileName)
+    ),
+    fileStats,
+  };
+
+  return { sheets: combinedSheets, fileRowCounts, diagnostics };
 }
 
 export function pickDefaultCombinedSheet(sheets: CombinedSheetData[]): string {
