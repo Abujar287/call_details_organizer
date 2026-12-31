@@ -85,7 +85,13 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   agentname: 'str',
   msisdn: 'int',
   ringtime: 'duration',
+  ringtimehis: 'duration',
+  ringtimehms: 'duration',
   talktime: 'duration',
+  talktimehis: 'duration',
+  talktimehms: 'duration',
+  talktimemapping: 'str',
+  timeperiod: 'str',
   status: 'str',
   disposition: 'str',
   pdstatus: 'str',
@@ -307,10 +313,139 @@ async function countCsvDataRowsFast(file: File): Promise<number> {
   return Math.max(0, lines - 1);
 }
 
+interface ZipCentralEntry {
+  name: string;
+  method: number;
+  compressedSize: number;
+  localHeaderOffset: number;
+}
+
+export function getTargetCustomerStatusPriority(sheetName: string): number {
+  const k = normalizeHeaderKey(sheetName);
+  if (k === 'customerstatuswisedetails') return 3;
+  if (k === 'customerstatusdetails') return 2;
+  if (k.includes('customerstatuswisedetails') || k.includes('customerstatusdetails')) return 1;
+  return 0;
+}
+
+export function pickTargetStatusSheetName(sheetNames: string[]): string | null {
+  let bestName: string | null = null;
+  let bestScore = 0;
+  for (const name of sheetNames) {
+    const score = getTargetCustomerStatusPriority(name);
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = name;
+    }
+  }
+  return bestName;
+}
+
+async function readZipEntryText(
+  file: File,
+  entry: ZipCentralEntry,
+  maxBytes: number
+): Promise<string | null> {
+  const lfhBuf = await file
+    .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
+    .arrayBuffer();
+  const lfhView = new DataView(lfhBuf);
+  if (lfhView.getUint32(0, true) !== ZIP_LFH_SIG) return null;
+  const localNameLen = lfhView.getUint16(26, true);
+  const localExtraLen = lfhView.getUint16(28, true);
+  const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > file.size) return null;
+
+  if (entry.method === 0) {
+    const readEnd = Math.min(dataEnd, dataStart + maxBytes);
+    return utf8Decoder.decode(new Uint8Array(await file.slice(dataStart, readEnd).arrayBuffer()));
+  }
+  if (entry.method === 8 && typeof DecompressionStream === 'function') {
+    const ds = new DecompressionStream('deflate-raw');
+    const reader = file.slice(dataStart, dataEnd).stream().pipeThrough(ds).getReader();
+    let collected = 0;
+    const parts: Uint8Array[] = [];
+    try {
+      while (collected < maxBytes) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const need = maxBytes - collected;
+          const slice = value.byteLength > need ? value.subarray(0, need) : value;
+          parts.push(slice);
+          collected += slice.byteLength;
+        }
+      }
+    } catch {
+      // Closing early while stream still has data is expected
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    const merged = new Uint8Array(collected);
+    let writeOff = 0;
+    for (const p of parts) {
+      merged.set(p, writeOff);
+      writeOff += p.byteLength;
+    }
+    return utf8Decoder.decode(merged);
+  }
+  return null;
+}
+
+function resolveTargetWorksheetZipPath(
+  workbookXml: string,
+  relsXml: string | null,
+  sheetEntryNames: string[]
+): string | null {
+  const sheetMatches = Array.from(workbookXml.matchAll(/<sheet\b([^>]*)\/>/gi));
+  if (sheetMatches.length === 0) return null;
+
+  const sheets: { name: string; rId: string }[] = [];
+  for (const m of sheetMatches) {
+    const attrs = m[1] ?? '';
+    const nameMatch = attrs.match(/\bname="([^"]+)"/i);
+    const ridMatch = attrs.match(/\br:id="([^"]+)"/i) ?? attrs.match(/\bid="([^"]+)"/i);
+    if (nameMatch) {
+      sheets.push({ name: nameMatch[1], rId: ridMatch?.[1] ?? '' });
+    }
+  }
+  if (sheets.length === 0) return null;
+
+  const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name)) ?? sheets[0].name;
+  const targetMeta = sheets.find((s) => s.name === targetName);
+  if (!targetMeta) return null;
+
+  if (relsXml && targetMeta.rId) {
+    const relMatches = Array.from(relsXml.matchAll(/<Relationship\b([^>]*)\/?>(?:<\/Relationship>)?/gi));
+    for (const rm of relMatches) {
+      const attrs = rm[1] ?? '';
+      const idMatch = attrs.match(/\bId="([^"]+)"/i);
+      const tgtMatch = attrs.match(/\bTarget="([^"]+)"/i);
+      if (idMatch?.[1] === targetMeta.rId && tgtMatch?.[1]) {
+        const normalizedTarget = tgtMatch[1].replace(/^\/+/, '');
+        const fullPath = normalizedTarget.startsWith('xl/')
+          ? normalizedTarget
+          : `xl/${normalizedTarget.replace(/^\.\//, '')}`;
+        if (sheetEntryNames.some((n) => n.toLowerCase() === fullPath.toLowerCase())) {
+          return fullPath.toLowerCase();
+        }
+      }
+    }
+  }
+
+  const targetIdx = sheets.findIndex((s) => s.name === targetName);
+  const guessed = `xl/worksheets/sheet${targetIdx + 1}.xml`;
+  if (sheetEntryNames.some((n) => n.toLowerCase() === guessed)) {
+    return guessed;
+  }
+  return null;
+}
+
 /**
- * Reads only the ZIP central directory + the opening header of each worksheet XML
- * inside an .xlsx archive to extract `<dimension ref="..."/>` row counts in milliseconds
- * without parsing cell contents via SheetJS. Returns null if unavailable.
+ * Reads only the ZIP central directory + workbook relationships + `<dimension ref="..."/>`
+ * of the target sheet (`Customer Status Wise Details`, or `Customer Status Details` fallback)
+ * in milliseconds without parsing cell contents via SheetJS. Returns null if unavailable.
  */
 async function countXlsxRowsFromDimension(file: File): Promise<number | null> {
   if (file.size < 22) return null;
@@ -336,7 +471,10 @@ async function countXlsxRowsFromDimension(file: File): Promise<number | null> {
     const cdView = new DataView(cdBuf);
     const cdBytes = new Uint8Array(cdBuf);
 
-    const sheetEntries: { method: number; compressedSize: number; localHeaderOffset: number }[] = [];
+    let workbookEntry: ZipCentralEntry | null = null;
+    let relsEntry: ZipCentralEntry | null = null;
+    const sheetEntryMap = new Map<string, ZipCentralEntry>();
+
     let pos = 0;
     while (pos + 46 <= cdBytes.byteLength) {
       if (cdView.getUint32(pos, true) !== ZIP_CDH_SIG) break;
@@ -350,84 +488,64 @@ async function countXlsxRowsFromDimension(file: File): Promise<number | null> {
       const nameEnd = nameStart + nameLen;
       if (nameEnd > cdBytes.byteLength) break;
       const name = utf8Decoder.decode(cdBytes.subarray(nameStart, nameEnd));
-      if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(name)) {
-        sheetEntries.push({ method, compressedSize, localHeaderOffset });
+      const lower = name.toLowerCase();
+      const entry: ZipCentralEntry = { name, method, compressedSize, localHeaderOffset };
+      if (lower === 'xl/workbook.xml') {
+        workbookEntry = entry;
+      } else if (lower === 'xl/_rels/workbook.xml.rels') {
+        relsEntry = entry;
+      } else if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(lower)) {
+        sheetEntryMap.set(lower, entry);
       }
       pos = nameEnd + extraLen + commentLen;
     }
 
-    if (sheetEntries.length === 0) return null;
+    if (sheetEntryMap.size === 0) return null;
 
-    let totalDataRows = 0;
-    let foundAnyDimension = false;
-
-    for (const entry of sheetEntries) {
-      const lfhBuf = await file
-        .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
-        .arrayBuffer();
-      const lfhView = new DataView(lfhBuf);
-      if (lfhView.getUint32(0, true) !== ZIP_LFH_SIG) return null;
-      const localNameLen = lfhView.getUint16(26, true);
-      const localExtraLen = lfhView.getUint16(28, true);
-      const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
-      const dataEnd = dataStart + entry.compressedSize;
-      if (dataEnd > file.size) return null;
-
-      let xmlHead = '';
-      if (entry.method === 0) {
-        const readEnd = Math.min(dataEnd, dataStart + 4096);
-        xmlHead = utf8Decoder.decode(new Uint8Array(await file.slice(dataStart, readEnd).arrayBuffer()));
-      } else if (entry.method === 8 && typeof DecompressionStream === 'function') {
-        const ds = new DecompressionStream('deflate-raw');
-        const reader = file.slice(dataStart, dataEnd).stream().pipeThrough(ds).getReader();
-        let collected = 0;
-        const parts: Uint8Array[] = [];
-        try {
-          while (collected < 4096) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              const need = 4096 - collected;
-              const slice = value.byteLength > need ? value.subarray(0, need) : value;
-              parts.push(slice);
-              collected += slice.byteLength;
-            }
-          }
-        } catch {
-          // Closing early while stream still has data is expected
-        } finally {
-          void reader.cancel().catch(() => {});
-        }
-        const merged = new Uint8Array(collected);
-        let writeOff = 0;
-        for (const p of parts) {
-          merged.set(p, writeOff);
-          writeOff += p.byteLength;
-        }
-        xmlHead = utf8Decoder.decode(merged);
-      } else {
-        return null;
-      }
-
-      const dimMatch = xmlHead.match(/<dimension\b[^>]*\bref="([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?"/i);
-      if (!dimMatch) return null;
-      foundAnyDimension = true;
-      const startRow = Number(dimMatch[2]);
-      const endRow = dimMatch[4] ? Number(dimMatch[4]) : startRow;
-      if (Number.isFinite(startRow) && Number.isFinite(endRow) && endRow >= startRow) {
-        totalDataRows += Math.max(0, endRow - startRow);
+    let targetPath: string | null = null;
+    if (workbookEntry) {
+      const [wbXml, relsXml] = await Promise.all([
+        readZipEntryText(file, workbookEntry, 65_536),
+        relsEntry ? readZipEntryText(file, relsEntry, 65_536) : Promise.resolve(null),
+      ]);
+      if (wbXml) {
+        targetPath = resolveTargetWorksheetZipPath(
+          wbXml,
+          relsXml,
+          Array.from(sheetEntryMap.keys())
+        );
       }
     }
 
-    return foundAnyDimension ? totalDataRows : null;
+    if (!targetPath) {
+      const sorted = Array.from(sheetEntryMap.keys()).sort();
+      targetPath = sorted[0] ?? null;
+    }
+    if (!targetPath) return null;
+
+    const targetEntry = sheetEntryMap.get(targetPath);
+    if (!targetEntry) return null;
+
+    const xmlHead = await readZipEntryText(file, targetEntry, 4096);
+    if (!xmlHead) return null;
+
+    const dimMatch = xmlHead.match(/<dimension\b[^>]*\bref="([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?"/i);
+    if (!dimMatch) return null;
+    const startRow = Number(dimMatch[2]);
+    const endRow = dimMatch[4] ? Number(dimMatch[4]) : startRow;
+    if (!Number.isFinite(startRow) || !Number.isFinite(endRow) || endRow < startRow) {
+      return null;
+    }
+    return Math.max(0, endRow - startRow);
   } catch {
     return null;
   }
 }
 
 /**
- * Quickly counts total data rows across all sheets inside a matched workbook/CSV
- * for display in the File Name | Type | Row Count | Size | Process table.
+ * Quickly counts data rows strictly from `Customer Status Wise Details` (or
+ * `Customer Status Details`, falling back to the primary sheet) for display in
+ * the Matched Files table.
  */
 export async function countFileDataRows(item: DiscoveredTsFile): Promise<number> {
   if (item.ext === 'csv') {
@@ -454,15 +572,12 @@ export async function countFileDataRows(item: DiscoveredTsFile): Promise<number>
     cellFormula: false,
     cellHTML: false,
   });
-  let total = 0;
-  for (const name of wb.SheetNames) {
-    const ws = wb.Sheets[name];
-    if (!ws || !ws['!ref']) continue;
-    const range = XLSX.utils.decode_range(ws['!ref']);
-    const dataRows = Math.max(0, range.e.r - range.s.r);
-    total += dataRows;
-  }
-  return total;
+  const targetName = pickTargetStatusSheetName(wb.SheetNames) ?? wb.SheetNames[0];
+  if (!targetName) return 0;
+  const ws = wb.Sheets[targetName];
+  if (!ws || !ws['!ref']) return 0;
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  return Math.max(0, range.e.r - range.s.r);
 }
 
 const TEXT_HEADER_HINT_RE =
@@ -687,13 +802,66 @@ export function formatSecondsToElapsedHms(seconds: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function isDurationHeaderName(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  return (
+    k === 'ringtime' ||
+    k === 'ringtimehis' ||
+    k === 'ringtimehms' ||
+    k === 'talktime' ||
+    k === 'talktimehis' ||
+    k === 'talktimehms'
+  );
+}
+
 export function formatDurationHms(raw: string): { formatted: string; seconds: number } | null {
   const s = raw.trim();
   if (!s) return null;
   const lower = s.toLowerCase();
-  if (lower === 'null' || lower === 'none' || lower === 'nan' || lower === 'n/a' || lower === 'na' || lower === '-' || lower === '—') {
+  if (
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'nan' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === '-' ||
+    lower === '—'
+  ) {
     return null;
   }
+
+  // Excel / Python pandas epoch-anchored time strings like "1899-12-30 00:01:23" or "1900-01-01 00:01:23"
+  const epochDtMatch = s.match(
+    /^(?:1899-12-(?:30|31)|1900-01-0[01])[\sT]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/
+  );
+  if (epochDtMatch) {
+    const h = Number(epochDtMatch[1]);
+    const m = Number(epochDtMatch[2]);
+    const secPart = epochDtMatch[3] ? Number(epochDtMatch[3]) : 0;
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(secPart) && m < 60 && secPart < 60) {
+      const totalSec = h * 3600 + m * 60 + secPart;
+      return { formatted: formatSecondsToElapsedHms(totalSec), seconds: totalSec };
+    }
+  }
+
+  // 12-hour AM/PM time formatting from Excel (e.g., "12:01:23 AM" -> 00:01:23)
+  const ampmMatch = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i);
+  if (ampmMatch) {
+    let h = Number(ampmMatch[1]);
+    const m = Number(ampmMatch[2]);
+    const secPart = ampmMatch[3] ? Number(ampmMatch[3]) : 0;
+    const isPm = ampmMatch[4].toUpperCase() === 'PM';
+    if (h >= 1 && h <= 12 && m < 60 && secPart < 60) {
+      if (isPm) {
+        if (h < 12) h += 12;
+      } else if (h === 12) {
+        h = 0;
+      }
+      const totalSec = h * 3600 + m * 60 + secPart;
+      return { formatted: formatSecondsToElapsedHms(totalSec), seconds: totalSec };
+    }
+  }
+
   // Check Excel fractional-day serial (< 1 day or pure decimal like .001)
   if (/^0?\.\d+$/.test(s)) {
     const frac = Number(s);
@@ -702,6 +870,7 @@ export function formatDurationHms(raw: string): { formatted: string; seconds: nu
       return { formatted: formatSecondsToElapsedHms(totalSec), seconds: totalSec };
     }
   }
+
   const sec = parseDurationToSeconds(s);
   if (sec !== null && Number.isFinite(sec) && sec >= 0) {
     const rounded = Math.round(sec);
@@ -711,8 +880,9 @@ export function formatDurationHms(raw: string): { formatted: string; seconds: nu
 }
 
 /**
- * Ensures any row with a blank/null `Talk Time` column gets populated from
- * `Talk_time_to_sec` (converted to elapsed HH:MM:SS, preserving 0 -> '00:00:00').
+ * Ensures `Talk Time` is converted from integer `Talk_time_to_sec` (whenever blank,
+ * raw seconds, or 00:00:00 while seconds > 0) and normalizes `Ring Time` into real
+ * elapsed HH:MM:SS values so Excel/CSV exports stay cleanly summable.
  */
 function populateTalkTimeFromSeconds(
   headers: string[],
@@ -721,6 +891,7 @@ function populateTalkTimeFromSeconds(
 ): void {
   let talkSecIdx = -1;
   let talkTimeIdx = -1;
+  let ringTimeIdx = -1;
   for (let i = 0; i < headers.length; i++) {
     const k = normalizeHeaderKey(headers[i]);
     if (
@@ -733,33 +904,75 @@ function populateTalkTimeFromSeconds(
       (k === 'talktime' || k === 'talktimehis' || k === 'talktimehms')
     ) {
       talkTimeIdx = i;
+    } else if (
+      ringTimeIdx === -1 &&
+      (k === 'ringtime' || k === 'ringtimehis' || k === 'ringtimehms')
+    ) {
+      ringTimeIdx = i;
     }
   }
-  if (talkSecIdx < 0 || talkTimeIdx < 0 || talkSecIdx === talkTimeIdx) return;
 
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
-    const curTalk = (row[talkTimeIdx] ?? '').trim();
-    const curLower = curTalk.toLowerCase();
-    const isEmptyOrNull =
-      curTalk === '' ||
-      curLower === 'null' ||
-      curLower === 'none' ||
-      curLower === 'nan' ||
-      curLower === 'n/a' ||
-      curLower === 'na' ||
-      curTalk === '-' ||
-      curTalk === '—';
-    if (!isEmptyOrNull) continue;
 
-    const rawSec = (row[talkSecIdx] ?? '').trim();
-    if (!rawSec) continue;
-    const n = parseNumericValue(rawSec);
-    if (n === null || !Number.isFinite(n) || n < 0) continue;
-    const hms = formatSecondsToElapsedHms(n);
-    row[talkTimeIdx] = hms;
-    if (sampleValues[talkTimeIdx] && sampleValues[talkTimeIdx].length < 300) {
-      sampleValues[talkTimeIdx].push(hms);
+    if (ringTimeIdx >= 0) {
+      const curRing = (row[ringTimeIdx] ?? '').trim();
+      if (curRing) {
+        const parsedRing = formatDurationHms(curRing);
+        if (parsedRing && parsedRing.formatted !== curRing) {
+          row[ringTimeIdx] = parsedRing.formatted;
+          if (sampleValues[ringTimeIdx] && sampleValues[ringTimeIdx].length < 300) {
+            sampleValues[ringTimeIdx].push(parsedRing.formatted);
+          }
+        }
+      }
+    }
+
+    if (talkTimeIdx >= 0 && talkSecIdx >= 0 && talkSecIdx !== talkTimeIdx) {
+      const rawSec = (row[talkSecIdx] ?? '').trim();
+      const n = rawSec ? parseNumericValue(rawSec) : null;
+      const curTalk = (row[talkTimeIdx] ?? '').trim();
+      const curLower = curTalk.toLowerCase();
+      const isEmptyOrNull =
+        curTalk === '' ||
+        curLower === 'null' ||
+        curLower === 'none' ||
+        curLower === 'nan' ||
+        curLower === 'n/a' ||
+        curLower === 'na' ||
+        curTalk === '-' ||
+        curTalk === '—';
+
+      if (n !== null && Number.isFinite(n) && n >= 0) {
+        const parsedCur = curTalk && !isEmptyOrNull ? formatDurationHms(curTalk) : null;
+        if (
+          isEmptyOrNull ||
+          !parsedCur ||
+          (parsedCur.seconds === 0 && n > 0) ||
+          /^\d+(?:\.\d+)?$/.test(curTalk)
+        ) {
+          const hms = formatSecondsToElapsedHms(n);
+          row[talkTimeIdx] = hms;
+          if (sampleValues[talkTimeIdx] && sampleValues[talkTimeIdx].length < 300) {
+            sampleValues[talkTimeIdx].push(hms);
+          }
+          continue;
+        }
+      }
+      if (curTalk && !isEmptyOrNull) {
+        const parsedTalk = formatDurationHms(curTalk);
+        if (parsedTalk && parsedTalk.formatted !== curTalk) {
+          row[talkTimeIdx] = parsedTalk.formatted;
+        }
+      }
+    } else if (talkTimeIdx >= 0) {
+      const curTalk = (row[talkTimeIdx] ?? '').trim();
+      if (curTalk) {
+        const parsedTalk = formatDurationHms(curTalk);
+        if (parsedTalk && parsedTalk.formatted !== curTalk) {
+          row[talkTimeIdx] = parsedTalk.formatted;
+        }
+      }
     }
   }
 }
@@ -964,6 +1177,7 @@ export async function processAndCombineTsWorkbooks(
       const buf = await item.file.arrayBuffer();
       const wb = XLSX.read(buf, {
         type: 'array',
+        dense: true,
         cellDates: false,
         cellText: true,
         cellNF: false,
@@ -972,24 +1186,76 @@ export async function processAndCombineTsWorkbooks(
       for (let si = 0; si < wb.SheetNames.length; si++) {
         const sheetName = wb.SheetNames[si];
         const ws = wb.Sheets[sheetName];
-        if (!ws) continue;
-        const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-          header: 1,
-          raw: false,
-          defval: '',
-          blankrows: false,
-        });
-        if (!aoa || aoa.length === 0) continue;
-        const grid = aoa.map((row) => row.map(cellObjectToRawString));
+        if (!ws || !ws['!ref']) continue;
+        const rng = XLSX.utils.decode_range(ws['!ref']);
+        const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+        if (colCount === 0 || rng.e.r < rng.s.r) continue;
+        const denseData = (ws as unknown as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })['!data'];
+        const headerRowArr: string[] = [];
+        for (let c = 0; c < colCount; c++) {
+          const cellObj = denseData
+            ? denseData[rng.s.r]?.[rng.s.c + c]
+            : (ws[XLSX.utils.encode_cell({ r: rng.s.r, c: rng.s.c + c })] as
+                | { t?: string; v?: unknown; w?: string }
+                | undefined);
+          const rawStr = cellObj?.w !== undefined && cellObj.w !== '' ? cellObj.w : cellObjectToRawString(cellObj?.v);
+          headerRowArr.push(rawStr);
+        }
+        const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
+        const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
+
+        const grid: string[][] = [headerRowArr];
+        for (let r = rng.s.r + 1; r <= rng.e.r; r++) {
+          const denseRow = denseData ? denseData[r] : undefined;
+          if (denseData && !denseRow) continue;
+          const outRow = new Array<string>(colCount);
+          let hasVal = false;
+          for (let c = 0; c < colCount; c++) {
+            const cellObj = denseData
+              ? denseRow![rng.s.c + c]
+              : (ws[XLSX.utils.encode_cell({ r, c: rng.s.c + c })] as
+                  | { t?: string; v?: unknown; w?: string }
+                  | undefined);
+            if (!cellObj || (cellObj.v === undefined && !cellObj.w)) {
+              outRow[c] = '';
+              continue;
+            }
+            let strVal = '';
+            if (colIsDur[c] && cellObj.t === 'n' && typeof cellObj.v === 'number') {
+              if (cellObj.v >= 0 && cellObj.v < 1) {
+                strVal = formatSecondsToElapsedHms(Math.round(cellObj.v * 86_400));
+              } else if (cellObj.w && (cellObj.w.includes(':') || cellObj.w.includes('-'))) {
+                const parsed = formatDurationHms(cellObj.w);
+                strVal = parsed ? parsed.formatted : cellObj.w;
+              } else {
+                strVal = cellObjectToRawString(cellObj.v);
+              }
+            } else if (colIsMsisdn[c] && cellObj.t === 'n' && typeof cellObj.v === 'number') {
+              strVal = Math.round(cellObj.v).toString();
+            } else if (cellObj.w !== undefined && cellObj.w !== '') {
+              strVal = cellObj.w;
+            } else {
+              strVal = cellObjectToRawString(cellObj.v);
+            }
+            if (strVal !== '') hasVal = true;
+            outRow[c] = strVal;
+          }
+          if (hasVal) grid.push(outRow);
+        }
         sheetsToAdd.push({ sheetName, grid });
         const sheetPct = 20 + Math.round(((si + 1) / Math.max(1, wb.SheetNames.length)) * 65);
         onFileProgress?.(item.id, { percent: sheetPct, status: 'processing' });
       }
     }
 
+    const targetStatusSheet =
+      pickTargetStatusSheetName(sheetsToAdd.map((s) => s.sheetName)) ??
+      sheetsToAdd[0]?.sheetName ??
+      '';
     let thisFileRows = 0;
     for (const { sheetName, grid } of sheetsToAdd) {
       if (grid.length === 0) continue;
+      const isTargetCountSheet = sheetName === targetStatusSheet;
       const rawHeaders = (grid[0] ?? []).map(
         (h, idx) => String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`
       );
@@ -1066,7 +1332,9 @@ export async function processAndCombineTsWorkbooks(
         if (hasAnyValue) {
           acc.rows.push(outRow);
           totalRowsLoaded++;
-          thisFileRows++;
+          if (isTargetCountSheet) {
+            thisFileRows++;
+          }
         }
       }
     }
@@ -1127,10 +1395,11 @@ export async function processAndCombineTsWorkbooks(
 
 export function pickDefaultCombinedSheet(sheets: CombinedSheetData[]): string {
   if (sheets.length === 0) return '';
-  const preferred = sheets.find(
-    (s) => normalizeHeaderKey(s.name) === 'customerstatusdetails'
-  );
-  if (preferred) return preferred.normalizedKey;
+  const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name));
+  if (targetName) {
+    const found = sheets.find((s) => s.name === targetName);
+    if (found) return found.normalizedKey;
+  }
   return sheets[0].normalizedKey;
 }
 
@@ -1149,7 +1418,8 @@ export function sanitizeTsExportBaseName(name: string): string {
 export async function exportCombinedSheetCsv(
   sheet: CombinedSheetData,
   fileBaseName: string,
-  globalFormats?: Record<string, TsColumnFormat>
+  globalFormats?: Record<string, TsColumnFormat>,
+  rowIndices?: number[] | null
 ): Promise<TsExportResult> {
   const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
   const colCount = sheet.headers.length;
@@ -1160,10 +1430,12 @@ export async function exportCombinedSheetCsv(
   let exportedRows = 0;
   let duplicatesRemoved = 0;
 
+  const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const BATCH = 5000;
   let buf = '';
-  for (let r = 0; r < sheet.rows.length; r++) {
-    const row = sheet.rows[r];
+  for (let i = 0; i < totalToProcess; i++) {
+    const row = sheet.rows[rowIndices ? rowIndices[i] : i];
+    if (!row) continue;
     let sig = '';
     const formatted = new Array<string>(colCount);
     for (let c = 0; c < colCount; c++) {
@@ -1206,7 +1478,8 @@ export async function exportCombinedSheetCsv(
 export async function exportCombinedSheetsXlsx(
   sheets: CombinedSheetData[],
   fileBaseName: string,
-  globalFormats?: Record<string, TsColumnFormat>
+  globalFormats?: Record<string, TsColumnFormat>,
+  rowIndicesBySheetKey?: Record<string, number[] | null>
 ): Promise<TsExportResult> {
   const [{ FastXlsxWriter, estimateHeaderColWidth }, { triggerBlobDownload }] = await Promise.all([
     import('./fastXlsx'),
@@ -1245,8 +1518,12 @@ export async function exportCombinedSheetsXlsx(
     const numVals = new Array<number>(colCount);
     const styles = new Array<number>(colCount);
 
-    for (let r = 0; r < sheet.rows.length; r++) {
-      const row = sheet.rows[r];
+    const sheetRowIndices = rowIndicesBySheetKey?.[sheet.normalizedKey] ?? null;
+    const totalToProcess = sheetRowIndices ? sheetRowIndices.length : sheet.rows.length;
+
+    for (let i = 0; i < totalToProcess; i++) {
+      const row = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
+      if (!row) continue;
 
       // Build canonical dedup signature over formatted values
       let sig = '';

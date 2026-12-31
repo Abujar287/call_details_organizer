@@ -1,5 +1,5 @@
 import { COLUMN_TYPE_LABELS, type ColumnConfig } from '../types/schema';
-import { normalizeHeaderKey } from './formatters';
+import { canonicalizeStandardSchemaKey } from './formatters';
 import {
   STANDARD_ORGANIZED_SCHEMA,
   isNullLikeValue,
@@ -13,7 +13,7 @@ export function getExpectedFormatMismatch(
   col: ColumnConfig,
   sampleValue?: string
 ): string | null {
-  const key = normalizeHeaderKey(col.name);
+  const key = canonicalizeStandardSchemaKey(col.name);
   const spec = EXPECTED_SCHEMA_MAP.get(key);
   if (!spec) return null;
 

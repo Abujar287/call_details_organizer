@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  Calendar,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +8,7 @@ import {
   ChevronsRight,
   Download,
   FileSpreadsheet,
+  Filter,
   FolderOpen,
   Globe,
   Layers,
@@ -30,6 +30,7 @@ import {
   getEffectiveColumnFormat,
   loadGlobalColumnFormats,
   pickDefaultCombinedSheet,
+  pickTargetStatusSheetName,
   processAndCombineTsWorkbooks,
   resetGlobalColumnFormats,
   saveGlobalColumnFormats,
@@ -116,10 +117,26 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const [columnSearch, setColumnSearch] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [showColumnFilters, setShowColumnFilters] = useState(false);
+  const [columnFilters, setColumnFilters] = useState<Record<number, string[]>>({});
+  const [openFilterColIdx, setOpenFilterColIdx] = useState<number | null>(null);
+  const [filterPopoverSearch, setFilterPopoverSearch] = useState('');
+  const filterPopoverRef = useRef<HTMLDivElement | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(200);
   const [isExporting, setIsExporting] = useState(false);
   const [exportLabel, setExportLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openFilterColIdx === null) return;
+    const onDown = (e: MouseEvent) => {
+      if (filterPopoverRef.current && !filterPopoverRef.current.contains(e.target as Node)) {
+        setOpenFilterColIdx(null);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [openFilterColIdx]);
 
   // Reset triggered from header Reset button
   const prevResetRef = useRef(resetSignal);
@@ -139,6 +156,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setProcessProgress(null);
       setFileProcessMap({});
       setSearchQuery('');
+      setColumnFilters({});
+      setOpenFilterColIdx(null);
       setColumnSearch('');
       setPage(1);
     }
@@ -201,10 +220,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     };
   }, [inRangeFiles, fileRowCounts]);
 
-  const totalCombinedRows = useMemo(
-    () => combinedSheets.reduce((sum, s) => sum + s.rows.length, 0),
-    [combinedSheets]
-  );
+  const targetStatusSheet = useMemo(() => {
+    if (combinedSheets.length === 0) return null;
+    const targetName = pickTargetStatusSheetName(combinedSheets.map((s) => s.name));
+    if (targetName) {
+      return combinedSheets.find((s) => s.name === targetName) ?? null;
+    }
+    return combinedSheets[0] ?? null;
+  }, [combinedSheets]);
+
+  const targetStatusRowCount = targetStatusSheet ? targetStatusSheet.rows.length : 0;
 
   const activeSheet = useMemo(
     () =>
@@ -231,26 +256,78 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     ).length;
   }, [activeSheet, globalFormats]);
 
+  const activeColumnFilterCount = useMemo(
+    () => Object.values(columnFilters).filter((arr) => arr.length > 0).length,
+    [columnFilters]
+  );
+
+  const activeColUniqueValues = useMemo(() => {
+    if (!activeSheet || openFilterColIdx === null) return [];
+    const cIdx = openFilterColIdx;
+    const fmt = effectiveFormats[cIdx] ?? 'str';
+    const headerName = activeSheet.headers[cIdx];
+    const counts = new Map<string, number>();
+    for (let r = 0; r < activeSheet.rows.length; r++) {
+      const disp = formatCellForDisplay(activeSheet.rows[r][cIdx] ?? '', fmt, headerName).trim();
+      const label = disp === '' ? '(Blank)' : disp;
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [activeSheet, openFilterColIdx, effectiveFormats]);
+
   const filteredRowIndices = useMemo(() => {
-    if (!activeSheet) return [];
+    if (!activeSheet) return null;
     const q = searchQuery.trim().toLowerCase();
+    const activeEntries = Object.entries(columnFilters)
+      .map(([k, vals]) => ({
+        colIdx: Number(k),
+        valSet: new Set(vals.map((v) => v.trim().toLowerCase())),
+      }))
+      .filter((entry) => entry.valSet.size > 0 && entry.colIdx < activeSheet.headers.length);
+
+    if (!q && activeEntries.length === 0) return null;
+
     const total = activeSheet.rows.length;
-    if (!q) return null;
     const hits: number[] = [];
     const colCount = activeSheet.headers.length;
     for (let r = 0; r < total; r++) {
       const row = activeSheet.rows[r];
-      for (let c = 0; c < colCount; c++) {
-        const val = row[c];
-        if (val && val.toLowerCase().includes(q)) {
-          hits.push(r);
+      let matchCols = true;
+      for (let e = 0; e < activeEntries.length; e++) {
+        const { colIdx, valSet } = activeEntries[e];
+        const disp = formatCellForDisplay(
+          row[colIdx] ?? '',
+          effectiveFormats[colIdx] ?? 'str',
+          activeSheet.headers[colIdx]
+        ).trim();
+        const normalized = (disp === '' ? '(blank)' : disp).toLowerCase();
+        if (!valSet.has(normalized)) {
+          matchCols = false;
           break;
         }
       }
+      if (!matchCols) continue;
+
+      if (q) {
+        let matchedSearch = false;
+        for (let c = 0; c < colCount; c++) {
+          const val = row[c];
+          if (val && val.toLowerCase().includes(q)) {
+            matchedSearch = true;
+            break;
+          }
+        }
+        if (!matchedSearch) continue;
+      }
+
+      hits.push(r);
     }
     return hits;
-  }, [activeSheet, searchQuery]);
+  }, [activeSheet, searchQuery, columnFilters, effectiveFormats]);
 
+  const hasAnyRowFilter = filteredRowIndices !== null;
   const totalFilteredRows = activeSheet
     ? filteredRowIndices === null
       ? activeSheet.rows.length
@@ -374,6 +451,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setProcessedFileCount(inRangeFiles.length);
       setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
       setSearchQuery('');
+      setColumnFilters({});
+      setOpenFilterColIdx(null);
       setColumnSearch('');
       setPage(1);
       setSubTab('combine');
@@ -532,13 +611,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       ? `Exported ${label} (${exportedRows.toLocaleString()} unique rows; ${duplicatesRemoved.toLocaleString()} duplicates removed).`
       : `Exported ${label} (${exportedRows.toLocaleString()} unique rows).`;
 
-  const handleExportActiveCsv = async () => {
+  const handleExportActiveCsv = async (exportAll = false) => {
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
+    const subset = exportAll ? null : filteredRowIndices;
     setExportLabel(`Exporting ${activeSheet.name}.csv…`);
     try {
-      const baseName = `${activeSheet.name}_${buildDateRangeSuffix()}`;
-      const res = await exportCombinedSheetCsv(activeSheet, baseName, globalFormats);
+      const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
+      const baseName = `${activeSheet.name}_${suffix}`;
+      const res = await exportCombinedSheetCsv(activeSheet, baseName, globalFormats, subset);
       onShowToast?.(
         formatExportToast(`${activeSheet.name}.csv`, res.exportedRows, res.duplicatesRemoved)
       );
@@ -550,13 +631,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
-  const handleExportActiveXlsx = async () => {
+  const handleExportActiveXlsx = async (exportAll = false) => {
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
+    const subset = exportAll ? null : filteredRowIndices;
     setExportLabel(`Exporting ${activeSheet.name}.xlsx…`);
     try {
-      const baseName = `${activeSheet.name}_${buildDateRangeSuffix()}`;
-      const res = await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats);
+      const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
+      const baseName = `${activeSheet.name}_${suffix}`;
+      const rowMap = subset ? { [activeSheet.normalizedKey]: subset } : undefined;
+      const res = await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats, rowMap);
       onShowToast?.(
         formatExportToast(`${activeSheet.name}.xlsx`, res.exportedRows, res.duplicatesRemoved)
       );
@@ -701,64 +785,62 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
       {/* SUB-TAB 1: FOLDER & DATE RANGE */}
       {subTab === 'files' && (
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Controls Card */}
-          <section
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (!isDragging) setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={handleDrop}
-            className={`rounded-xl border bg-white p-4 transition-colors ${
-              isDragging ? 'border-[#15803d] bg-[#ecfdf5]/40' : 'border-[#e2e8f0]'
-            }`}
-          >
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-              {/* Folder Path Picker */}
-              <div className="lg:col-span-5 min-w-0">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragging) setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={handleDrop}
+          className={`flex-1 overflow-y-auto p-5 space-y-3 transition-colors ${
+            isDragging ? 'bg-[#ecfdf5]/30' : ''
+          }`}
+        >
+          {/* Compact Single-Row Left-Aligned Controls Bar */}
+          <section className="w-full rounded-xl border border-[#e2e8f0] bg-white px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-start gap-2">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1 max-w-md">
                 <label
                   htmlFor="ts-folder-path"
-                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap shrink-0"
                 >
-                  Folder Path
+                  Folder
                 </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="ts-folder-path"
-                    type="text"
-                    value={folderPathLabel}
-                    onChange={(e) => setFolderPathLabel(e.target.value)}
-                    placeholder="H:\My Drive\Python\Telesales_Lead\Output_All_File\"
-                    className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                  />
-                  <button
-                    type="button"
-                    disabled={isProcessing}
-                    onClick={() => folderInputRef.current?.click()}
-                    className="h-9 px-3 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                    <span>Browse Folder</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isProcessing}
-                    onClick={() => filesInputRef.current?.click()}
-                    title="Select individual files instead of a folder"
-                    className="h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    <FileSpreadsheet className="h-3.5 w-3.5" />
-                    <span>Files</span>
-                  </button>
-                </div>
+                <input
+                  id="ts-folder-path"
+                  type="text"
+                  value={folderPathLabel}
+                  onChange={(e) => setFolderPathLabel(e.target.value)}
+                  placeholder="H:\My Drive\Python\Telesales_Lead\Output_All_File\"
+                  className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                />
               </div>
 
-              {/* Start Date */}
-              <div className="lg:col-span-2">
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => folderInputRef.current?.click()}
+                className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                <span>Browse Folder</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => filesInputRef.current?.click()}
+                title="Select individual files"
+                className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Files</span>
+              </button>
+
+              <div className="flex items-center gap-1.5 shrink-0">
                 <label
                   htmlFor="ts-start-date"
-                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
                 >
                   Start Date
                 </label>
@@ -767,15 +849,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   type="date"
                   value={startDate}
                   onChange={(e) => setStartDate(e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                  className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
                 />
               </div>
 
-              {/* End Date */}
-              <div className="lg:col-span-2">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <label
                   htmlFor="ts-end-date"
-                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
                 >
                   End Date
                 </label>
@@ -784,36 +865,33 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   type="date"
                   value={endDate}
                   onChange={(e) => setEndDate(e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                  className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
                 />
               </div>
 
-              {/* Process Button */}
-              <div className="lg:col-span-3 flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={isProcessing || inRangeFiles.length === 0}
-                  onClick={handleProcess}
-                  className="flex-1 h-9 px-4 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
-                >
-                  {isProcessing ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Processing…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3.5 w-3.5" />
-                      <span>Process ({inRangeFiles.length})</span>
-                    </>
-                  )}
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled={isProcessing || inRangeFiles.length === 0}
+                onClick={handleProcess}
+                className="h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+              >
+                {isProcessing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Processing…</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
+                  </>
+                )}
+              </button>
             </div>
 
             {/* Progress Bar */}
             {isProcessing && processProgress && (
-              <div className="mt-3 pt-3 border-t border-[#e2e8f0]">
+              <div className="mt-2.5 pt-2.5 border-t border-[#e2e8f0]">
                 <div className="flex items-center justify-between text-xs mb-1">
                   <span className="font-medium text-[#0f172a] truncate">
                     {processProgress.phase}
@@ -834,51 +912,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             )}
           </section>
 
-          {/* Filtered Matched Files Table (ONLY files strictly within Start Date–End Date) */}
-          {rawFiles.length === 0 ? (
-            <div className="rounded-xl border-2 border-dashed border-[#cbd5e1] bg-white px-6 py-12 text-center">
-              <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0]">
-                <Calendar className="h-5 w-5" />
-              </div>
-              <p className="text-sm font-semibold text-[#0f172a]">
-                Select the Output_All_File folder or drag files here
-              </p>
-              <p className="mt-1 text-xs text-[#64748b]">
-                Only files matching{' '}
-                <span className="font-mono">Telesales_Call_Details_DD-Month-YYYY</span> strictly
-                inside your Start–End Date range will be listed.
-              </p>
-              <div className="mt-4 flex items-center justify-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => folderInputRef.current?.click()}
-                  className="px-4 py-2 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>Browse Folder</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => filesInputRef.current?.click()}
-                  className="px-4 py-2 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5" />
-                  <span>Choose Files</span>
-                </button>
-              </div>
+          {/* Filtered Matched Files Table (ONLY files strictly within Start Date–End Date, full-width) */}
+          {rawFiles.length > 0 && inRangeFiles.length === 0 ? (
+            <div className="w-full rounded-xl border border-[#fde68a] bg-[#fffbeb] px-4 py-3 text-xs font-medium text-[#92400e]">
+              No files matching{' '}
+              <span className="font-mono">Telesales_Call_Details_&lt;DD-Month-YYYY&gt;</span> found
+              in {startDate || 'any'} to {endDate || 'any'}.
             </div>
-          ) : inRangeFiles.length === 0 ? (
-            <div className="rounded-xl border border-[#fde68a] bg-[#fffbeb] px-5 py-8 text-center">
-              <p className="text-sm font-semibold text-[#92400e]">
-                No matching files in {startDate || 'any'} to {endDate || 'any'}
-              </p>
-              <p className="mt-1 text-xs text-[#a16207]">
-                Adjust Start Date or End Date to include files matching{' '}
-                <span className="font-mono">Telesales_Call_Details_&lt;DD-Month-YYYY&gt;</span>.
-              </p>
-            </div>
-          ) : (
-            <div className="w-fit max-w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
+          ) : inRangeFiles.length > 0 ? (
+            <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               <div className="flex items-center justify-between gap-4 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
                 <span className="text-xs font-semibold text-[#0f172a]">
                   Matched Files ({inRangeFiles.length})
@@ -886,25 +928,30 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 <span className="text-[11px] font-mono tabular-nums text-[#15803d] font-semibold">
                   {startDate || 'any'} – {endDate || 'any'}
                   {combinedSheets.length > 0 &&
-                    ` · ${totalCombinedRows.toLocaleString()} combined rows`}
+                    ` · ${targetStatusSheet?.name ?? 'Customer Status Wise Details'}: ${targetStatusRowCount.toLocaleString()} rows`}
                 </span>
               </div>
-              <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
-                <table className="w-auto text-xs text-left border-collapse">
+              <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
+                <table className="w-full text-xs text-left border-collapse">
                   <thead className="sticky top-0 bg-[#f8fafc] border-b border-[#e2e8f0] text-[11px] font-semibold text-[#475569]">
                     <tr>
                       <th className="px-4 py-2 whitespace-nowrap">File Name</th>
                       <th className="px-4 py-2 whitespace-nowrap">Type</th>
-                      <th className="px-4 py-2 whitespace-nowrap text-right">Row Count</th>
+                      <th
+                        className="px-4 py-2 whitespace-nowrap text-right"
+                        title="Row count sourced strictly from Customer Status Wise Details"
+                      >
+                        Row Count
+                      </th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
-                      <th className="px-4 py-2 whitespace-nowrap min-w-[140px]">Process</th>
+                      <th className="px-4 py-2 whitespace-nowrap min-w-[160px]">Process</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
                     {inRangeFiles.map((f) => {
-                      const rc = fileRowCounts[f.id];
-                      const isCounting = Boolean(countingIds[f.id]);
                       const fp = fileProcessMap[f.id];
+                      const rc = fp?.status === 'done' && fp.rows !== undefined ? fp.rows : fileRowCounts[f.id];
+                      const isCounting = Boolean(countingIds[f.id]);
                       return (
                         <tr key={f.id} className="hover:bg-[#f0fdf4]/60">
                           <td className="px-4 py-2 font-medium text-[#0f172a] whitespace-nowrap">
@@ -942,7 +989,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                                 Failed
                               </span>
                             ) : fp.status === 'processing' ? (
-                              <div className="flex items-center gap-2 min-w-[116px]">
+                              <div className="flex items-center gap-2 min-w-[128px]">
                                 <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
                                   <div
                                     className="h-full bg-[#15803d] transition-all duration-150"
@@ -966,7 +1013,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 </table>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -996,6 +1043,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                         onClick={() => {
                           setSelectedSheetKey(s.normalizedKey);
                           setSearchQuery('');
+                          setColumnFilters({});
+                          setOpenFilterColIdx(null);
                           setPage(1);
                         }}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
@@ -1057,7 +1106,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                         setPage(1);
                       }}
                       placeholder={`Search ${activeSheet.name}…`}
-                      className="h-8 w-56 pl-8 pr-7 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                      className="h-8 w-52 pl-8 pr-7 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
                     />
                     {searchQuery && (
                       <button
@@ -1073,28 +1122,78 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       </button>
                     )}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowColumnFilters((v) => !v);
+                      setOpenFilterColIdx(null);
+                    }}
+                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                      showColumnFilters || activeColumnFilterCount > 0
+                        ? 'bg-[#ecfdf5] border-[#15803d] text-[#15803d]'
+                        : 'bg-white border-[#cbd5e1] text-[#334155] hover:bg-[#f1f5f9]'
+                    }`}
+                  >
+                    <Filter className="h-3.5 w-3.5" />
+                    <span>
+                      Filter{activeColumnFilterCount > 0 ? ` (${activeColumnFilterCount})` : ''}
+                    </span>
+                  </button>
+
+                  {(activeColumnFilterCount > 0 || searchQuery) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setColumnFilters({});
+                        setSearchQuery('');
+                        setOpenFilterColIdx(null);
+                        setPage(1);
+                      }}
+                      className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#475569] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Clear Filter</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={isExporting}
-                    onClick={handleExportActiveCsv}
-                    title="Automatically removes duplicate rows on export"
+                    disabled={isExporting || (hasAnyRowFilter && totalFilteredRows === 0)}
+                    onClick={() => void handleExportActiveCsv(false)}
+                    title={
+                      hasAnyRowFilter
+                        ? 'Export filtered rows as CSV (duplicates automatically removed)'
+                        : 'Automatically removes duplicate rows on export'
+                    }
                     className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     <Download className="h-3.5 w-3.5 text-[#15803d]" />
-                    <span>Export CSV</span>
+                    <span>
+                      {hasAnyRowFilter
+                        ? `Export Filtered CSV (${totalFilteredRows.toLocaleString()})`
+                        : 'Export CSV'}
+                    </span>
                   </button>
                   <button
                     type="button"
-                    disabled={isExporting}
-                    onClick={handleExportActiveXlsx}
-                    title="Automatically removes duplicate rows on export"
+                    disabled={isExporting || (hasAnyRowFilter && totalFilteredRows === 0)}
+                    onClick={() => void handleExportActiveXlsx(false)}
+                    title={
+                      hasAnyRowFilter
+                        ? 'Export filtered rows as Excel (.xlsx) with duplicates removed'
+                        : 'Automatically removes duplicate rows on export'
+                    }
                     className="h-8 px-3 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Export Excel (.xlsx)</span>
+                    <span>
+                      {hasAnyRowFilter
+                        ? `Export Filtered (.xlsx) (${totalFilteredRows.toLocaleString()})`
+                        : 'Export Excel (.xlsx)'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1247,13 +1346,58 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                               col.normalizedKey
                             );
                             const overridden = isGlobal || col.overrideFormat !== null;
+                            const selectedVals = columnFilters[idx] ?? [];
+                            const hasColFilter = selectedVals.length > 0;
+                            const isPopoverOpen = openFilterColIdx === idx;
+                            const qPop = filterPopoverSearch.trim().toLowerCase();
+                            const visibleUnique = isPopoverOpen
+                              ? activeColUniqueValues.filter(
+                                  (it) => !qPop || it.value.toLowerCase().includes(qPop)
+                                )
+                              : [];
+                            const selectedLower = new Set(
+                              selectedVals.map((s) => s.trim().toLowerCase())
+                            );
+                            const visibleSelectedCount = visibleUnique.filter((it) =>
+                              selectedLower.has(it.value.trim().toLowerCase())
+                            ).length;
+
                             return (
                               <th
                                 key={`${col.name}-${idx}`}
-                                className="px-3 py-1.5 border-r border-[#e2e8f0] whitespace-nowrap align-bottom"
+                                className={`relative px-3 py-1.5 border-r border-[#e2e8f0] whitespace-nowrap align-bottom ${
+                                  hasColFilter ? 'bg-[#ecfdf5]' : ''
+                                }`}
                               >
-                                <div className="text-[11px] font-semibold text-[#0f172a]">
-                                  {col.name}
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-[11px] font-semibold text-[#0f172a]">
+                                    {col.name}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Filter ${col.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (isPopoverOpen) {
+                                        setOpenFilterColIdx(null);
+                                      } else {
+                                        setOpenFilterColIdx(idx);
+                                        setFilterPopoverSearch('');
+                                      }
+                                    }}
+                                    className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 cursor-pointer transition-colors shrink-0 ${
+                                      hasColFilter || isPopoverOpen
+                                        ? 'bg-[#15803d] text-white'
+                                        : 'text-[#64748b] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
+                                    }`}
+                                  >
+                                    <Filter className="h-3 w-3" />
+                                    {selectedVals.length > 0 && (
+                                      <span className="text-[9.5px] font-bold leading-none">
+                                        {selectedVals.length}
+                                      </span>
+                                    )}
+                                  </button>
                                 </div>
                                 <div
                                   className={`mt-0.5 text-[9px] font-mono font-semibold uppercase ${
@@ -1263,10 +1407,213 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                                   {FORMAT_SHORT_LABEL[fmt]}
                                   {isGlobal ? ' (global)' : col.overrideFormat !== null ? ' *' : ''}
                                 </div>
+
+                                {isPopoverOpen && (
+                                  <div
+                                    ref={filterPopoverRef}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="absolute left-0 top-full mt-1 z-50 w-64 rounded-lg border border-[#cbd5e1] bg-white p-2 shadow-xl text-left font-normal text-[#0f172a]"
+                                  >
+                                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                                      <span className="text-[11px] font-semibold truncate">
+                                        {col.name} ({activeColUniqueValues.length.toLocaleString()})
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setOpenFilterColIdx(null)}
+                                        className="rounded p-0.5 text-[#64748b] hover:bg-[#f1f5f9] cursor-pointer"
+                                        aria-label="Close filter"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      value={filterPopoverSearch}
+                                      onChange={(e) => setFilterPopoverSearch(e.target.value)}
+                                      placeholder={`Search ${col.name}…`}
+                                      className="w-full rounded border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-2 py-1 text-[11px] focus:border-[#15803d] focus:outline-none mb-1.5"
+                                    />
+                                    <div className="flex items-center justify-between gap-1 mb-1 text-[10.5px]">
+                                      <button
+                                        type="button"
+                                        disabled={visibleUnique.length === 0}
+                                        onClick={() => {
+                                          const visibleVals = visibleUnique.map((it) => it.value);
+                                          const allSel =
+                                            visibleVals.length > 0 &&
+                                            visibleSelectedCount === visibleVals.length;
+                                          setColumnFilters((prev) => {
+                                            const next = { ...prev };
+                                            if (allSel) {
+                                              const visSet = new Set(
+                                                visibleVals.map((s) => s.toLowerCase())
+                                              );
+                                              const remain = selectedVals.filter(
+                                                (s) => !visSet.has(s.toLowerCase())
+                                              );
+                                              if (remain.length > 0) next[idx] = remain;
+                                              else delete next[idx];
+                                            } else {
+                                              const merged = new Map<string, string>();
+                                              for (const s of selectedVals) merged.set(s.toLowerCase(), s);
+                                              for (const s of visibleVals) merged.set(s.toLowerCase(), s);
+                                              next[idx] = Array.from(merged.values());
+                                            }
+                                            return next;
+                                          });
+                                          setPage(1);
+                                        }}
+                                        className="font-semibold text-[#15803d] hover:underline disabled:opacity-40 cursor-pointer"
+                                      >
+                                        {visibleUnique.length > 0 &&
+                                        visibleSelectedCount === visibleUnique.length
+                                          ? 'Unselect visible'
+                                          : `Select all (${visibleUnique.length})`}
+                                      </button>
+                                      {hasColFilter && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setColumnFilters((prev) => {
+                                              const next = { ...prev };
+                                              delete next[idx];
+                                              return next;
+                                            });
+                                            setPage(1);
+                                          }}
+                                          className="font-semibold text-[#dc2626] hover:underline cursor-pointer"
+                                        >
+                                          Clear
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="max-h-48 overflow-y-auto border border-[#e2e8f0] rounded divide-y divide-[#f1f5f9] mb-1.5">
+                                      {visibleUnique.length === 0 ? (
+                                        <div className="px-2 py-3 text-center text-[11px] text-[#94a3b8]">
+                                          No matching values
+                                        </div>
+                                      ) : (
+                                        visibleUnique.slice(0, 400).map((item) => {
+                                          const checked = selectedLower.has(
+                                            item.value.trim().toLowerCase()
+                                          );
+                                          return (
+                                            <label
+                                              key={item.value}
+                                              className={`flex items-center justify-between gap-2 px-2 py-1 text-[11px] cursor-pointer hover:bg-[#ecfdf5] ${
+                                                checked
+                                                  ? 'bg-[#dcfce7]/70 font-semibold text-[#14532d]'
+                                                  : 'text-[#334155]'
+                                              }`}
+                                            >
+                                              <span className="flex items-center gap-1.5 min-w-0">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={checked}
+                                                  onChange={() => {
+                                                    setColumnFilters((prev) => {
+                                                      const cur = prev[idx] ?? [];
+                                                      const lower = item.value.trim().toLowerCase();
+                                                      const exists = cur.some(
+                                                        (s) => s.trim().toLowerCase() === lower
+                                                      );
+                                                      const updated = exists
+                                                        ? cur.filter(
+                                                            (s) => s.trim().toLowerCase() !== lower
+                                                          )
+                                                        : [...cur, item.value];
+                                                      const next = { ...prev };
+                                                      if (updated.length > 0) next[idx] = updated;
+                                                      else delete next[idx];
+                                                      return next;
+                                                    });
+                                                    setPage(1);
+                                                  }}
+                                                  className="h-3 w-3 accent-[#15803d] shrink-0 cursor-pointer"
+                                                />
+                                                <span className="truncate" title={item.value}>
+                                                  {item.value}
+                                                </span>
+                                              </span>
+                                              <span className="font-mono text-[10px] tabular-nums text-[#64748b] shrink-0">
+                                                {item.count.toLocaleString()}
+                                              </span>
+                                            </label>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                    <div className="flex justify-end">
+                                      <button
+                                        type="button"
+                                        onClick={() => setOpenFilterColIdx(null)}
+                                        className="rounded bg-[#15803d] hover:bg-[#166534] px-2.5 py-0.5 text-[11px] font-semibold text-white cursor-pointer"
+                                      >
+                                        Done
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </th>
                             );
                           })}
                         </tr>
+                        {showColumnFilters && (
+                          <tr className="bg-[#f1f5f9] border-t border-[#e2e8f0]">
+                            <th className="px-2.5 py-1 text-[10px] font-medium text-[#64748b] border-r border-[#e2e8f0]">
+                              Filter
+                            </th>
+                            {activeSheet.columns.map((col, idx) => {
+                              const selectedVals = columnFilters[idx] ?? [];
+                              return (
+                                <th
+                                  key={`filter-row-${idx}`}
+                                  className="px-2 py-1 border-r border-[#e2e8f0] font-normal"
+                                >
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenFilterColIdx(idx);
+                                        setFilterPopoverSearch('');
+                                      }}
+                                      className={`w-full min-w-[84px] text-left rounded border px-1.5 py-0.5 text-[10.5px] truncate cursor-pointer ${
+                                        selectedVals.length > 0
+                                          ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d] font-semibold'
+                                          : 'border-[#cbd5e1] bg-white text-[#64748b] hover:border-[#15803d]'
+                                      }`}
+                                    >
+                                      {selectedVals.length === 0
+                                        ? `All ${col.name}…`
+                                        : selectedVals.length === 1
+                                          ? selectedVals[0]
+                                          : `${selectedVals.length} selected`}
+                                    </button>
+                                    {selectedVals.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setColumnFilters((prev) => {
+                                            const next = { ...prev };
+                                            delete next[idx];
+                                            return next;
+                                          });
+                                          setPage(1);
+                                        }}
+                                        className="rounded p-0.5 text-[#94a3b8] hover:text-[#0f172a] hover:bg-[#e2e8f0] cursor-pointer shrink-0"
+                                        aria-label={`Clear ${col.name} filter`}
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </th>
+                              );
+                            })}
+                          </tr>
+                        )}
                       </thead>
                       <tbody className="divide-y divide-[#f1f5f9]">
                         {pageRows.length === 0 ? (
@@ -1325,7 +1672,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                               totalFilteredRows
                             ).toLocaleString()} of ${totalFilteredRows.toLocaleString()}`}
                       </span>
-                      {searchQuery && (
+                      {(hasAnyRowFilter) && (
                         <span className="text-[11px] text-[#64748b]">
                           (filtered from {activeSheet.rows.length.toLocaleString()})
                         </span>

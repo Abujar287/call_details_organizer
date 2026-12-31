@@ -105,7 +105,8 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
 }) => {
   const [selectedLabels, setSelectedLabels] = useState<Set<string> | null>(null);
   const [selectedCounts, setSelectedCounts] = useState<Set<number> | null>(null);
-  const [openCol, setOpenCol] = useState<'label' | 'count' | null>(null);
+  const [selectedRatios, setSelectedRatios] = useState<Set<string> | null>(null);
+  const [openCol, setOpenCol] = useState<'label' | 'count' | 'ratio' | null>(null);
   const [filterSearch, setFilterSearch] = useState('');
   const [isExporting, setIsExporting] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -121,6 +122,11 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
     return () => document.removeEventListener('mousedown', onDown);
   }, [openCol]);
 
+  const totalSourceCount = useMemo(() => rows.reduce((acc, r) => acc + r.count, 0), [rows]);
+
+  const formatRatioPct = (count: number) =>
+    totalSourceCount > 0 ? `${((count / totalSourceCount) * 100).toFixed(2)}%` : '0.00%';
+
   const uniqueLabels = useMemo(
     () => Array.from(new Set(rows.map((r) => r.label))).sort((a, b) => a.localeCompare(b)),
     [rows]
@@ -129,17 +135,25 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
     () => Array.from(new Set(rows.map((r) => r.count))).sort((a, b) => b - a),
     [rows]
   );
+  const uniqueRatios = useMemo(
+    () =>
+      Array.from(new Set(rows.map((r) => formatRatioPct(r.count)))).sort(
+        (a, b) => parseFloat(b) - parseFloat(a)
+      ),
+    [rows, totalSourceCount]
+  );
 
   const filteredRows = useMemo(() => {
     return rows.filter((r) => {
       if (selectedLabels !== null && !selectedLabels.has(r.label)) return false;
       if (selectedCounts !== null && !selectedCounts.has(r.count)) return false;
+      if (selectedRatios !== null && !selectedRatios.has(formatRatioPct(r.count))) return false;
       return true;
     });
-  }, [rows, selectedLabels, selectedCounts]);
+  }, [rows, selectedLabels, selectedCounts, selectedRatios, totalSourceCount]);
 
-  const hasFilter = selectedLabels !== null || selectedCounts !== null;
-  const totalSourceCount = useMemo(() => rows.reduce((acc, r) => acc + r.count, 0), [rows]);
+  const hasFilter =
+    selectedLabels !== null || selectedCounts !== null || selectedRatios !== null;
   const totalFilteredCount = useMemo(
     () => filteredRows.reduce((acc, r) => acc + r.count, 0),
     [filteredRows]
@@ -160,6 +174,15 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
       if (next.has(val)) next.delete(val);
       else next.add(val);
       return next.size === uniqueCounts.length ? null : next;
+    });
+  };
+
+  const toggleRatio = (val: string) => {
+    setSelectedRatios((prev) => {
+      const next = new Set(prev ?? uniqueRatios);
+      if (next.has(val)) next.delete(val);
+      else next.add(val);
+      return next.size === uniqueRatios.length ? null : next;
     });
   };
 
@@ -221,10 +244,11 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
     }
   };
 
-  const renderFilterPopover = (col: 'label' | 'count') => {
+  const renderFilterPopover = (col: 'label' | 'count' | 'ratio') => {
     const q = filterSearch.trim().toLowerCase();
     const labelItems = uniqueLabels.filter((v) => !q || v.toLowerCase().includes(q));
     const countItems = uniqueCounts.filter((v) => !q || String(v).includes(q));
+    const ratioItems = uniqueRatios.filter((v) => !q || v.toLowerCase().includes(q));
     return (
       <div
         ref={popoverRef}
@@ -241,7 +265,13 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
         <div className="flex items-center justify-between gap-1 mb-1.5 text-[10.5px]">
           <button
             type="button"
-            onClick={() => (col === 'label' ? setSelectedLabels(null) : setSelectedCounts(null))}
+            onClick={() =>
+              col === 'label'
+                ? setSelectedLabels(null)
+                : col === 'count'
+                  ? setSelectedCounts(null)
+                  : setSelectedRatios(null)
+            }
             className="text-[#15803d] font-semibold hover:underline cursor-pointer"
           >
             Select All
@@ -249,7 +279,11 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
           <button
             type="button"
             onClick={() =>
-              col === 'label' ? setSelectedLabels(new Set()) : setSelectedCounts(new Set())
+              col === 'label'
+                ? setSelectedLabels(new Set())
+                : col === 'count'
+                  ? setSelectedCounts(new Set())
+                  : setSelectedRatios(new Set())
             }
             className="text-[#dc2626] font-semibold hover:underline cursor-pointer"
           >
@@ -277,23 +311,41 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
                   </label>
                 );
               })
-            : countItems.map((val) => {
-                const checked = selectedCounts === null || selectedCounts.has(val);
-                return (
-                  <label
-                    key={val}
-                    className="flex items-center gap-2 px-1 py-1 hover:bg-[#f8fafc] cursor-pointer text-[11px] font-numeric tabular-nums"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleCount(val)}
-                      className="h-3.5 w-3.5 accent-[#15803d] shrink-0"
-                    />
-                    <span>{val.toLocaleString()}</span>
-                  </label>
-                );
-              })}
+            : col === 'count'
+              ? countItems.map((val) => {
+                  const checked = selectedCounts === null || selectedCounts.has(val);
+                  return (
+                    <label
+                      key={val}
+                      className="flex items-center gap-2 px-1 py-1 hover:bg-[#f8fafc] cursor-pointer text-[11px] font-numeric tabular-nums"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCount(val)}
+                        className="h-3.5 w-3.5 accent-[#15803d] shrink-0"
+                      />
+                      <span>{val.toLocaleString()}</span>
+                    </label>
+                  );
+                })
+              : ratioItems.map((val) => {
+                  const checked = selectedRatios === null || selectedRatios.has(val);
+                  return (
+                    <label
+                      key={val}
+                      className="flex items-center gap-2 px-1 py-1 hover:bg-[#f8fafc] cursor-pointer text-[11px] font-numeric tabular-nums"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleRatio(val)}
+                        className="h-3.5 w-3.5 accent-[#15803d] shrink-0"
+                      />
+                      <span>{val}</span>
+                    </label>
+                  );
+                })}
         </div>
       </div>
     );
@@ -312,6 +364,7 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
               onClick={() => {
                 setSelectedLabels(null);
                 setSelectedCounts(null);
+                setSelectedRatios(null);
               }}
               className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#fecaca] bg-[#fef2f2] text-[10.5px] font-semibold text-[#dc2626] hover:bg-[#fee2e2] cursor-pointer"
               title="Clear table filters"
@@ -389,8 +442,26 @@ const BreakdownSummaryTable: React.FC<BreakdownSummaryTableProps> = ({
                   </div>
                   {openCol === 'count' && renderFilterPopover('count')}
                 </th>
-                <th className="w-24 border-b border-[#cbd5e1] px-3 py-2 text-center font-semibold whitespace-nowrap">
-                  Ratio
+                <th className="relative w-28 border-b border-[#cbd5e1] px-2.5 py-2 text-center font-semibold whitespace-nowrap">
+                  <div className="flex items-center justify-center gap-1.5">
+                    <span>Ratio</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterSearch('');
+                        setOpenCol((c) => (c === 'ratio' ? null : 'ratio'));
+                      }}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        selectedRatios !== null
+                          ? 'bg-[#15803d] text-white'
+                          : 'text-[#475569] hover:bg-[#cbd5e1]/70'
+                      }`}
+                      aria-label="Filter Ratio"
+                    >
+                      <Filter className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {openCol === 'ratio' && renderFilterPopover('ratio')}
                 </th>
               </tr>
             </thead>

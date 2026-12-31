@@ -4786,8 +4786,8 @@ export default function App() {
   return (
     <div className="h-screen w-full flex flex-col bg-[#f6f8fa] text-[#0f172a] overflow-hidden">
       {/* Edge-to-Edge Top Navigation (unmistakable active tab, no "SheetType" label, no Copy JSON) */}
-      <header className="w-full flex items-center justify-between gap-4 px-5 h-14 border-b border-[#e2e8f0] bg-white shrink-0">
-        <nav aria-label="Workspace pages" className="flex items-center gap-2">
+      <header className="w-full flex items-center gap-4 px-5 h-14 border-b border-[#e2e8f0] bg-white shrink-0">
+        <nav aria-label="Workspace pages" className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('organizer')}
@@ -4846,7 +4846,36 @@ export default function App() {
           </button>
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex-1 flex items-center justify-center min-w-0 px-2">
+          {(() => {
+            if (activeTab === 'tsCallCombine') return null;
+            const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
+            if (blockingCount <= 0) return null;
+            return (
+              <button
+                type="button"
+                role="alert"
+                aria-live="assertive"
+                onClick={() => {
+                  if (activeTab === 'combiner') {
+                    setOpenErrorsSignal((s) => s + 1);
+                  } else {
+                    setOrganizerSubTab('filePreview');
+                    setErrorsOnly(true);
+                    setPage(1);
+                  }
+                }}
+                title="Errors found — click to open Error Data tab"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#7f1d1d] hover:bg-[#991b1b] text-white px-3 py-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer shadow-sm animate-pulse transition-colors"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Error Found ({blockingCount.toLocaleString()})</span>
+              </button>
+            );
+          })()}
+        </div>
+
+        <div className="flex items-center justify-end shrink-0">
           {activeTab === 'tsCallCombine' ? (
             <button
               type="button"
@@ -4899,32 +4928,6 @@ export default function App() {
               <span>Reset</span>
             </button>
           )}
-          {(() => {
-            if (activeTab === 'tsCallCombine') return null;
-            const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
-            if (blockingCount <= 0) return null;
-            return (
-              <button
-                type="button"
-                role="alert"
-                aria-live="assertive"
-                onClick={() => {
-                  if (activeTab === 'combiner') {
-                    setOpenErrorsSignal((s) => s + 1);
-                  } else {
-                    setOrganizerSubTab('filePreview');
-                    setErrorsOnly(true);
-                    setPage(1);
-                  }
-                }}
-                title="Errors found — click to open Error Data tab"
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#7f1d1d] hover:bg-[#991b1b] text-white px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer shadow-sm animate-pulse transition-colors"
-              >
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>Error Found ({blockingCount.toLocaleString()})</span>
-              </button>
-            );
-          })()}
         </div>
       </header>
 

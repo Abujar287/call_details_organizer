@@ -2,6 +2,73 @@ export function normalizeHeaderKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+/** Returns true if a normalized header key represents the Wrap-Up / Disposition column. */
+export function isWrapupOrDispositionKey(key: string): boolean {
+  return (
+    key === 'wrapupdescription' ||
+    key === 'wrapupdesc' ||
+    key === 'wrapup' ||
+    key === 'disposition'
+  );
+}
+
+const STANDARD_SCHEMA_HEADER_ALIASES: Record<string, string> = {
+  universaldatetime: 'universaldatetime',
+  universaldateandtime: 'universaldatetime',
+  calldatetime: 'universaldatetime',
+  datetime: 'universaldatetime',
+  hour: 'hour',
+  callhour: 'hour',
+  date: 'date',
+  calldate: 'date',
+  msisdn: 'msisdn',
+  phonenumber: 'msisdn',
+  phone: 'msisdn',
+  mobile: 'msisdn',
+  mobileno: 'msisdn',
+  customernumber: 'msisdn',
+  customermsisdn: 'msisdn',
+  status: 'status',
+  callstatus: 'status',
+  campaignid: 'campaignid',
+  campaigncode: 'campaignid',
+  agentid: 'agentid',
+  agentcode: 'agentid',
+  agentname: 'agentname',
+  agent: 'agentname',
+  talktimeinsec: 'talktimeinsec',
+  talktimetosec: 'talktimeinsec',
+  talktimeinseconds: 'talktimeinsec',
+  talktimesec: 'talktimeinsec',
+  talktimeseconds: 'talktimeinsec',
+  talktimeinsecond: 'talktimeinsec',
+  wrapupdescription: 'disposition',
+  wrapupdesc: 'disposition',
+  wrapup: 'disposition',
+  disposition: 'disposition',
+  talktimemapping: 'talktimemapping',
+  timeperiod: 'timeperiod',
+  calltimeperiod: 'timeperiod',
+  talktimehis: 'talktimehis',
+  talktimehms: 'talktimehis',
+  talktimeinhms: 'talktimehis',
+  talktimeinhis: 'talktimehis',
+  talktime: 'talktimehis',
+  leadstatus: 'leadstatus',
+  leadstatusfinal: 'leadstatus',
+  lateststatus: 'leadstatus',
+  latestleadstatus: 'leadstatus',
+  final: 'final',
+  finalstatus: 'final',
+};
+
+/** Canonicalizes a raw column header into its 15-column Call Details schema key. */
+export function canonicalizeStandardSchemaKey(rawHeader: string): string {
+  const k = normalizeHeaderKey(rawHeader) || rawHeader.toLowerCase().trim();
+  if (isWrapupOrDispositionKey(k)) return 'disposition';
+  return STANDARD_SCHEMA_HEADER_ALIASES[k] ?? k;
+}
+
 function needsFormulaInjectionGuard(str: string): boolean {
   if (str.length === 0) return false;
   const ch = str.charCodeAt(0);

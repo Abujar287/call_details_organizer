@@ -72,6 +72,14 @@ export default defineConfig(({ command }) => {
                 name: 'date-only',
                 test: /src[\\/]utils[\\/]dateOnly\.ts$/,
               },
+              {
+                name: 'ts-call-details-combiner',
+                test: /src[\\/]utils[\\/]tsCallDetailsCombiner\.ts$/,
+              },
+              {
+                name: 'type-engine',
+                test: /src[\\/]utils[\\/]typeEngine\.ts$/,
+              },
             ],
           },
         },

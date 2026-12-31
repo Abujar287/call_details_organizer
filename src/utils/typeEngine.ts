@@ -13,9 +13,11 @@ import {
   WrapupMapping,
 } from '../types/schema';
 import {
+  canonicalizeStandardSchemaKey,
   formatBytes,
   formatDuration,
   getUniqueExportName,
+  isWrapupOrDispositionKey,
   normalizeHeaderKey,
 } from './formatters';
 import {
@@ -32,11 +34,13 @@ import {
   type ParsedDateParts,
 } from './dateOnly';
 export {
+  canonicalizeStandardSchemaKey,
   extractDateOnly,
   formatBytes,
   formatDuration,
   getUniqueExportName,
   isBlank,
+  isWrapupOrDispositionKey,
   normalizeHeaderKey,
   parseDatePartsSmart,
 };
@@ -2958,16 +2962,6 @@ export const STANDARD_ORGANIZED_SCHEMA: readonly StandardSchemaField[] = [
 
 const STANDARD_SCHEMA_KEYS = new Set(STANDARD_ORGANIZED_SCHEMA.map((f) => f.key));
 
-/** Returns true if a normalized header key represents the Wrap-Up / Disposition column. */
-export function isWrapupOrDispositionKey(key: string): boolean {
-  return (
-    key === 'wrapupdescription' ||
-    key === 'wrapupdesc' ||
-    key === 'wrapup' ||
-    key === 'disposition'
-  );
-}
-
 /**
  * Registers a header key inside a unifiedKeyMap, aliasing legacy Wrap-up Description
  * header keys to the canonical Disposition column index (and vice-versa).
@@ -3176,6 +3170,26 @@ function detectFieldSamplesLabel(
   return { matches: true, detectedLabel: 'int' };
 }
 
+const IGNORABLE_AUXILIARY_SCHEMA_KEYS = new Set([
+  'sourcefile',
+  'rowindex',
+  'globalindex',
+  'rowno',
+  'rownumber',
+  'serial',
+  'sl',
+  'slno',
+  'talktimetosec',
+  'talktimeinsec',
+  'talktimesec',
+  'talktimeseconds',
+  'talktimemapping',
+  'wrapupdescription',
+  'wrapupdesc',
+  'wrapup',
+  'leadstatusfinal',
+]);
+
 /**
  * Validates a file's headers and sample rows against the 15-column standard organized format.
  */
@@ -3190,11 +3204,13 @@ export function validateFileAgainstStandardSchema(
   const extraColumns: string[] = [];
 
   headers.forEach((h, index) => {
-    const k = normalizeHeaderKey(h);
-    if (!headerByKey.has(k)) {
+    const rawK = normalizeHeaderKey(h);
+    const k = canonicalizeStandardSchemaKey(h);
+    const existing = headerByKey.get(k);
+    if (!existing || rawK === k) {
       headerByKey.set(k, { header: h, index });
     }
-    if (!expectedKeySet.has(k)) {
+    if (!expectedKeySet.has(k) && !IGNORABLE_AUXILIARY_SCHEMA_KEYS.has(rawK)) {
       extraColumns.push(h);
     }
   });

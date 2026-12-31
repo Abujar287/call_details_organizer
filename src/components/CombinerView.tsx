@@ -106,17 +106,25 @@ import {
   extractDateOnly,
 } from '../utils/dateOnly';
 import {
+  canonicalizeStandardSchemaKey,
   formatBytes,
   formatDuration,
   formatProgressPct,
-  normalizeHeaderKey,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
-import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
-import {
-  CustomerMappingLifetimeTalkCells,
-  CustomerMappingRequiredCells,
-} from './CustomerMappingRequiredCells';
+const CustomerPeriodRangeBar = lazy(() =>
+  import('./CustomerPeriodRangeBar').then((m) => ({ default: m.CustomerPeriodRangeBar }))
+);
+const CustomerMappingLifetimeTalkCells = lazy(() =>
+  import('./CustomerMappingRequiredCells').then((m) => ({
+    default: m.CustomerMappingLifetimeTalkCells,
+  }))
+);
+const CustomerMappingRequiredCells = lazy(() =>
+  import('./CustomerMappingRequiredCells').then((m) => ({
+    default: m.CustomerMappingRequiredCells,
+  }))
+);
 
 export interface CombineProgressState {
   phase: string;
@@ -1410,12 +1418,12 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const baseKeys = useMemo(() => {
     const firstWithHeaders = files.find((f) => f.headers && f.headers.length > 0);
     if (!firstWithHeaders?.headers) return null;
-    return new Set(firstWithHeaders.headers.map((h) => normalizeHeaderKey(h) || h.toLowerCase()));
+    return new Set(firstWithHeaders.headers.map((h) => canonicalizeStandardSchemaKey(h)));
   }, [files]);
 
   const getSchemaStatus = (item: CombinerFileItem): { ok: boolean; label: string } => {
     if (!item.headers || !baseKeys) return { ok: true, label: '—' };
-    const keys = new Set(item.headers.map((h) => normalizeHeaderKey(h) || h.toLowerCase()));
+    const keys = new Set(item.headers.map((h) => canonicalizeStandardSchemaKey(h)));
     let missing = 0;
     let extra = 0;
     baseKeys.forEach((k) => {
@@ -3744,16 +3752,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
             {/* Period & Date-Range Selector Bar (adds 6 Required columns right after Final_Lead_Mapping) */}
             {files.length > 0 && (
-              <CustomerPeriodRangeBar
-                periodMode={periodMode}
-                dateRangeStart={dateRangeStart}
-                dateRangeEnd={dateRangeEnd}
-                anchorMinDate={customerMappingStats?.recentRangeMinDate ?? overallDateRange.minYmd}
-                anchorMaxDate={customerMappingStats?.recentRangeMaxDate ?? overallDateRange.maxYmd}
-                recentRangeLabel={recentRangeLabel}
-                onChangePeriod={onChangeDateRange}
-                onResetPage={() => setCmPage(1)}
-              />
+              <Suspense fallback={null}>
+                <CustomerPeriodRangeBar
+                  periodMode={periodMode}
+                  dateRangeStart={dateRangeStart}
+                  dateRangeEnd={dateRangeEnd}
+                  anchorMinDate={customerMappingStats?.recentRangeMinDate ?? overallDateRange.minYmd}
+                  anchorMaxDate={customerMappingStats?.recentRangeMaxDate ?? overallDateRange.maxYmd}
+                  recentRangeLabel={recentRangeLabel}
+                  onChangePeriod={onChangeDateRange}
+                  onResetPage={() => setCmPage(1)}
+                />
+              </Suspense>
             )}
 
             {isBuildingCustomerMapping && customerMappingProgress && (
@@ -3813,6 +3823,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   {cmDebouncedSearch ? 'No matching customers found.' : 'No MSISDN rows found in uploaded files.'}
                 </div>
               ) : (
+                <Suspense fallback={CombinerPanelFallback}>
                 <table className="w-max min-w-full border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                     <tr>
@@ -4058,6 +4069,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     })}
                   </tbody>
                 </table>
+                </Suspense>
               )}
             </div>
           </div>

@@ -785,15 +785,15 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                     {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={onReset}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] cursor-pointer whitespace-nowrap"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset
-                </button>
               </div>
+              <button
+                type="button"
+                onClick={onReset}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] cursor-pointer whitespace-nowrap ml-auto shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset
+              </button>
             </div>
 
             <PendingSelectionSection stagedFiles={stagedFiles} />
