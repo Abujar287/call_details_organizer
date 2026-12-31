@@ -3171,7 +3171,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           if (
                             isPopoverOpen &&
                             subTab === 'combinedPreview' &&
-                            (!workerEntry || workerEntry.values.length === 0)
+                            !isLoadingUnique &&
+                            workerEntry &&
+                            workerEntry.values.length === 0
                           ) {
                             for (const r of activePreviewData.rows) {
                               const rawCell = (r.cells[colIdx]?.display ?? '').trim();
@@ -3182,14 +3184,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           const sourceUniqueList: Array<{ value: string; count: number }> =
                             workerEntry && workerEntry.values.length > 0
                               ? workerEntry.values
-                              : Array.from(fallbackPageCounts.entries())
-                                  .map(([value, count]) => ({ value, count }))
-                                  .sort((a, b) =>
-                                    a.value.localeCompare(b.value, undefined, {
-                                      numeric: true,
-                                      sensitivity: 'base',
-                                    })
-                                  );
+                              : isLoadingUnique
+                                ? []
+                                : Array.from(fallbackPageCounts.entries())
+                                    .map(([value, count]) => ({ value, count }))
+                                    .sort((a, b) =>
+                                      a.value.localeCompare(b.value, undefined, {
+                                        numeric: true,
+                                        sensitivity: 'base',
+                                      })
+                                    );
                           const popQuery = filterPopoverSearch.trim().toLowerCase();
                           const filteredUniqueList = popQuery
                             ? sourceUniqueList.filter((item) =>

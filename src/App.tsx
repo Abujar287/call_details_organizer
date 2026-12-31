@@ -4,7 +4,7 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
+import { AlertTriangle, CalendarRange, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
 import type {
   CombineAllProgressState,
   CombineProgressState,
@@ -99,6 +99,11 @@ const LeadStatusMappingModal = lazy(() =>
 const ErrorRowsPreviewModal = lazy(() =>
   import('./components/ErrorRowsPreviewModal').then((m) => ({ default: m.ErrorRowsPreviewModal }))
 );
+const TsCallDetailsCombineView = lazy(() =>
+  import('./components/TsCallDetailsCombineView').then((m) => ({
+    default: m.TsCallDetailsCombineView,
+  }))
+);
 
 let saveFileModulePromise: Promise<typeof import('./utils/saveFile')> | null = null;
 function triggerDownloadLazy(blob: Blob, fileName: string) {
@@ -185,6 +190,7 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('organizer');
+  const [tsCombineResetSignal, setTsCombineResetSignal] = useState(0);
   const [organizerSubTab, setOrganizerSubTab] = useState<OrganizerSubTab>('filesFolders');
   const [lastOrganizerExport, setLastOrganizerExport] =
     useState<OrganizerExportBannerInfo | null>(null);
@@ -4816,10 +4822,39 @@ export default function App() {
             <Layers className="h-4 w-4" />
             <span>Combined and Organized File</span>
           </button>
+
+          <button
+            type="button"
+            onPointerEnter={() => {
+              void import('./components/TsCallDetailsCombineView');
+            }}
+            onFocus={() => {
+              void import('./components/TsCallDetailsCombineView');
+            }}
+            onClick={() => setActiveTab('tsCallCombine')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'tsCallCombine'
+                ? 'bg-[#15803d] text-white shadow-sm'
+                : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
+            }`}
+          >
+            <CalendarRange className="h-4 w-4" />
+            <span>TS Call Details Combine</span>
+          </button>
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
-          {activeTab === 'organizer' ? (
+          {activeTab === 'tsCallCombine' ? (
+            <button
+              type="button"
+              onClick={() => setTsCombineResetSignal((s) => s + 1)}
+              title="Reset TS Call Details Combine tab"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset</span>
+            </button>
+          ) : activeTab === 'organizer' ? (
             <button
               type="button"
               disabled={!meta && !isParsing && !parseError}
@@ -4862,6 +4897,7 @@ export default function App() {
             </button>
           )}
           {(() => {
+            if (activeTab === 'tsCallCombine') return null;
             const blockingCount = activeTab === 'combiner' ? totalErrors : singleErrorRowCount;
             if (blockingCount <= 0) return null;
             return (
@@ -4977,7 +5013,20 @@ export default function App() {
         );
       })()}
 
-      {activeTab === 'combiner' ? (
+      {activeTab === 'tsCallCombine' ? (
+        <Suspense
+          fallback={
+            <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
+              Loading…
+            </div>
+          }
+        >
+          <TsCallDetailsCombineView
+            resetSignal={tsCombineResetSignal}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      ) : activeTab === 'combiner' ? (
         <Suspense
           fallback={
             <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">

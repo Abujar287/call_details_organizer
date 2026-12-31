@@ -6024,7 +6024,8 @@ async function getCombinerPreviewPage(params: {
       map = new Map<number, number>();
       perFileOffsets.set(fIdx, map);
     }
-    map.set(plan.offsets[g], g);
+    const isCsvFile = metas[fIdx].ext === 'csv';
+    map.set(isCsvFile ? plan.offsets[g] : plan.rowIndices[g], g);
   }
 
   const decoder = new TextDecoder('utf-8');
@@ -12550,11 +12551,12 @@ async function getCombinerColumnUniqueValues(params: {
       map = new Map<number, number>();
       perFileOffsets.set(fIdx, map);
     }
-    map.set(plan.offsets[g], g);
+    const isCsvFile = metas[fIdx].ext === 'csv';
+    map.set(isCsvFile ? plan.offsets[g] : plan.rowIndices[g], g);
   }
 
   const counts = new Map<string, number>();
-  const MAX_TRACKED_KEYS = 5000;
+  const MAX_TRACKED_KEYS = 100_000;
   let overflowed = false;
   const decoder = new TextDecoder('utf-8');
   const outDisplay = new Array<string>(totalColCount);
@@ -12631,7 +12633,8 @@ async function getCombinerColumnUniqueValues(params: {
           }
           if (hasContent) {
             const curPhys = physRowIdx++;
-            if (surviveMap.has(byteOffset + pos)) {
+            const gMatch = surviveMap.get(byteOffset + pos);
+            if (gMatch !== undefined) {
               const lineText = decoder.decode(bytes.subarray(pos, trimEnd));
               splitCsvLineRangeInto(lineText, 0, lineText.length, meta.delimiter, fileColCount, srcScratch);
               for (let k = 0; k < totalColCount; k++) aligned[k] = '';
@@ -12639,7 +12642,8 @@ async function getCombinerColumnUniqueValues(params: {
                 const t = fileColToUnified[c];
                 if (t >= 0) aligned[t] = srcScratch[c] ?? '';
               }
-              const ov = hasOverrides ? overrides![`${meta.id}:${curPhys}`] : undefined;
+              const ovKeyIdx = plan.rowIndices[gMatch] ?? curPhys;
+              const ov = hasOverrides ? overrides![`${meta.id}:${ovKeyIdx}`] : undefined;
               const raw = ov ? applyRowOverride(aligned, ov) : aligned;
               if (applyRules) {
                 evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap, autoFix, ov);

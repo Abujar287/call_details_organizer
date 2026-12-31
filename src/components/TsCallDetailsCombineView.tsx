@@ -1,0 +1,1355 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+  Download,
+  FileSpreadsheet,
+  FolderOpen,
+  Globe,
+  Layers,
+  Loader2,
+  Play,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import { formatBytes } from '../utils/formatters';
+import {
+  countFileDataRows,
+  DEFAULT_GLOBAL_COLUMN_FORMATS,
+  discoverTsCallDetailsFiles,
+  exportCombinedSheetCsv,
+  exportCombinedSheetsXlsx,
+  formatCellForDisplay,
+  getEffectiveColumnFormat,
+  loadGlobalColumnFormats,
+  pickDefaultCombinedSheet,
+  processAndCombineTsWorkbooks,
+  resetGlobalColumnFormats,
+  saveGlobalColumnFormats,
+  type CombinedSheetData,
+  type TsColumnFormat,
+  type TsProcessProgress,
+} from '../utils/tsCallDetailsCombiner';
+
+interface TsCallDetailsCombineViewProps {
+  resetSignal?: number;
+  onShowToast?: (message: string) => void;
+}
+
+type TsSubTab = 'files' | 'combine';
+
+const FORMAT_OPTIONS: { value: TsColumnFormat; label: string }[] = [
+  { value: 'str', label: 'str (text)' },
+  { value: 'int', label: 'int (integer)' },
+  { value: 'number', label: 'number (decimal)' },
+  { value: 'date', label: 'date (YYYY-MM-DD)' },
+  { value: 'datetime64', label: 'datetime64' },
+  { value: 'duration', label: 'duration (HH:MM:SS)' },
+  { value: 'currency', label: 'currency' },
+  { value: 'boolean', label: 'boolean' },
+];
+
+const FORMAT_SHORT_LABEL: Record<TsColumnFormat, string> = {
+  str: 'str',
+  int: 'int',
+  number: 'number',
+  date: 'date',
+  datetime64: 'datetime64',
+  duration: 'duration',
+  currency: 'currency',
+  boolean: 'boolean',
+};
+
+const FORMAT_BADGE_CLASS: Record<TsColumnFormat, string> = {
+  str: 'bg-[#f1f5f9] text-[#334155] border-[#cbd5e1]',
+  int: 'bg-[#eff6ff] text-[#1d4ed8] border-[#bfdbfe]',
+  number: 'bg-[#e0f2fe] text-[#0369a1] border-[#bae6fd]',
+  date: 'bg-[#fef3c7] text-[#92400e] border-[#fde68a]',
+  datetime64: 'bg-[#ffedd5] text-[#9a3412] border-[#fed7aa]',
+  duration: 'bg-[#fce7f3] text-[#9d174d] border-[#fbcfe8]',
+  currency: 'bg-[#ecfdf5] text-[#15803d] border-[#bbf7d0]',
+  boolean: 'bg-[#f3e8ff] text-[#6b21a8] border-[#e9d5ff]',
+};
+
+const PAGE_SIZE_OPTIONS = [50, 100, 200] as const;
+
+export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> = ({
+  resetSignal = 0,
+  onShowToast,
+}) => {
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [subTab, setSubTab] = useState<TsSubTab>('files');
+  const [folderPathLabel, setFolderPathLabel] = useState('');
+  const [startDate, setStartDate] = useState('2026-12-01');
+  const [endDate, setEndDate] = useState('2026-12-31');
+  const [rawFiles, setRawFiles] = useState<File[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const [fileRowCounts, setFileRowCounts] = useState<Record<string, number>>({});
+  const [countingIds, setCountingIds] = useState<Record<string, boolean>>({});
+  const countingActiveRef = useRef<Set<string>>(new Set());
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processProgress, setProcessProgress] = useState<TsProcessProgress | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const [globalFormats, setGlobalFormats] = useState<Record<string, TsColumnFormat>>(() =>
+    loadGlobalColumnFormats()
+  );
+  const [applyGlobally, setApplyGlobally] = useState(true);
+
+  const [combinedSheets, setCombinedSheets] = useState<CombinedSheetData[]>([]);
+  const [processedFileCount, setProcessedFileCount] = useState(0);
+  const [selectedSheetKey, setSelectedSheetKey] = useState('');
+  const [showFormatPanel, setShowFormatPanel] = useState(true);
+  const [columnSearch, setColumnSearch] = useState('');
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(200);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportLabel, setExportLabel] = useState<string | null>(null);
+
+  // Reset triggered from header Reset button
+  const prevResetRef = useRef(resetSignal);
+  useEffect(() => {
+    if (resetSignal !== prevResetRef.current) {
+      prevResetRef.current = resetSignal;
+      setSubTab('files');
+      setFolderPathLabel('');
+      setRawFiles([]);
+      setFileRowCounts({});
+      setCountingIds({});
+      countingActiveRef.current.clear();
+      setCombinedSheets([]);
+      setProcessedFileCount(0);
+      setSelectedSheetKey('');
+      setError(null);
+      setProcessProgress(null);
+      setSearchQuery('');
+      setColumnSearch('');
+      setPage(1);
+    }
+  }, [resetSignal]);
+
+  const discoveredFiles = useMemo(
+    () => discoverTsCallDetailsFiles(rawFiles, startDate, endDate),
+    [rawFiles, startDate, endDate]
+  );
+
+  // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
+  const inRangeFiles = useMemo(
+    () => discoveredFiles.filter((f) => f.inRange),
+    [discoveredFiles]
+  );
+
+  // Lazily count rows for matched in-range files so Row Count column fills accurately
+  useEffect(() => {
+    if (inRangeFiles.length === 0) return;
+    let cancelled = false;
+    const pending = inRangeFiles.filter(
+      (f) => fileRowCounts[f.id] === undefined && !countingActiveRef.current.has(f.id)
+    );
+    if (pending.length === 0) return;
+
+    for (const f of pending) countingActiveRef.current.add(f.id);
+    setCountingIds((prev) => {
+      const next = { ...prev };
+      for (const f of pending) next[f.id] = true;
+      return next;
+    });
+
+    (async () => {
+      for (const f of pending) {
+        if (cancelled) break;
+        try {
+          const count = await countFileDataRows(f);
+          if (!cancelled) {
+            setFileRowCounts((prev) => ({ ...prev, [f.id]: count }));
+          }
+        } catch {
+          if (!cancelled) {
+            setFileRowCounts((prev) => ({ ...prev, [f.id]: -1 }));
+          }
+        } finally {
+          countingActiveRef.current.delete(f.id);
+          if (!cancelled) {
+            setCountingIds((prev) => {
+              const next = { ...prev };
+              delete next[f.id];
+              return next;
+            });
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [inRangeFiles, fileRowCounts]);
+
+  const totalCombinedRows = useMemo(
+    () => combinedSheets.reduce((sum, s) => sum + s.rows.length, 0),
+    [combinedSheets]
+  );
+
+  const activeSheet = useMemo(
+    () =>
+      combinedSheets.find((s) => s.normalizedKey === selectedSheetKey) ??
+      combinedSheets[0] ??
+      null,
+    [combinedSheets, selectedSheetKey]
+  );
+
+  const effectiveFormats = useMemo(
+    () =>
+      activeSheet
+        ? activeSheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats))
+        : [],
+    [activeSheet, globalFormats]
+  );
+
+  const activeOverrideCount = useMemo(() => {
+    if (!activeSheet) return 0;
+    return activeSheet.columns.filter(
+      (c) =>
+        c.overrideFormat !== null ||
+        Object.prototype.hasOwnProperty.call(globalFormats, c.normalizedKey)
+    ).length;
+  }, [activeSheet, globalFormats]);
+
+  const filteredRowIndices = useMemo(() => {
+    if (!activeSheet) return [];
+    const q = searchQuery.trim().toLowerCase();
+    const total = activeSheet.rows.length;
+    if (!q) return null;
+    const hits: number[] = [];
+    const colCount = activeSheet.headers.length;
+    for (let r = 0; r < total; r++) {
+      const row = activeSheet.rows[r];
+      for (let c = 0; c < colCount; c++) {
+        const val = row[c];
+        if (val && val.toLowerCase().includes(q)) {
+          hits.push(r);
+          break;
+        }
+      }
+    }
+    return hits;
+  }, [activeSheet, searchQuery]);
+
+  const totalFilteredRows = activeSheet
+    ? filteredRowIndices === null
+      ? activeSheet.rows.length
+      : filteredRowIndices.length
+    : 0;
+
+  const totalPages = Math.max(1, Math.ceil(totalFilteredRows / pageSize));
+  const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    if (page !== safePage) setPage(safePage);
+  }, [page, safePage]);
+
+  const pageRows = useMemo(() => {
+    if (!activeSheet) return [];
+    const start = (safePage - 1) * pageSize;
+    const end = Math.min(start + pageSize, totalFilteredRows);
+    const out: { rowNum: number; cells: string[] }[] = [];
+    for (let i = start; i < end; i++) {
+      const idx = filteredRowIndices === null ? i : filteredRowIndices[i];
+      out.push({ rowNum: idx + 1, cells: activeSheet.rows[idx] });
+    }
+    return out;
+  }, [activeSheet, filteredRowIndices, safePage, pageSize, totalFilteredRows]);
+
+  const filteredColumnEntries = useMemo(() => {
+    if (!activeSheet) return [];
+    const q = columnSearch.trim().toLowerCase();
+    return activeSheet.columns
+      .map((col, idx) => ({ col, idx }))
+      .filter(({ col }) => !q || col.name.toLowerCase().includes(q));
+  }, [activeSheet, columnSearch]);
+
+  const handleFilesAdded = (fileList: FileList | File[], isFolder: boolean) => {
+    const arr = Array.from(fileList).filter((f) => !f.name.startsWith('~$'));
+    if (arr.length === 0) return;
+    setError(null);
+    setRawFiles(arr);
+    setFileRowCounts({});
+    setCountingIds({});
+    countingActiveRef.current.clear();
+
+    if (isFolder) {
+      const firstRel = (arr[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : '';
+      if (rootName) setFolderPathLabel(rootName);
+    } else if (!folderPathLabel) {
+      setFolderPathLabel(`${arr.length} file${arr.length === 1 ? '' : 's'} selected`);
+    }
+
+    const preview = discoverTsCallDetailsFiles(arr, startDate, endDate);
+    const matched = preview.filter((f) => f.matchedPattern && f.parsedDate);
+    const inRange = preview.filter((f) => f.inRange);
+    if (matched.length > 0 && inRange.length === 0) {
+      const dates = matched.map((f) => f.parsedDate!).sort();
+      setStartDate(dates[0]);
+      setEndDate(dates[dates.length - 1]);
+      onShowToast?.(
+        `Adjusted date range to ${dates[0]} – ${dates[dates.length - 1]} to match ${matched.length} file(s).`
+      );
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (e.dataTransfer.files?.length) {
+      handleFilesAdded(e.dataTransfer.files, false);
+    }
+  };
+
+  const handleProcess = async () => {
+    setError(null);
+    if (rawFiles.length === 0) {
+      setError('Please select a folder or files first.');
+      return;
+    }
+    if (startDate && endDate && startDate > endDate) {
+      setError('Start Date must be on or before End Date.');
+      return;
+    }
+    if (inRangeFiles.length === 0) {
+      setError(
+        'No files matching Telesales_Call_Details_<DD-Month-YYYY> fall within the selected Start Date–End Date range.'
+      );
+      return;
+    }
+
+    setIsProcessing(true);
+    setProcessProgress({
+      phase: 'Starting…',
+      fileIndex: 0,
+      totalFiles: inRangeFiles.length,
+      fileName: '',
+      percent: 0,
+      rowsLoaded: 0,
+    });
+
+    try {
+      const { sheets, fileRowCounts: exactCounts } = await processAndCombineTsWorkbooks(
+        inRangeFiles,
+        globalFormats,
+        setProcessProgress
+      );
+      if (sheets.length === 0) {
+        setError('Matched files did not contain any readable sheets with data.');
+        return;
+      }
+      setFileRowCounts((prev) => ({ ...prev, ...exactCounts }));
+      setCombinedSheets(sheets);
+      setProcessedFileCount(inRangeFiles.length);
+      setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
+      setSearchQuery('');
+      setColumnSearch('');
+      setPage(1);
+      setSubTab('combine');
+      onShowToast?.(`Combined ${sheets.length} sheet(s) from ${inRangeFiles.length} file(s).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to process selected files.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleSetColumnFormat = (colIdx: number, next: TsColumnFormat | null) => {
+    if (!activeSheet) return;
+    const col = activeSheet.columns[colIdx];
+    if (!col) return;
+
+    if (applyGlobally) {
+      setGlobalFormats((prev) => {
+        const updated = { ...prev };
+        if (next === null) {
+          if (Object.prototype.hasOwnProperty.call(DEFAULT_GLOBAL_COLUMN_FORMATS, col.normalizedKey)) {
+            updated[col.normalizedKey] = DEFAULT_GLOBAL_COLUMN_FORMATS[col.normalizedKey];
+          } else {
+            delete updated[col.normalizedKey];
+          }
+        } else {
+          updated[col.normalizedKey] = next;
+        }
+        saveGlobalColumnFormats(updated);
+        return updated;
+      });
+      // Clear local sheet-only override for this normalized column key so global value governs consistently
+      setCombinedSheets((prev) =>
+        prev.map((s) => ({
+          ...s,
+          columns: s.columns.map((c) =>
+            c.normalizedKey === col.normalizedKey ? { ...c, overrideFormat: null } : c
+          ),
+        }))
+      );
+    } else {
+      setCombinedSheets((prev) =>
+        prev.map((s) => {
+          if (s.normalizedKey !== activeSheet.normalizedKey) return s;
+          return {
+            ...s,
+            columns: s.columns.map((c, i) =>
+              i === colIdx ? { ...c, overrideFormat: next } : c
+            ),
+          };
+        })
+      );
+    }
+  };
+
+  const handleToggleColumnGlobal = (colIdx: number) => {
+    if (!activeSheet) return;
+    const col = activeSheet.columns[colIdx];
+    if (!col) return;
+    const isCurrentlyGlobal = Object.prototype.hasOwnProperty.call(globalFormats, col.normalizedKey);
+    const currentFmt = getEffectiveColumnFormat(col, globalFormats);
+
+    if (isCurrentlyGlobal) {
+      // Remove from global and keep current format as local sheet override if different from inferred
+      setGlobalFormats((prev) => {
+        const updated = { ...prev };
+        delete updated[col.normalizedKey];
+        saveGlobalColumnFormats(updated);
+        return updated;
+      });
+      setCombinedSheets((prev) =>
+        prev.map((s) =>
+          s.normalizedKey !== activeSheet.normalizedKey
+            ? s
+            : {
+                ...s,
+                columns: s.columns.map((c, i) =>
+                  i === colIdx ? { ...c, overrideFormat: currentFmt } : c
+                ),
+              }
+        )
+      );
+    } else {
+      // Promote to global override across all sheets + localStorage
+      setGlobalFormats((prev) => {
+        const updated = { ...prev, [col.normalizedKey]: currentFmt };
+        saveGlobalColumnFormats(updated);
+        return updated;
+      });
+      setCombinedSheets((prev) =>
+        prev.map((s) => ({
+          ...s,
+          columns: s.columns.map((c) =>
+            c.normalizedKey === col.normalizedKey ? { ...c, overrideFormat: null } : c
+          ),
+        }))
+      );
+    }
+  };
+
+  const handleSetAllColumnsStr = () => {
+    if (!activeSheet) return;
+    if (applyGlobally) {
+      setGlobalFormats((prev) => {
+        const updated = { ...prev };
+        for (const c of activeSheet.columns) {
+          updated[c.normalizedKey] = 'str';
+        }
+        saveGlobalColumnFormats(updated);
+        return updated;
+      });
+      setCombinedSheets((prev) =>
+        prev.map((s) => ({
+          ...s,
+          columns: s.columns.map((c) => {
+            const existsInActive = activeSheet.columns.some(
+              (ac) => ac.normalizedKey === c.normalizedKey
+            );
+            return existsInActive ? { ...c, overrideFormat: null } : c;
+          }),
+        }))
+      );
+    } else {
+      setCombinedSheets((prev) =>
+        prev.map((s) =>
+          s.normalizedKey !== activeSheet.normalizedKey
+            ? s
+            : {
+                ...s,
+                columns: s.columns.map((c) => ({ ...c, overrideFormat: 'str' })),
+              }
+        )
+      );
+    }
+  };
+
+  const handleResetToDefaultGlobals = () => {
+    const fresh = resetGlobalColumnFormats();
+    setGlobalFormats(fresh);
+    setCombinedSheets((prev) =>
+      prev.map((s) => ({
+        ...s,
+        columns: s.columns.map((c) => ({ ...c, overrideFormat: null })),
+      }))
+    );
+    onShowToast?.('Restored default global column format overrides.');
+  };
+
+  const buildDateRangeSuffix = () => {
+    if (startDate && endDate) return `${startDate}_to_${endDate}`;
+    return startDate || endDate || 'combined';
+  };
+
+  const formatExportToast = (label: string, exportedRows: number, duplicatesRemoved: number) =>
+    duplicatesRemoved > 0
+      ? `Exported ${label} (${exportedRows.toLocaleString()} unique rows; ${duplicatesRemoved.toLocaleString()} duplicates removed).`
+      : `Exported ${label} (${exportedRows.toLocaleString()} unique rows).`;
+
+  const handleExportActiveCsv = async () => {
+    if (!activeSheet || isExporting) return;
+    setIsExporting(true);
+    setExportLabel(`Exporting ${activeSheet.name}.csv…`);
+    try {
+      const baseName = `${activeSheet.name}_${buildDateRangeSuffix()}`;
+      const res = await exportCombinedSheetCsv(activeSheet, baseName, globalFormats);
+      onShowToast?.(
+        formatExportToast(`${activeSheet.name}.csv`, res.exportedRows, res.duplicatesRemoved)
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export CSV.');
+    } finally {
+      setIsExporting(false);
+      setExportLabel(null);
+    }
+  };
+
+  const handleExportActiveXlsx = async () => {
+    if (!activeSheet || isExporting) return;
+    setIsExporting(true);
+    setExportLabel(`Exporting ${activeSheet.name}.xlsx…`);
+    try {
+      const baseName = `${activeSheet.name}_${buildDateRangeSuffix()}`;
+      const res = await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats);
+      onShowToast?.(
+        formatExportToast(`${activeSheet.name}.xlsx`, res.exportedRows, res.duplicatesRemoved)
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export Excel.');
+    } finally {
+      setIsExporting(false);
+      setExportLabel(null);
+    }
+  };
+
+  const handleExportAllSheetsXlsx = async () => {
+    if (combinedSheets.length === 0 || isExporting) return;
+    setIsExporting(true);
+    setExportLabel('Exporting all combined sheets (.xlsx)…');
+    try {
+      const baseName = `Telesales_Call_Details_Combined_${buildDateRangeSuffix()}`;
+      const res = await exportCombinedSheetsXlsx(combinedSheets, baseName, globalFormats);
+      onShowToast?.(
+        formatExportToast(
+          `all ${combinedSheets.length} sheets (.xlsx)`,
+          res.exportedRows,
+          res.duplicatesRemoved
+        )
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export combined workbook.');
+    } finally {
+      setIsExporting(false);
+      setExportLabel(null);
+    }
+  };
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 bg-[#f6f8fa] overflow-hidden">
+      {/* Hidden Folder & File Inputs */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) handleFilesAdded(e.target.files, true);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={filesInputRef}
+        type="file"
+        multiple
+        accept=".xlsx,.xls,.csv"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) handleFilesAdded(e.target.files, false);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Sub-navigation bar */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#e2e8f0] bg-white">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSubTab('files')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              subTab === 'files'
+                ? 'bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0]'
+                : 'text-[#475569] hover:bg-[#f1f5f9] border border-transparent'
+            }`}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>Folder &amp; Date Range</span>
+            {inRangeFiles.length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-[#15803d] text-white text-[10px] font-mono tabular-nums">
+                {inRangeFiles.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={combinedSheets.length === 0}
+            onClick={() => setSubTab('combine')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              subTab === 'combine'
+                ? 'bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0]'
+                : 'text-[#475569] hover:bg-[#f1f5f9] border border-transparent'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>Combine</span>
+            {combinedSheets.length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-[#0f172a] text-white text-[10px] font-mono tabular-nums">
+                {combinedSheets.length} tabs
+              </span>
+            )}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {exportLabel && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#ecfdf5] border border-[#bbf7d0] text-[11px] font-semibold text-[#15803d]">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>{exportLabel}</span>
+            </div>
+          )}
+          {combinedSheets.length > 0 && (
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={handleExportAllSheetsXlsx}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Combine All Sheets (.xlsx)</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Inline Error Banner */}
+      {error && (
+        <div
+          role="alert"
+          className="shrink-0 mx-5 mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-xs text-[#991b1b]"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-[#dc2626]" />
+            <span className="truncate">{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="p-0.5 rounded hover:bg-[#fee2e2] cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* SUB-TAB 1: FOLDER & DATE RANGE */}
+      {subTab === 'files' && (
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Controls Card */}
+          <section
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isDragging) setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={handleDrop}
+            className={`rounded-xl border bg-white p-4 transition-colors ${
+              isDragging ? 'border-[#15803d] bg-[#ecfdf5]/40' : 'border-[#e2e8f0]'
+            }`}
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+              {/* Folder Path Picker */}
+              <div className="lg:col-span-5 min-w-0">
+                <label
+                  htmlFor="ts-folder-path"
+                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                >
+                  Folder Path
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="ts-folder-path"
+                    type="text"
+                    value={folderPathLabel}
+                    onChange={(e) => setFolderPathLabel(e.target.value)}
+                    placeholder="H:\My Drive\Python\Telesales_Lead\Output_All_File\"
+                    className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                  />
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => folderInputRef.current?.click()}
+                    className="h-9 px-3 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                    <span>Browse Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => filesInputRef.current?.click()}
+                    title="Select individual files instead of a folder"
+                    className="h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    <span>Files</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Start Date */}
+              <div className="lg:col-span-2">
+                <label
+                  htmlFor="ts-start-date"
+                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                >
+                  Start Date
+                </label>
+                <input
+                  id="ts-start-date"
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                />
+              </div>
+
+              {/* End Date */}
+              <div className="lg:col-span-2">
+                <label
+                  htmlFor="ts-end-date"
+                  className="block text-[11px] font-semibold text-[#475569] uppercase tracking-wider mb-1"
+                >
+                  End Date
+                </label>
+                <input
+                  id="ts-end-date"
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                />
+              </div>
+
+              {/* Process Button */}
+              <div className="lg:col-span-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isProcessing || inRangeFiles.length === 0}
+                  onClick={handleProcess}
+                  className="flex-1 h-9 px-4 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                >
+                  {isProcessing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Processing…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Process ({inRangeFiles.length})</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Progress Bar */}
+            {isProcessing && processProgress && (
+              <div className="mt-3 pt-3 border-t border-[#e2e8f0]">
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="font-medium text-[#0f172a] truncate">
+                    {processProgress.phase}
+                    {processProgress.totalFiles > 0 &&
+                      ` (${processProgress.fileIndex}/${processProgress.totalFiles})`}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#15803d] font-semibold">
+                    {processProgress.rowsLoaded.toLocaleString()} rows · {processProgress.percent}%
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
+                  <div
+                    className="h-full bg-[#15803d] transition-all duration-150"
+                    style={{ width: `${Math.max(4, processProgress.percent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Filtered Matched Files Table (ONLY files strictly within Start Date–End Date) */}
+          {rawFiles.length === 0 ? (
+            <div className="rounded-xl border-2 border-dashed border-[#cbd5e1] bg-white px-6 py-12 text-center">
+              <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-[#ecfdf5] text-[#15803d] border border-[#bbf7d0]">
+                <Calendar className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-semibold text-[#0f172a]">
+                Select the Output_All_File folder or drag files here
+              </p>
+              <p className="mt-1 text-xs text-[#64748b]">
+                Only files matching{' '}
+                <span className="font-mono">Telesales_Call_Details_DD-Month-YYYY</span> strictly
+                inside your Start–End Date range will be listed.
+              </p>
+              <div className="mt-4 flex items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="px-4 py-2 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Browse Folder</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => filesInputRef.current?.click()}
+                  className="px-4 py-2 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Choose Files</span>
+                </button>
+              </div>
+            </div>
+          ) : inRangeFiles.length === 0 ? (
+            <div className="rounded-xl border border-[#fde68a] bg-[#fffbeb] px-5 py-8 text-center">
+              <p className="text-sm font-semibold text-[#92400e]">
+                No matching files in {startDate || 'any'} to {endDate || 'any'}
+              </p>
+              <p className="mt-1 text-xs text-[#a16207]">
+                Adjust Start Date or End Date to include files matching{' '}
+                <span className="font-mono">Telesales_Call_Details_&lt;DD-Month-YYYY&gt;</span>.
+              </p>
+            </div>
+          ) : (
+            <div className="w-fit max-w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
+              <div className="flex items-center justify-between gap-4 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <span className="text-xs font-semibold text-[#0f172a]">
+                  Matched Files ({inRangeFiles.length})
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-[#15803d] font-semibold">
+                  {startDate || 'any'} – {endDate || 'any'}
+                  {combinedSheets.length > 0 &&
+                    ` · ${totalCombinedRows.toLocaleString()} combined rows`}
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                <table className="w-auto text-xs text-left border-collapse">
+                  <thead className="sticky top-0 bg-[#f8fafc] border-b border-[#e2e8f0] text-[11px] font-semibold text-[#475569]">
+                    <tr>
+                      <th className="px-4 py-2 whitespace-nowrap">File Name</th>
+                      <th className="px-4 py-2 whitespace-nowrap">Type</th>
+                      <th className="px-4 py-2 whitespace-nowrap text-right">Row Count</th>
+                      <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f1f5f9]">
+                    {inRangeFiles.map((f) => {
+                      const rc = fileRowCounts[f.id];
+                      const isCounting = Boolean(countingIds[f.id]);
+                      return (
+                        <tr key={f.id} className="hover:bg-[#f0fdf4]/60">
+                          <td className="px-4 py-2 font-medium text-[#0f172a] whitespace-nowrap">
+                            {f.fileName}
+                          </td>
+                          <td className="px-4 py-2 whitespace-nowrap">
+                            <span className="px-1.5 py-0.5 rounded border border-[#e2e8f0] bg-[#f8fafc] font-mono text-[10px] font-semibold uppercase text-[#475569]">
+                              {f.ext.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2 font-mono tabular-nums text-right text-[#0f172a] whitespace-nowrap">
+                            {rc !== undefined && rc >= 0 ? (
+                              rc.toLocaleString()
+                            ) : isCounting ? (
+                              <span className="inline-flex items-center gap-1 text-[#64748b]">
+                                <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="px-4 py-2 font-mono tabular-nums text-right text-[#475569] whitespace-nowrap">
+                            {formatBytes(f.size)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SUB-TAB 2: COMBINE (Multi-Sheet Selector + Mapping-Style Column Format Panel + Deduplicated Export) */}
+      {subTab === 'combine' && (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          {!activeSheet ? (
+            <div className="flex-1 flex items-center justify-center p-8 text-center">
+              <div className="max-w-sm">
+                <p className="text-sm font-semibold text-[#0f172a]">No combined sheets yet</p>
+                <p className="mt-1 text-xs text-[#64748b]">
+                  Select a folder and date range, then click Process to combine matching sheets.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Shared Sheet Tabs Bar */}
+              <div className="shrink-0 px-5 pt-2.5 pb-2 bg-[#f6f8fa] border-b border-[#e2e8f0]">
+                <div className="flex flex-wrap gap-1.5">
+                  {combinedSheets.map((s) => {
+                    const isSelected = s.normalizedKey === activeSheet.normalizedKey;
+                    return (
+                      <button
+                        key={s.normalizedKey}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSheetKey(s.normalizedKey);
+                          setSearchQuery('');
+                          setPage(1);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                          isSelected
+                            ? 'bg-[#0f172a] text-white border-[#0f172a]'
+                            : 'bg-white text-[#334155] border-[#cbd5e1] hover:bg-[#f1f5f9]'
+                        }`}
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
+                        <span>{s.name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
+                            isSelected ? 'bg-white/20 text-white' : 'bg-[#f1f5f9] text-[#475569]'
+                          }`}
+                        >
+                          {s.rows.length.toLocaleString()}
+                        </span>
+                        <span
+                          className={`text-[10px] font-normal ${
+                            isSelected ? 'text-white/75' : 'text-[#94a3b8]'
+                          }`}
+                        >
+                          {s.sourceFileCount}/{processedFileCount}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Action Toolbar for Active Single Sheet */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 py-2 bg-white border-b border-[#e2e8f0]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowFormatPanel((v) => !v)}
+                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      showFormatPanel
+                        ? 'bg-[#ecfdf5] border-[#bbf7d0] text-[#15803d]'
+                        : 'bg-white border-[#cbd5e1] text-[#334155] hover:bg-[#f1f5f9]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>Column Mapping ({activeSheet.columns.length})</span>
+                    {activeOverrideCount > 0 && (
+                      <span className="px-1.5 rounded-full bg-[#15803d] text-white text-[10px] font-mono">
+                        {activeOverrideCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <div className="relative">
+                    <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[#94a3b8]" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        setPage(1);
+                      }}
+                      placeholder={`Search ${activeSheet.name}…`}
+                      className="h-8 w-56 pl-8 pr-7 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setPage(1);
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#475569] cursor-pointer"
+                        aria-label="Clear search"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isExporting}
+                    onClick={handleExportActiveCsv}
+                    title="Automatically removes duplicate rows on export"
+                    className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[#15803d]" />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExporting}
+                    onClick={handleExportActiveXlsx}
+                    title="Automatically removes duplicate rows on export"
+                    className="h-8 px-3 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Export Excel (.xlsx)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Workspace Split: Compact Mapping-Style Column Format Panel + Preview Table */}
+              <div className="flex-1 flex min-h-0 overflow-hidden">
+                {showFormatPanel && (
+                  <aside className="w-fit max-w-[400px] shrink-0 border-r border-[#e2e8f0] bg-white flex flex-col min-h-0">
+                    <div className="px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#0f172a] whitespace-nowrap">
+                          Column Format Mapping
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setApplyGlobally((v) => !v)}
+                            title={
+                              applyGlobally
+                                ? 'Global scope ON: format changes persist across all sheets and exports'
+                                : 'Sheet-only scope: format changes apply only to this sheet'
+                            }
+                            className={`px-2 py-0.5 rounded border text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                              applyGlobally
+                                ? 'bg-[#15803d] border-[#15803d] text-white'
+                                : 'bg-white border-[#cbd5e1] text-[#475569] hover:bg-[#f1f5f9]'
+                            }`}
+                          >
+                            <Globe className="h-2.5 w-2.5" />
+                            <span>{applyGlobally ? 'Global' : 'Sheet'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSetAllColumnsStr}
+                            className="px-1.5 py-0.5 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[10px] font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
+                          >
+                            All str
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleResetToDefaultGlobals}
+                            className="px-1.5 py-0.5 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[10px] font-semibold text-[#334155] inline-flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                            title="Restore default global format overrides"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            <span>Default</span>
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        value={columnSearch}
+                        onChange={(e) => setColumnSearch(e.target.value)}
+                        placeholder="Filter columns…"
+                        className="w-full h-7 px-2 rounded border border-[#cbd5e1] bg-white text-[11px] text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:border-[#15803d]"
+                      />
+                    </div>
+
+                    <div className="flex-1 overflow-auto">
+                      <table className="w-auto text-[11px] border-collapse">
+                        <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[10px] font-semibold uppercase text-[#64748b]">
+                          <tr>
+                            <th className="px-2.5 py-1.5 text-left whitespace-nowrap">Column</th>
+                            <th className="px-2 py-1.5 text-left whitespace-nowrap">Format</th>
+                            <th
+                              className="px-2 py-1.5 text-center whitespace-nowrap"
+                              title="Persist format override globally across sheets and exports"
+                            >
+                              Global
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#f1f5f9]">
+                          {filteredColumnEntries.map(({ col, idx }) => {
+                            const isGlobal = Object.prototype.hasOwnProperty.call(
+                              globalFormats,
+                              col.normalizedKey
+                            );
+                            const isLocalOverride = col.overrideFormat !== null;
+                            const activeFmt = getEffectiveColumnFormat(col, globalFormats);
+                            return (
+                              <tr
+                                key={`${col.name}-${idx}`}
+                                className={
+                                  isGlobal || isLocalOverride
+                                    ? 'bg-[#f0fdf4]/50 hover:bg-[#ecfdf5]/70'
+                                    : 'bg-white hover:bg-[#f8fafc]'
+                                }
+                              >
+                                <td
+                                  className="px-2.5 py-1 font-semibold text-[#0f172a] whitespace-nowrap max-w-[165px] truncate"
+                                  title={col.name}
+                                >
+                                  {col.name}
+                                </td>
+                                <td className="px-2 py-1 whitespace-nowrap">
+                                  <select
+                                    aria-label={`Format for ${col.name}`}
+                                    value={activeFmt}
+                                    onChange={(e) =>
+                                      handleSetColumnFormat(
+                                        idx,
+                                        e.target.value as TsColumnFormat
+                                      )
+                                    }
+                                    className={`h-6 px-1.5 rounded border text-[10.5px] font-mono font-semibold cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#15803d] ${FORMAT_BADGE_CLASS[activeFmt]}`}
+                                  >
+                                    {FORMAT_OPTIONS.map((opt) => (
+                                      <option
+                                        key={opt.value}
+                                        value={opt.value}
+                                        className="bg-white text-[#0f172a]"
+                                      >
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </td>
+                                <td className="px-2 py-1 text-center whitespace-nowrap">
+                                  <input
+                                    type="checkbox"
+                                    checked={isGlobal}
+                                    onChange={() => handleToggleColumnGlobal(idx)}
+                                    aria-label={`Global format override for ${col.name}`}
+                                    className="h-3.5 w-3.5 accent-[#15803d] cursor-pointer rounded"
+                                  />
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </aside>
+                )}
+
+                {/* Combined Data Preview Table */}
+                <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-white">
+                  <div className="flex-1 overflow-auto">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0]">
+                        <tr>
+                          <th className="px-2.5 py-2 text-[11px] font-semibold text-[#64748b] border-r border-[#e2e8f0] whitespace-nowrap w-14">
+                            #
+                          </th>
+                          {activeSheet.columns.map((col, idx) => {
+                            const fmt = effectiveFormats[idx];
+                            const isGlobal = Object.prototype.hasOwnProperty.call(
+                              globalFormats,
+                              col.normalizedKey
+                            );
+                            const overridden = isGlobal || col.overrideFormat !== null;
+                            return (
+                              <th
+                                key={`${col.name}-${idx}`}
+                                className="px-3 py-1.5 border-r border-[#e2e8f0] whitespace-nowrap align-bottom"
+                              >
+                                <div className="text-[11px] font-semibold text-[#0f172a]">
+                                  {col.name}
+                                </div>
+                                <div
+                                  className={`mt-0.5 text-[9px] font-mono font-semibold uppercase ${
+                                    overridden ? 'text-[#15803d]' : 'text-[#94a3b8]'
+                                  }`}
+                                >
+                                  {FORMAT_SHORT_LABEL[fmt]}
+                                  {isGlobal ? ' (global)' : col.overrideFormat !== null ? ' *' : ''}
+                                </div>
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#f1f5f9]">
+                        {pageRows.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={activeSheet.headers.length + 1}
+                              className="px-4 py-12 text-center text-xs text-[#64748b]"
+                            >
+                              No matching rows found.
+                            </td>
+                          </tr>
+                        ) : (
+                          pageRows.map((row) => (
+                            <tr key={row.rowNum} className="hover:bg-[#f8fafc]">
+                              <td className="px-2.5 py-1.5 font-mono tabular-nums text-[11px] text-[#94a3b8] border-r border-[#f1f5f9] whitespace-nowrap">
+                                {row.rowNum.toLocaleString()}
+                              </td>
+                              {activeSheet.headers.map((headerName, cIdx) => {
+                                const fmt = effectiveFormats[cIdx];
+                                const display = formatCellForDisplay(
+                                  row.cells[cIdx] ?? '',
+                                  fmt,
+                                  headerName
+                                );
+                                return (
+                                  <td
+                                    key={cIdx}
+                                    className={`px-3 py-1.5 border-r border-[#f1f5f9] whitespace-nowrap max-w-[260px] truncate ${
+                                      fmt === 'int' || fmt === 'number' || fmt === 'currency'
+                                        ? 'font-mono tabular-nums text-right text-[#0f172a]'
+                                        : fmt === 'date' || fmt === 'datetime64' || fmt === 'duration'
+                                          ? 'font-mono tabular-nums text-[#334155]'
+                                          : 'text-[#1e293b]'
+                                    }`}
+                                    title={display}
+                                  >
+                                    {display}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Pagination Footer (200 rows/page default) */}
+                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-t border-[#e2e8f0] bg-[#f8fafc] text-xs text-[#475569]">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono tabular-nums text-[11px]">
+                        {totalFilteredRows === 0
+                          ? '0 rows'
+                          : `${((safePage - 1) * pageSize + 1).toLocaleString()}–${Math.min(
+                              safePage * pageSize,
+                              totalFilteredRows
+                            ).toLocaleString()} of ${totalFilteredRows.toLocaleString()}`}
+                      </span>
+                      {searchQuery && (
+                        <span className="text-[11px] text-[#64748b]">
+                          (filtered from {activeSheet.rows.length.toLocaleString()})
+                        </span>
+                      )}
+                      <select
+                        aria-label="Rows per page"
+                        value={pageSize}
+                        onChange={(e) => {
+                          setPageSize(Number(e.target.value));
+                          setPage(1);
+                        }}
+                        className="h-7 px-2 rounded border border-[#cbd5e1] bg-white text-[11px] font-mono text-[#0f172a] cursor-pointer"
+                      >
+                        {PAGE_SIZE_OPTIONS.map((size) => (
+                          <option key={size} value={size}>
+                            {size} / page
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setPage(1)}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        aria-label="First page"
+                      >
+                        <ChevronsLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        aria-label="Previous page"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="px-2 font-mono text-[11px] tabular-nums text-[#0f172a]">
+                        Page {safePage.toLocaleString()} / {totalPages.toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        aria-label="Next page"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setPage(totalPages)}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        aria-label="Last page"
+                      >
+                        <ChevronsRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

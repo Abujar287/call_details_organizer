@@ -33,7 +33,7 @@ export type DurationOutputFormat =
 
 export type ExportFormat = 'xlsx' | 'csv';
 
-export type AppTab = 'organizer' | 'combiner';
+export type AppTab = 'organizer' | 'combiner' | 'tsCallCombine';
 
 export interface ColumnConfig {
   id: string;
