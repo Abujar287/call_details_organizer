@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -33,12 +33,30 @@ import type {
 } from '../types/schema';
 import type { LeadStatusMapping } from '../utils/leadStatusMapping';
 import { formatBytes, type CustomerMappingPeriodMode } from '../utils/formatters';
-import { SchemaPanel } from './SchemaPanel';
 import { PreviewTable, type PreviewRowItem } from './PreviewTable';
-import { WrapupMappingPanel } from './WrapupMappingModal';
-import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
-import { CombinedSummaryPanel } from './CombinedSummaryPanel';
-import { CustomerMappingPanel } from './CustomerMappingPanel';
+
+const SchemaPanel = lazy(() =>
+  import('./SchemaPanel').then((m) => ({ default: m.SchemaPanel }))
+);
+const WrapupMappingPanel = lazy(() =>
+  import('./WrapupMappingModal').then((m) => ({ default: m.WrapupMappingPanel }))
+);
+const LeadStatusMappingPanel = lazy(() =>
+  import('./LeadStatusMappingModal').then((m) => ({ default: m.LeadStatusMappingPanel }))
+);
+const CombinedSummaryPanel = lazy(() =>
+  import('./CombinedSummaryPanel').then((m) => ({ default: m.CombinedSummaryPanel }))
+);
+const CustomerMappingPanel = lazy(() =>
+  import('./CustomerMappingPanel').then((m) => ({ default: m.CustomerMappingPanel }))
+);
+
+const OrganizerPanelFallback = (
+  <div className="w-full h-full flex items-center justify-center p-8 text-xs text-[#64748b] bg-[#f8fafc]">
+    <Loader2 className="h-4 w-4 animate-spin text-[#15803d] mr-2" />
+    <span>Loading…</span>
+  </div>
+);
 import {
   ExtraRequiredFilesSection,
   PendingSelectionSection,
@@ -566,18 +584,20 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
 
       {isFilePreview && showColumnFormatting ? (
         <main className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden">
-          <SchemaPanel
-            columns={columns}
-            sourceHeaders={meta.headers}
-            selectedColumnId={selectedColumnId}
-            wrapupMappedCount={wrapupMappedCount}
-            onOpenWrapupMapping={() => handleOpenSubTab('mapping')}
-            onSelectColumn={onSelectColumn}
-            onUpdateColumn={onUpdateColumn}
-            onMapColumnSource={onMapColumnSource}
-            onAutoDetectAll={onAutoDetectAll}
-            onSetAllToText={onSetAllToText}
-          />
+          <Suspense fallback={OrganizerPanelFallback}>
+            <SchemaPanel
+              columns={columns}
+              sourceHeaders={meta.headers}
+              selectedColumnId={selectedColumnId}
+              wrapupMappedCount={wrapupMappedCount}
+              onOpenWrapupMapping={() => handleOpenSubTab('mapping')}
+              onSelectColumn={onSelectColumn}
+              onUpdateColumn={onUpdateColumn}
+              onMapColumnSource={onMapColumnSource}
+              onAutoDetectAll={onAutoDetectAll}
+              onSetAllToText={onSetAllToText}
+            />
+          </Suspense>
           {renderPreviewTable()}
         </main>
       ) : (
@@ -854,71 +874,79 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           <div className="w-full h-full bg-[#f8fafc] p-4 overflow-auto lg:overflow-hidden">
             <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-4 min-h-0">
               <div className="min-h-[420px] xl:min-h-0 xl:h-full">
-                <WrapupMappingPanel
-                  inline
-                  columnName={wrapupColumnName}
-                  totalRows={wrapupTotalRows}
-                  items={wrapupItems}
-                  isLoading={isLoadingWrapups}
-                  progress={wrapupProgress}
-                  activeMapping={wrapupMap}
-                  hasFiles={hasWrapupColumn}
-                  onReload={onLoadWrapups}
-                  onApply={onApplyWrapupMapping}
-                />
+                <Suspense fallback={OrganizerPanelFallback}>
+                  <WrapupMappingPanel
+                    inline
+                    columnName={wrapupColumnName}
+                    totalRows={wrapupTotalRows}
+                    items={wrapupItems}
+                    isLoading={isLoadingWrapups}
+                    progress={wrapupProgress}
+                    activeMapping={wrapupMap}
+                    hasFiles={hasWrapupColumn}
+                    onReload={onLoadWrapups}
+                    onApply={onApplyWrapupMapping}
+                  />
+                </Suspense>
               </div>
               <div className="min-h-[420px] xl:min-h-0 xl:h-full">
-                <LeadStatusMappingPanel
-                  inline
-                  items={uniqueLeadStatusItems}
-                  customMapping={customLeadStatusMap}
-                  onApply={onApplyLeadStatusMapping}
-                  error={leadStatusMappingError}
-                />
+                <Suspense fallback={OrganizerPanelFallback}>
+                  <LeadStatusMappingPanel
+                    inline
+                    items={uniqueLeadStatusItems}
+                    customMapping={customLeadStatusMap}
+                    onApply={onApplyLeadStatusMapping}
+                    error={leadStatusMappingError}
+                  />
+                </Suspense>
               </div>
             </div>
           </div>
         ) : activeSubTab === 'customerMapping' ? (
           /* CUSTOMER MAPPING DATA TAB */
-          <CustomerMappingPanel
-            hasSourceFile={hasSourceFile}
-            isBusy={isBuildingCustomerMapping}
-            defaultFileName={`${meta.fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data'}_customer_mapping.csv`}
-            error={error}
-            customerMappingStats={customerMappingStats}
-            customerMappingRows={customerMappingRows}
-            customerMappingTotalFiltered={customerMappingTotalFiltered}
-            isBuildingCustomerMapping={isBuildingCustomerMapping}
-            customerMappingProgress={customerMappingProgress}
-            isLoadingCustomerMappingPage={isLoadingCustomerMappingPage}
-            isExportingCustomerMapping={isExportingCustomerMapping}
-            customerMappingExportProgress={customerMappingExportProgress}
-            onBuildCustomerMapping={onBuildCustomerMapping}
-            periodMode={periodMode}
-            dateRangeStart={dateRangeStart}
-            dateRangeEnd={dateRangeEnd}
-            anchorMinDate={customerMappingStats?.recentRangeMinDate}
-            anchorMaxDate={customerMappingStats?.recentRangeMaxDate}
-            onChangeDateRange={onChangeDateRange}
-            onRequestCustomerMappingPage={onRequestCustomerMappingPage}
-            onExportCustomerMapping={onExportCustomerMapping}
-          />
+          <Suspense fallback={OrganizerPanelFallback}>
+            <CustomerMappingPanel
+              hasSourceFile={hasSourceFile}
+              isBusy={isBuildingCustomerMapping}
+              defaultFileName={`${meta.fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'data'}_customer_mapping.csv`}
+              error={error}
+              customerMappingStats={customerMappingStats}
+              customerMappingRows={customerMappingRows}
+              customerMappingTotalFiltered={customerMappingTotalFiltered}
+              isBuildingCustomerMapping={isBuildingCustomerMapping}
+              customerMappingProgress={customerMappingProgress}
+              isLoadingCustomerMappingPage={isLoadingCustomerMappingPage}
+              isExportingCustomerMapping={isExportingCustomerMapping}
+              customerMappingExportProgress={customerMappingExportProgress}
+              onBuildCustomerMapping={onBuildCustomerMapping}
+              periodMode={periodMode}
+              dateRangeStart={dateRangeStart}
+              dateRangeEnd={dateRangeEnd}
+              anchorMinDate={customerMappingStats?.recentRangeMinDate}
+              anchorMaxDate={customerMappingStats?.recentRangeMaxDate}
+              onChangeDateRange={onChangeDateRange}
+              onRequestCustomerMappingPage={onRequestCustomerMappingPage}
+              onExportCustomerMapping={onExportCustomerMapping}
+            />
+          </Suspense>
         ) : (
           /* COMBINED SUMMARY TAB */
-          <CombinedSummaryPanel
-            fileCount={1}
-            totalRows={meta.rowCount}
-            totalErrors={summarySingleErrorCount ?? singleErrorRowCount}
-            hasScannedErrors={hasScannedSingleErrors}
-            isScanningErrors={isScanningSingleErrors}
-            customerMappingStats={customerMappingStats}
-            isBuildingCustomerMapping={isBuildingCustomerMapping}
-            customerMappingProgress={customerMappingProgress}
-            onRefresh={onBuildCustomerMapping}
-            customLeadStatusMap={customLeadStatusMap}
-            hideConversionSummary
-            emptyMessage="Click Refresh to calculate Summary metrics for the imported file."
-          />
+          <Suspense fallback={OrganizerPanelFallback}>
+            <CombinedSummaryPanel
+              fileCount={1}
+              totalRows={meta.rowCount}
+              totalErrors={summarySingleErrorCount ?? singleErrorRowCount}
+              hasScannedErrors={hasScannedSingleErrors}
+              isScanningErrors={isScanningSingleErrors}
+              customerMappingStats={customerMappingStats}
+              isBuildingCustomerMapping={isBuildingCustomerMapping}
+              customerMappingProgress={customerMappingProgress}
+              onRefresh={onBuildCustomerMapping}
+              customLeadStatusMap={customLeadStatusMap}
+              hideConversionSummary
+              emptyMessage="Click Refresh to calculate Summary metrics for the imported file."
+            />
+          </Suspense>
         )}
       </div>
     </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -61,12 +61,30 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
-import { SchemaPanel, getExpectedFormatMismatch } from './SchemaPanel';
-import { DEFAULT_WRAPUP_MAPPING } from '../utils/defaultWrapupMapping';
-import { WrapupMappingPanel } from './WrapupMappingModal';
-import { LeadStatusMappingPanel } from './LeadStatusMappingModal';
-import { CombinedSummaryPanel } from './CombinedSummaryPanel';
-import { AllExportFilesPanel } from './AllExportFilesPanel';
+import { getExpectedFormatMismatch } from '../utils/schemaMismatch';
+
+const SchemaPanel = lazy(() =>
+  import('./SchemaPanel').then((m) => ({ default: m.SchemaPanel }))
+);
+const WrapupMappingPanel = lazy(() =>
+  import('./WrapupMappingModal').then((m) => ({ default: m.WrapupMappingPanel }))
+);
+const LeadStatusMappingPanel = lazy(() =>
+  import('./LeadStatusMappingModal').then((m) => ({ default: m.LeadStatusMappingPanel }))
+);
+const CombinedSummaryPanel = lazy(() =>
+  import('./CombinedSummaryPanel').then((m) => ({ default: m.CombinedSummaryPanel }))
+);
+const AllExportFilesPanel = lazy(() =>
+  import('./AllExportFilesPanel').then((m) => ({ default: m.AllExportFilesPanel }))
+);
+
+const CombinerPanelFallback = (
+  <div className="w-full h-full flex items-center justify-center p-8 text-xs text-[#64748b] bg-[#f8fafc]">
+    <Loader2 className="h-4 w-4 animate-spin text-[#15803d] mr-2" />
+    <span>Loading…</span>
+  </div>
+);
 import {
   ExtraRequiredFilesSection,
   PendingSelectionSection,
@@ -1417,7 +1435,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       Object.keys(combinerWrapupMap).length === 0
     ) {
       autoAppliedWrapupRef.current = true;
-      onApplyWrapupMapping({ ...DEFAULT_WRAPUP_MAPPING });
+      void import('../utils/defaultWrapupMapping').then((m) => {
+        onApplyWrapupMapping({ ...m.DEFAULT_WRAPUP_MAPPING });
+      });
     }
     if (
       files.length > 0 &&
@@ -2504,26 +2524,30 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
           <div className="w-full h-full bg-[#f8fafc] p-4 overflow-auto lg:overflow-hidden">
             <div className="w-full h-full grid grid-cols-1 xl:grid-cols-2 gap-4 min-h-0">
               <div className="min-h-[420px] xl:min-h-0 xl:h-full">
-                <WrapupMappingPanel
-                  inline
-                  columnName={wrapupColumnName}
-                  totalRows={wrapupTotalRows}
-                  items={wrapupItems}
-                  isLoading={isLoadingWrapups}
-                  progress={wrapupProgress}
-                  activeMapping={combinerWrapupMap}
-                  hasFiles={files.length > 0 && !isInspecting}
-                  onReload={onLoadWrapups}
-                  onApply={(nextMap) => onApplyWrapupMapping?.(nextMap)}
-                />
+                <Suspense fallback={CombinerPanelFallback}>
+                  <WrapupMappingPanel
+                    inline
+                    columnName={wrapupColumnName}
+                    totalRows={wrapupTotalRows}
+                    items={wrapupItems}
+                    isLoading={isLoadingWrapups}
+                    progress={wrapupProgress}
+                    activeMapping={combinerWrapupMap}
+                    hasFiles={files.length > 0 && !isInspecting}
+                    onReload={onLoadWrapups}
+                    onApply={(nextMap) => onApplyWrapupMapping?.(nextMap)}
+                  />
+                </Suspense>
               </div>
               <div className="min-h-[420px] xl:min-h-0 xl:h-full">
-                <LeadStatusMappingPanel
-                  inline
-                  items={uniqueLeadStatusItems}
-                  customMapping={customLeadStatusMap}
-                  onApply={(nextCustomMap) => onApplyLeadStatusMapping?.(nextCustomMap)}
-                />
+                <Suspense fallback={CombinerPanelFallback}>
+                  <LeadStatusMappingPanel
+                    inline
+                    items={uniqueLeadStatusItems}
+                    customMapping={customLeadStatusMap}
+                    onApply={(nextCustomMap) => onApplyLeadStatusMapping?.(nextCustomMap)}
+                  />
+                </Suspense>
               </div>
             </div>
           </div>
@@ -2864,24 +2888,26 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 onSetAllCombinerColumnsText &&
                 onSelectCombinerColumn && (
                   <div className="w-full md:w-[540px] xl:w-[580px] shrink-0 h-[300px] md:h-full border-b md:border-b-0 md:border-r border-[#e2e8f0] flex flex-col min-h-0 overflow-hidden">
-                    <SchemaPanel
-                      columns={combinerColumns}
-                      selectedColumnId={combinerSelectedColId}
-                      wrapupMappedCount={wrapupMappedCount}
-                      onOpenWrapupMapping={onOpenWrapupMapping}
-                      onSelectColumn={(colId) => onSelectCombinerColumn(colId)}
-                      onUpdateColumn={onUpdateCombinerColumn}
-                      onAutoDetectAll={onAutoDetectCombinerColumns}
-                      onSetAllToText={onSetAllCombinerColumnsText}
-                      title="Combined Column Formatting"
-                      globalErrorHandling={globalErrorHandling}
-                      onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
-                      showColumnErrorHandling
-                      fullWidth
-                      rawSamples={previewData.rawSamples}
-                      formattedSamples={combinerFormattedSamples}
-                      onClose={() => setShowCombinerSchemaPanel(false)}
-                    />
+                    <Suspense fallback={CombinerPanelFallback}>
+                      <SchemaPanel
+                        columns={combinerColumns}
+                        selectedColumnId={combinerSelectedColId}
+                        wrapupMappedCount={wrapupMappedCount}
+                        onOpenWrapupMapping={onOpenWrapupMapping}
+                        onSelectColumn={(colId) => onSelectCombinerColumn(colId)}
+                        onUpdateColumn={onUpdateCombinerColumn}
+                        onAutoDetectAll={onAutoDetectCombinerColumns}
+                        onSetAllToText={onSetAllCombinerColumnsText}
+                        title="Combined Column Formatting"
+                        globalErrorHandling={globalErrorHandling}
+                        onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
+                        showColumnErrorHandling
+                        fullWidth
+                        rawSamples={previewData.rawSamples}
+                        formattedSamples={combinerFormattedSamples}
+                        onClose={() => setShowCombinerSchemaPanel(false)}
+                      />
+                    </Suspense>
                   </div>
                 )}
 
@@ -3502,45 +3528,49 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             </div>
           </div>
         ) : subTab === 'allExportFiles' ? (
-          <AllExportFilesPanel
-            fileCount={files.length}
-            referenceFiles={effectiveRefsObj}
-            customerMappingStats={customerMappingStats}
-            customerMappingStale={customerMappingStale}
-            isBuildingCustomerMapping={isBuildingCustomerMapping}
-            activeExportKey={activeAllExportKey}
-            activePreviewKey={activeAllExportPreviewKey}
-            isLoadingPreview={isLoadingAllExportPreview}
-            previewData={allExportPreview}
-            error={allExportError}
-            onBuildCustomerMapping={() => {
-              setCmPage(1);
-              onBuildCustomerMapping();
-            }}
-            onPreviewFile={(key) => onPreviewAllFile?.(key)}
-            onClosePreview={() => onCloseAllExportPreview?.()}
-            onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
-            onExportWorkbook={(name) => onExportWorkbook?.(name)}
-            onDismissError={onDismissAllExportError}
-          />
+          <Suspense fallback={CombinerPanelFallback}>
+            <AllExportFilesPanel
+              fileCount={files.length}
+              referenceFiles={effectiveRefsObj}
+              customerMappingStats={customerMappingStats}
+              customerMappingStale={customerMappingStale}
+              isBuildingCustomerMapping={isBuildingCustomerMapping}
+              activeExportKey={activeAllExportKey}
+              activePreviewKey={activeAllExportPreviewKey}
+              isLoadingPreview={isLoadingAllExportPreview}
+              previewData={allExportPreview}
+              error={allExportError}
+              onBuildCustomerMapping={() => {
+                setCmPage(1);
+                onBuildCustomerMapping();
+              }}
+              onPreviewFile={(key) => onPreviewAllFile?.(key)}
+              onClosePreview={() => onCloseAllExportPreview?.()}
+              onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
+              onExportWorkbook={(name) => onExportWorkbook?.(name)}
+              onDismissError={onDismissAllExportError}
+            />
+          </Suspense>
         ) : subTab === 'combinedSummary' ? (
-          <CombinedSummaryPanel
-            fileCount={files.length}
-            totalRows={totalRows}
-            totalErrors={summaryErrorCount ?? totalErrors}
-            hasScannedErrors={hasScannedErrors}
-            isScanningErrors={isScanningErrors}
-            duplicateRows={
-              customerMappingStats?.duplicateRows ??
-              (previewData.mode === 'combined' ? previewData.duplicatesRemoved : undefined)
-            }
-            customerMappingStats={customerMappingStats}
-            isBuildingCustomerMapping={isBuildingCustomerMapping}
-            customerMappingProgress={customerMappingProgress}
-            isRefreshDisabled={isInspecting}
-            onRefresh={handleRefreshCombined}
-            customLeadStatusMap={customLeadStatusMap}
-          />
+          <Suspense fallback={CombinerPanelFallback}>
+            <CombinedSummaryPanel
+              fileCount={files.length}
+              totalRows={totalRows}
+              totalErrors={summaryErrorCount ?? totalErrors}
+              hasScannedErrors={hasScannedErrors}
+              isScanningErrors={isScanningErrors}
+              duplicateRows={
+                customerMappingStats?.duplicateRows ??
+                (previewData.mode === 'combined' ? previewData.duplicatesRemoved : undefined)
+              }
+              customerMappingStats={customerMappingStats}
+              isBuildingCustomerMapping={isBuildingCustomerMapping}
+              customerMappingProgress={customerMappingProgress}
+              isRefreshDisabled={isInspecting}
+              onRefresh={handleRefreshCombined}
+              customLeadStatusMap={customLeadStatusMap}
+            />
+          </Suspense>
         ) : (
           /* ERRORS ONLY VIEW */
           <div className="w-full h-full flex flex-col min-h-0">

@@ -25,9 +25,9 @@ import type {
   OrganizerSubTab,
 } from './components/OrganizerWorkspace';
 import {
-  loadSavedWrapupMapping,
+  readSavedWrapupMapping,
   saveWrapupMapping,
-} from './utils/defaultWrapupMapping';
+} from './utils/wrapupStorage';
 import {
   AllExportFileKey,
   AllExportPreviewData,
@@ -455,10 +455,31 @@ export default function App() {
   }, [uniqueLeadStatuses, customLeadStatusMap, leadStatusLoaded]);
 
   // Wrap-up Description unique values & shared persisted mapping state
-  const [wrapupMap, setWrapupMapState] = useState<WrapupMapping>(() =>
-    loadSavedWrapupMapping()
-  );
+  const hasSavedWrapupRef = useRef<boolean>(false);
+  const userEditedWrapupRef = useRef<boolean>(false);
+  const [wrapupMap, setWrapupMapState] = useState<WrapupMapping>(() => {
+    const saved = readSavedWrapupMapping();
+    if (saved !== null) {
+      hasSavedWrapupRef.current = true;
+      return saved;
+    }
+    return {};
+  });
+  useEffect(() => {
+    if (hasSavedWrapupRef.current) return;
+    let active = true;
+    void import('./utils/defaultWrapupMapping').then((mod) => {
+      if (!active || userEditedWrapupRef.current) return;
+      setWrapupMapState((prev) =>
+        Object.keys(prev).length === 0 ? { ...mod.DEFAULT_WRAPUP_MAPPING } : prev
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const setSharedWrapupMap = useCallback((nextMap: WrapupMapping) => {
+    userEditedWrapupRef.current = true;
     setWrapupMapState(nextMap);
     saveWrapupMapping(nextMap);
   }, []);
