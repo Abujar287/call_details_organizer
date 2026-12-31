@@ -83,6 +83,19 @@ export async function pickSaveTarget(
  * Hardened against detached elements, prematurely revoked URLs, display:none suppression,
  * and sandbox iframe download restrictions.
  */
+const activeDownloadUrls = new Set<string>();
+
+export function revokePendingDownloadUrls(): void {
+  for (const url of activeDownloadUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already revoked URLs
+    }
+  }
+  activeDownloadUrls.clear();
+}
+
 export function triggerBlobDownload(blob: Blob, fileName: string): boolean {
   try {
     if (!blob || !(blob instanceof Blob)) {
@@ -100,6 +113,7 @@ export function triggerBlobDownload(blob: Blob, fileName: string): boolean {
 
     // 2. Create Object URL
     const url = URL.createObjectURL(blob);
+    activeDownloadUrls.add(url);
     const link = document.createElement('a');
 
     // Set attributes for maximum cross-browser compliance
@@ -145,6 +159,7 @@ export function triggerBlobDownload(blob: Blob, fileName: string): boolean {
       try {
         URL.revokeObjectURL(url);
       } catch {}
+      activeDownloadUrls.delete(url);
     }, 60000);
 
     return true;

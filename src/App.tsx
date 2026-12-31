@@ -49,6 +49,7 @@ import {
   FixAllSummary,
   OrderedCustomerRefMeta,
   ParseProgress,
+  RawZipExportStats,
   ReferenceFilesMetaMap,
   RowOverrideMap,
   StagedImportFile,
@@ -104,6 +105,11 @@ function triggerDownloadLazy(blob: Blob, fileName: string) {
     saveFileModulePromise = import('./utils/saveFile');
   }
   void saveFileModulePromise.then((m) => m.triggerBlobDownload(blob, fileName));
+}
+
+function revokePendingDownloadUrlsLazy() {
+  if (!saveFileModulePromise) return;
+  void saveFileModulePromise.then((m) => m.revokePendingDownloadUrls());
 }
 
 // Lazy-loaded combiner pool (loaded on demand when user interacts with files)
@@ -171,6 +177,7 @@ function prefetchCombinerChunks() {
 
 export default function App() {
   const workerRef = useRef<Worker | null>(null);
+  const rawZipWorkerRef = useRef<Worker | null>(null);
   const pageReqIdRef = useRef(0);
   const sampleRowsRef = useRef<string[][]>([]);
   const singleFileRef = useRef<File | null>(null);
@@ -353,6 +360,11 @@ export default function App() {
   const [activeAllExportKey, setActiveAllExportKey] = useState<AllExportFileKey | null>(null);
   const [allExportProgress, setAllExportProgress] = useState<AllExportProgressState | null>(null);
   const [allExportError, setAllExportError] = useState<string | null>(null);
+  const [allExportRowCounts, setAllExportRowCounts] = useState<
+    Partial<Record<AllExportFileKey, number>>
+  >({});
+  const [rawZipExportStats, setRawZipExportStats] = useState<RawZipExportStats | null>(null);
+  const [combinerResetVersion, setCombinerResetVersion] = useState(0);
   const [activeAllExportPreviewKey, setActiveAllExportPreviewKey] =
     useState<AllExportFileKey | null>(null);
   const [isLoadingAllExportPreview, setIsLoadingAllExportPreview] = useState(false);
@@ -1212,6 +1224,10 @@ export default function App() {
           if (msg.blob) {
             triggerDownloadLazy(msg.blob, msg.fileName);
           }
+          const readyKey = msg.key as AllExportFileKey | undefined;
+          if (readyKey && typeof msg.totalRows === 'number') {
+            setAllExportRowCounts((prev) => ({ ...prev, [readyKey]: msg.totalRows }));
+          }
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           setAllExportError(null);
@@ -1222,11 +1238,74 @@ export default function App() {
           );
           break;
         }
+        case 'ALL_EXPORT_FILES_CANCELLED': {
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
+          showToast('Export cancelled');
+          break;
+        }
+        case 'ALL_OUTPUT_COUNTS_READY': {
+          if (msg.counts) {
+            setAllExportRowCounts((prev) => ({
+              ...prev,
+              allDnd: typeof msg.counts.allDnd === 'number' ? msg.counts.allDnd : prev.allDnd,
+              dispositionWise:
+                typeof msg.counts.dispositionWise === 'number'
+                  ? msg.counts.dispositionWise
+                  : prev.dispositionWise,
+              uniqueDisposition:
+                typeof msg.counts.uniqueDisposition === 'number'
+                  ? msg.counts.uniqueDisposition
+                  : prev.uniqueDisposition,
+              allOutputData:
+                typeof msg.counts.allOutputData === 'number'
+                  ? msg.counts.allOutputData
+                  : prev.allOutputData,
+            }));
+          }
+          break;
+        }
         case 'ALL_EXPORT_FILES_PREVIEW_READY': {
           setIsLoadingAllExportPreview(false);
           setAllExportError(null);
+          const previewKey = msg.key as AllExportFileKey;
+          const previewRowCount =
+            previewKey === 'allOutputData' && Array.isArray(msg.sheets) && msg.sheets[0]
+              ? typeof msg.sheets[0].totalRows === 'number'
+                ? msg.sheets[0].totalRows
+                : msg.totalRows
+              : msg.totalRows;
+          if (typeof previewRowCount === 'number') {
+            setAllExportRowCounts((prev) => ({ ...prev, [previewKey]: previewRowCount }));
+          }
+          if (previewKey === 'combinedRawZip') {
+            setRawZipExportStats((prev) => ({
+              sourceFileCount:
+                typeof msg.sourceFileCount === 'number'
+                  ? msg.sourceFileCount
+                  : (prev?.sourceFileCount ?? 0),
+              expectedFileCount:
+                typeof msg.expectedFileCount === 'number'
+                  ? msg.expectedFileCount
+                  : (prev?.expectedFileCount ?? 0),
+              rowsBeforeDedup:
+                typeof msg.rowsBeforeDedup === 'number'
+                  ? msg.rowsBeforeDedup
+                  : (prev?.rowsBeforeDedup ?? msg.totalRows ?? 0),
+              duplicatesRemoved:
+                typeof msg.duplicatesRemoved === 'number'
+                  ? msg.duplicatesRemoved
+                  : (prev?.duplicatesRemoved ?? 0),
+              rowsAfterDedup:
+                typeof msg.totalRows === 'number'
+                  ? msg.totalRows
+                  : (prev?.rowsAfterDedup ?? 0),
+              minDateTime: msg.minDateTime ?? prev?.minDateTime ?? null,
+              maxDateTime: msg.maxDateTime ?? prev?.maxDateTime ?? null,
+            }));
+          }
           setAllExportPreview({
-            key: msg.key as AllExportFileKey,
+            key: previewKey,
             title: msg.title,
             fileBaseName: msg.fileBaseName,
             headers: msg.headers,
@@ -1235,8 +1314,18 @@ export default function App() {
             truncated: Boolean(msg.truncated),
             sheets: msg.sheets,
             activeSheet: msg.activeSheet,
+            minDateTime: msg.minDateTime ?? null,
+            maxDateTime: msg.maxDateTime ?? null,
+            sourceFileCount:
+              typeof msg.sourceFileCount === 'number' ? msg.sourceFileCount : undefined,
+            expectedFileCount:
+              typeof msg.expectedFileCount === 'number' ? msg.expectedFileCount : undefined,
+            rowsBeforeDedup:
+              typeof msg.rowsBeforeDedup === 'number' ? msg.rowsBeforeDedup : undefined,
+            duplicatesRemoved:
+              typeof msg.duplicatesRemoved === 'number' ? msg.duplicatesRemoved : undefined,
           });
-          setActiveAllExportPreviewKey(msg.key as AllExportFileKey);
+          setActiveAllExportPreviewKey(previewKey);
           break;
         }
         case 'ALL_EXPORT_FILES_ERROR': {
@@ -1595,6 +1684,10 @@ export default function App() {
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
       }
+      if (rawZipWorkerRef.current) {
+        rawZipWorkerRef.current.terminate();
+        rawZipWorkerRef.current = null;
+      }
       if (workerRef.current) {
         workerRef.current.terminate();
         workerRef.current = null;
@@ -1808,7 +1901,15 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     parseGenerationRef.current++;
-    workerRef.current?.postMessage({ type: 'RESET' });
+    if (rawZipWorkerRef.current) {
+      rawZipWorkerRef.current.terminate();
+      rawZipWorkerRef.current = null;
+    }
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    revokePendingDownloadUrlsLazy();
     singleFileRef.current = null;
     sampleRowsRef.current = [];
     setMeta(null);
@@ -2516,12 +2617,57 @@ export default function App() {
         return { file: entry.file, relativePath: rel };
       });
 
-      const validEntries = normalizedEntries.filter(
-        (it) => !it.file.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(it.file.name)
-      );
+      const validEntries: Array<{ file: File; relativePath: string }> = [];
+      const zipEntries: Array<{ file: File; relativePath: string }> = [];
+      for (const it of normalizedEntries) {
+        if (it.file.name.startsWith('~$')) continue;
+        if (/\.(xlsx|xls|csv)$/i.test(it.file.name)) {
+          validEntries.push(it);
+        } else if (!opts?.referenceOnly && /\.zip$/i.test(it.file.name)) {
+          zipEntries.push(it);
+        }
+      }
+
+      if (zipEntries.length > 0) {
+        try {
+          const { extractCsvFilesFromZip } = await import('./utils/zipReader');
+          for (const ze of zipEntries) {
+            const extracted = await extractCsvFilesFromZip(ze.file, (statusMsg) => {
+              showToast(statusMsg);
+            });
+            for (const csvFile of extracted) {
+              validEntries.push({
+                file: csvFile,
+                relativePath: `${ze.relativePath}/${csvFile.name}`,
+              });
+            }
+          }
+        } catch (err) {
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Could not extract CSV from the selected ZIP file.';
+          setCombineError(message);
+          showToast(message);
+          if (validEntries.length === 0) return;
+        }
+      }
 
       if (validEntries.length === 0) {
-        setCombineError('Please select .xlsx, .xls, or .csv files.');
+        const message = opts?.referenceOnly
+          ? 'Invalid Extra Required Files selection: no .xlsx, .xls, or .csv files found. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.'
+          : 'Please select .xlsx, .xls, .csv, or .zip files.';
+        setCombineError(message);
+        if (opts?.referenceOnly) {
+          setExtraFolderStatus({
+            kind: 'error',
+            folderName: null,
+            message,
+            missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+            scannedSpreadsheetCount: 0,
+          });
+          showToast(message);
+        }
         return;
       }
 
@@ -2537,6 +2683,9 @@ export default function App() {
       }> = [];
 
       if (opts?.referenceOnly) {
+        const invalidExtFiles = normalizedEntries.filter(
+          (it) => !it.file.name.startsWith('~$') && !/\.(xlsx|xls|csv)$/i.test(it.file.name)
+        );
         const pathByFile = new Map<File, string>();
         for (const e of validEntries) pathByFile.set(e.file, e.relativePath);
         const picked = pickThreeReferenceFilesFromList(
@@ -2579,12 +2728,41 @@ export default function App() {
           });
         }
         if (toStage.length === 0) {
-          showToast(
-            keepFixed
-              ? 'No matching extra required files found (kept fixed All City Cold.csv).'
-              : 'Could not find matching Extra Required Files in that folder.'
-          );
+          const sampleBad = [...picked.otherFiles, ...invalidExtFiles.map((e) => e.file)]
+            .slice(0, 3)
+            .map((f) => f.name)
+            .join(', ');
+          const message = keepFixed
+            ? `Invalid Extra Required Files selection${sampleBad ? ` (${sampleBad})` : ''}. No matching files found (kept fixed All City Cold.csv). Expected: Main Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.`
+            : `Invalid Extra Required Files selection${sampleBad ? ` (${sampleBad})` : ''}. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.`;
+          setCombineError(message);
+          setExtraFolderStatus({
+            kind: 'error',
+            folderName: picked.folderName,
+            message,
+            missingRoles: keepFixed
+              ? ['mainCohort', 'metabaseDnd', 'kamTagged', 'manualExclude']
+              : ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+            scannedSpreadsheetCount: validEntries.length,
+          });
+          showToast(message);
           return;
+        }
+        if (picked.otherFiles.length > 0 || invalidExtFiles.length > 0) {
+          const sampleIgnored = [...picked.otherFiles, ...invalidExtFiles.map((e) => e.file)]
+            .slice(0, 3)
+            .map((f) => f.name)
+            .join(', ');
+          const totalIgnored = picked.otherFiles.length + invalidExtFiles.length;
+          setExtraFolderStatus({
+            kind: 'warning',
+            folderName: picked.folderName,
+            message: `Staged ${toStage.length} valid Extra Required File${toStage.length === 1 ? '' : 's'}. Ignored ${totalIgnored} unexpected file${totalIgnored === 1 ? '' : 's'}: ${sampleIgnored}${totalIgnored > 3 ? '…' : ''}.`,
+            missingRoles: [],
+            scannedSpreadsheetCount: validEntries.length,
+          });
+        } else {
+          setExtraFolderStatus(null);
         }
       } else {
         for (const entry of validEntries) {
@@ -2760,6 +2938,15 @@ export default function App() {
   const handleClearCombinerFiles = useCallback(() => {
     combinerPreviewReqIdRef.current++;
     customerMappingPageReqIdRef.current++;
+    if (rawZipWorkerRef.current) {
+      rawZipWorkerRef.current.terminate();
+      rawZipWorkerRef.current = null;
+    }
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    revokePendingDownloadUrlsLazy();
     if (combinerPoolModulePromise) {
       void combinerPoolModulePromise.then((pool) => {
         pool.destroyCombinerPool();
@@ -2767,16 +2954,10 @@ export default function App() {
       });
     }
     setInspectBatchProgress(null);
-    if (workerRef.current) {
-      workerRef.current.postMessage({ type: 'CLEAR_COMBINER_CACHE' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'ordered' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'mainCohort' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'allCityCold' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'metabaseDnd' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'kamTagged' });
-      workerRef.current.postMessage({ type: 'CLEAR_REFERENCE_FILE', role: 'manualExclude' });
-    }
     setCombinerFiles([]);
+    setAllExportRowCounts({});
+    setRawZipExportStats(null);
+    setCombinerResetVersion((v) => v + 1);
     setStagedCombinerFiles([]);
     setCombinerColumns([]);
     setCombinerSelectedColId(null);
@@ -4142,10 +4323,23 @@ export default function App() {
     [customerMappingStats]
   );
 
+  const handleCancelAllExport = useCallback(() => {
+    if (rawZipWorkerRef.current) {
+      rawZipWorkerRef.current.terminate();
+      rawZipWorkerRef.current = null;
+    }
+    if (workerRef.current) {
+      workerRef.current.postMessage({ type: 'CANCEL_ALL_EXPORT' });
+    }
+    revokePendingDownloadUrlsLazy();
+    setActiveAllExportKey(null);
+    setAllExportProgress(null);
+    showToast('Export cancelled');
+  }, [showToast]);
+
   const handleExportAllFilesItem = useCallback(
     (key: AllExportFileKey, format: ExportFormat) => {
       if (combinerFiles.length === 0) return;
-      const worker = ensureWorker();
       const customCols = combinerColumnsRef.current;
       setAllExportError(null);
       setActiveAllExportKey(key);
@@ -4154,7 +4348,8 @@ export default function App() {
         phase: 'Preparing export…',
         percent: 2,
       });
-      worker.postMessage({
+
+      const payload = {
         type: 'EXPORT_ALL_FILES_ITEM',
         key,
         format,
@@ -4165,7 +4360,100 @@ export default function App() {
         wrapupMap: combinerWrapupMap,
         customColumns: customCols.length > 0 ? customCols : undefined,
         autoFix: combinerAutoFixRef.current,
-      });
+      };
+
+      if (key === 'combinedRawZip') {
+        if (rawZipWorkerRef.current) {
+          rawZipWorkerRef.current.terminate();
+          rawZipWorkerRef.current = null;
+        }
+        const zipWorker = new Worker(new URL('./workers/dataWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        rawZipWorkerRef.current = zipWorker;
+        const cleanupZipWorker = () => {
+          if (rawZipWorkerRef.current === zipWorker) {
+            rawZipWorkerRef.current = null;
+          }
+          zipWorker.terminate();
+        };
+        zipWorker.onmessage = (event: MessageEvent) => {
+          const msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'ALL_EXPORT_FILES_PROGRESS') {
+            setAllExportProgress({
+              key: msg.key as AllExportFileKey,
+              phase: msg.phase,
+              percent: msg.percent ?? 0,
+              rowsDone: msg.rowsDone,
+              totalRows: msg.totalRows,
+            });
+          } else if (msg.type === 'ALL_EXPORT_FILES_READY') {
+            cleanupZipWorker();
+            if (msg.blob) {
+              triggerDownloadLazy(msg.blob, msg.fileName);
+            }
+            if (typeof msg.totalRows === 'number') {
+              setAllExportRowCounts((prev) => ({ ...prev, combinedRawZip: msg.totalRows }));
+            }
+            const nextStats: RawZipExportStats = {
+              sourceFileCount:
+                typeof msg.sourceFileCount === 'number'
+                  ? msg.sourceFileCount
+                  : combinerFiles.length,
+              expectedFileCount:
+                typeof msg.expectedFileCount === 'number'
+                  ? msg.expectedFileCount
+                  : combinerFiles.length,
+              rowsBeforeDedup:
+                typeof msg.rowsBeforeDedup === 'number'
+                  ? msg.rowsBeforeDedup
+                  : (msg.totalRows ?? 0),
+              duplicatesRemoved:
+                typeof msg.duplicatesRemoved === 'number' ? msg.duplicatesRemoved : 0,
+              rowsAfterDedup: typeof msg.totalRows === 'number' ? msg.totalRows : 0,
+              minDateTime: msg.minDate ?? null,
+              maxDateTime: msg.maxDate ?? null,
+            };
+            setRawZipExportStats(nextStats);
+            setActiveAllExportKey(null);
+            setAllExportProgress(null);
+            setAllExportError(null);
+            showToast(
+              `Downloaded ${msg.fileName} · ${nextStats.sourceFileCount}/${nextStats.expectedFileCount} files · ${nextStats.rowsBeforeDedup.toLocaleString()} → ${nextStats.rowsAfterDedup.toLocaleString()} rows${
+                nextStats.duplicatesRemoved > 0
+                  ? ` (${nextStats.duplicatesRemoved.toLocaleString()} dupes removed)`
+                  : ''
+              }`
+            );
+          } else if (msg.type === 'ALL_EXPORT_FILES_CANCELLED') {
+            cleanupZipWorker();
+            setActiveAllExportKey(null);
+            setAllExportProgress(null);
+            showToast('Export cancelled');
+          } else if (msg.type === 'ALL_EXPORT_FILES_ERROR') {
+            cleanupZipWorker();
+            const message = msg.message || 'Could not export Combined Raw Data ZIP.';
+            setActiveAllExportKey(null);
+            setAllExportProgress(null);
+            setAllExportError(message);
+            showToast(message);
+          }
+        };
+        zipWorker.onerror = (ev) => {
+          cleanupZipWorker();
+          const message = ev.message || 'Combined Raw Data ZIP worker failed.';
+          setActiveAllExportKey(null);
+          setAllExportProgress(null);
+          setAllExportError(message);
+          showToast(message);
+        };
+        zipWorker.postMessage(payload);
+        return;
+      }
+
+      const worker = ensureWorker();
+      worker.postMessage(payload);
     },
     [
       combinerFiles,
@@ -4174,6 +4462,7 @@ export default function App() {
       combinerOverrides,
       combinerWrapupMap,
       ensureWorker,
+      showToast,
     ]
   );
 
@@ -4303,9 +4592,19 @@ export default function App() {
                 !referenceFiles.ordered &&
                 !referenceFiles.mainCohort &&
                 !referenceFiles.allCityCold &&
+                !referenceFiles.metabaseDnd &&
+                !referenceFiles.kamTagged &&
+                !referenceFiles.manualExclude &&
                 !referenceLoading.ordered &&
                 !referenceLoading.mainCohort &&
-                !referenceLoading.allCityCold
+                !referenceLoading.allCityCold &&
+                !extraFolderStatus &&
+                !combineError &&
+                !isCombining &&
+                !isCombiningAll &&
+                !isScanningErrors &&
+                !isBuildingCustomerMapping &&
+                !activeAllExportKey
               }
               onClick={handleClearCombinerFiles}
               title="Reset tab & remove all uploaded and reference files"
@@ -4407,6 +4706,9 @@ export default function App() {
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
             activeAllExportKey={activeAllExportKey}
+            allExportProgress={allExportProgress}
+            allExportRowCounts={allExportRowCounts}
+            rawZipStats={rawZipExportStats}
             activeAllExportPreviewKey={activeAllExportPreviewKey}
             isLoadingAllExportPreview={isLoadingAllExportPreview}
             allExportPreview={allExportPreview}
@@ -4415,6 +4717,7 @@ export default function App() {
             onCloseAllExportPreview={handleCloseAllExportPreview}
             onExportAllFile={handleExportAllFilesItem}
             onExportWorkbook={handleExportWorkbook}
+            onCancelAllExport={handleCancelAllExport}
             onDismissAllExportError={() => setAllExportError(null)}
             orderedCustomerRef={orderedCustomerRef}
             isLoadingOrderedCustomer={isLoadingOrderedCustomer}
@@ -4428,6 +4731,8 @@ export default function App() {
             allCityColdFixed={allCityColdFixed}
             extraFolderName={extraFolderName}
             extraFolderPaths={extraFolderPaths}
+            extraFolderStatus={extraFolderStatus}
+            resetVersion={combinerResetVersion}
             onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
             onUploadReferenceFile={handleLoadReferenceFile}
             onClearReferenceFile={handleClearReferenceFile}
@@ -4734,13 +5039,19 @@ export default function App() {
                   }}
                 />
               </div>
-              <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#64748b]">
+              <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-[#64748b]">
                 <span className="font-mono tabular-nums">
                   {allExportProgress.totalRows !== undefined
                     ? `${(allExportProgress.rowsDone ?? 0).toLocaleString()} / ${allExportProgress.totalRows.toLocaleString()} rows`
                     : 'All Export Files'}
                 </span>
-                <span className="text-[#15803d] font-medium">Preparing download</span>
+                <button
+                  type="button"
+                  onClick={handleCancelAllExport}
+                  className="px-2 py-0.5 rounded-md border border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2] font-semibold transition-colors cursor-pointer shrink-0"
+                >
+                  Cancel
+                </button>
               </div>
             </>
           ) : exportProgress ? (

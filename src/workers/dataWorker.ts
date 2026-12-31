@@ -153,6 +153,7 @@ let sampleMatrix: string[][] = [];
 let activePageRequestId = 0;
 let activeCombinerPreviewReqId = 0;
 let activeSingleErrorScanId = 0;
+let activeExportAbortSignal: { aborted: boolean } = { aborted: false };
 
 interface CachedCombinerFileIndex {
   id: string;
@@ -3275,6 +3276,24 @@ interface RawZipExportConfig {
   emitAllExportKey: AllExportFileKey;
 }
 
+/**
+ * Quote-aware CSV line finder so embedded newlines inside quoted fields
+ * are never split into broken rows or silently dropped across chunk boundaries.
+ */
+function findNextCsvLineEnd(text: string, start: number): number {
+  const len = text.length;
+  let inQuotes = false;
+  for (let i = start; i < len; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 34 /* " */) {
+      inQuotes = !inQuotes;
+    } else if (ch === 10 /* \n */ && !inQuotes) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 async function combineMultipleFiles(
   files: CombinerFileInput[],
   format: ExportFormat,
@@ -3367,8 +3386,9 @@ async function combineMultipleFiles(
       self.postMessage({
         type: 'ALL_EXPORT_FILES_PROGRESS',
         key: rawZipConfig.emitAllExportKey,
-        phase: 'Preparing combined raw CSV…',
+        phase: 'Reading & bucketing combined raw data…',
         percent: 8,
+        rowsDone: 0,
       });
     } else {
       if (fileHandle) {
@@ -3498,6 +3518,8 @@ async function combineMultipleFiles(
 
   const totalCombineBytes = Math.max(1, files.reduce((s, item) => s + item.file.size, 0));
   let completedCombineBytes = 0;
+  let filesProcessed = 0;
+  const missingFileNames: string[] = [];
 
   for (let f = 0; f < files.length; f++) {
     const { id: fileId, file } = files[f];
@@ -3550,12 +3572,15 @@ async function combineMultipleFiles(
         };
 
         while (byteOffset < file.size) {
+          if (rawZipConfig && activeExportAbortSignal.aborted) {
+            throw new DOMException('Export cancelled', 'AbortError');
+          }
           const end = Math.min(file.size, byteOffset + CHUNK);
           const buf = await file.slice(byteOffset, end).arrayBuffer();
           const text = leftover + decoder.decode(buf, { stream: end < file.size });
           let pos = 0;
           while (pos < text.length) {
-            const nl = text.indexOf('\n', pos);
+            const nl = findNextCsvLineEnd(text, pos);
             if (nl === -1) break;
             handleCombineRange(text, pos, nl);
             pos = nl + 1;
@@ -3571,14 +3596,25 @@ async function combineMultipleFiles(
           const now = performance.now();
           if (now - lastEmit > 140) {
             const pct = 5 + Math.round(((completedCombineBytes + byteOffset) / totalCombineBytes) * 55);
-            self.postMessage({
-              type: 'COMBINE_PROGRESS',
-              phase: `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`,
-              rowsCombined: totalInputValidRows,
-              fileIndex: f + 1,
-              totalFiles: files.length,
-              percent: Math.min(60, pct),
-            });
+            const phaseMsg = `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`;
+            if (rawZipConfig) {
+              self.postMessage({
+                type: 'ALL_EXPORT_FILES_PROGRESS',
+                key: rawZipConfig.emitAllExportKey,
+                phase: phaseMsg,
+                rowsDone: totalInputValidRows,
+                percent: Math.min(56, Math.max(8, Math.round(8 + ((pct - 5) / 55) * 48))),
+              });
+            } else {
+              self.postMessage({
+                type: 'COMBINE_PROGRESS',
+                phase: phaseMsg,
+                rowsCombined: totalInputValidRows,
+                fileIndex: f + 1,
+                totalFiles: files.length,
+                percent: Math.min(60, pct),
+              });
+            }
             lastEmit = now;
           }
         }
@@ -3589,14 +3625,25 @@ async function combineMultipleFiles(
         completedCombineBytes += file.size;
       } else {
         const startPct = 5 + Math.round((completedCombineBytes / totalCombineBytes) * 55);
-        self.postMessage({
-          type: 'COMBINE_PROGRESS',
-          phase: `Reading Excel (${f + 1}/${files.length}): ${file.name}`,
-          rowsCombined: totalInputValidRows,
-          fileIndex: f + 1,
-          totalFiles: files.length,
-          percent: Math.min(60, startPct),
-        });
+        const startPhase = `Reading Excel (${f + 1}/${files.length}): ${file.name}`;
+        if (rawZipConfig) {
+          self.postMessage({
+            type: 'ALL_EXPORT_FILES_PROGRESS',
+            key: rawZipConfig.emitAllExportKey,
+            phase: startPhase,
+            rowsDone: totalInputValidRows,
+            percent: Math.min(56, Math.max(8, Math.round(8 + ((startPct - 5) / 55) * 48))),
+          });
+        } else {
+          self.postMessage({
+            type: 'COMBINE_PROGRESS',
+            phase: startPhase,
+            rowsCombined: totalInputValidRows,
+            fileIndex: f + 1,
+            totalFiles: files.length,
+            percent: Math.min(60, startPct),
+          });
+        }
 
         const ex = await ensureExcelLoadedForCombinerPreview(fileId, file);
         const fileHeaders = ex.headers;
@@ -3654,18 +3701,32 @@ async function combineMultipleFiles(
               stageAlignedRow(f, fileId, physIdx, aligned, fileColumns, fileTimeCtx, hasMsisdnCol);
             }
             if ((i & 32767) === 0) {
+              if (rawZipConfig && activeExportAbortSignal.aborted) {
+                throw new DOMException('Export cancelled', 'AbortError');
+              }
               const now = performance.now();
               if (now - lastEmit > 140) {
                 const bytesFrac = completedCombineBytes + file.size * ((i + 1) / Math.max(1, iterTotal));
                 const pct = 5 + Math.round((bytesFrac / totalCombineBytes) * 55);
-                self.postMessage({
-                  type: 'COMBINE_PROGRESS',
-                  phase: `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`,
-                  rowsCombined: totalInputValidRows,
-                  fileIndex: f + 1,
-                  totalFiles: files.length,
-                  percent: Math.min(60, pct),
-                });
+                const phaseMsg = `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`;
+                if (rawZipConfig) {
+                  self.postMessage({
+                    type: 'ALL_EXPORT_FILES_PROGRESS',
+                    key: rawZipConfig.emitAllExportKey,
+                    phase: phaseMsg,
+                    rowsDone: totalInputValidRows,
+                    percent: Math.min(56, Math.max(8, Math.round(8 + ((pct - 5) / 55) * 48))),
+                  });
+                } else {
+                  self.postMessage({
+                    type: 'COMBINE_PROGRESS',
+                    phase: phaseMsg,
+                    rowsCombined: totalInputValidRows,
+                    fileIndex: f + 1,
+                    totalFiles: files.length,
+                    percent: Math.min(60, pct),
+                  });
+                }
                 lastEmit = now;
               }
             }
@@ -3673,10 +3734,23 @@ async function combineMultipleFiles(
         }
         completedCombineBytes += file.size;
       }
+      filesProcessed++;
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      missingFileNames.push(file.name);
       const msg = err instanceof Error ? err.message : 'Unable to read file';
       throw new Error(`[${file.name}] ${msg}`);
     }
+  }
+
+  if (filesProcessed !== files.length) {
+    throw new Error(
+      `Incomplete merge prevented: processed ${filesProcessed}/${files.length} files${
+        missingFileNames.length > 0 ? ` (failed: ${missingFileNames.join(', ')})` : ''
+      }.`
+    );
   }
 
   for (const [k, st] of bucketActive.entries()) {
@@ -3715,6 +3789,9 @@ async function combineMultipleFiles(
   }
 
   for (let bi = 0; bi < sortedBucketKeys.length; bi++) {
+    if (rawZipConfig && activeExportAbortSignal.aborted) {
+      throw new DOMException('Export cancelled', 'AbortError');
+    }
     const bKey = sortedBucketKeys[bi];
     const blobs = bucketBlobs.get(bKey) ?? [];
     bucketBlobs.delete(bKey);
@@ -3841,21 +3918,36 @@ async function combineMultipleFiles(
 
     const now = performance.now();
     if (now - lastEmit > 140 || bi === sortedBucketKeys.length - 1) {
-      const pct =
-        61 +
-        Math.round(
-          (processedInputRows / Math.max(1, totalInputValidRows)) * (format === 'xlsx' ? 33 : 37)
-        );
-      self.postMessage({
-        type: 'COMBINE_PROGRESS',
-        phase: `Sorting by date & removing duplicates… (${totalCombinedRows.toLocaleString()} kept${duplicatesRemoved > 0 ? `, ${duplicatesRemoved.toLocaleString()} dupes removed` : ''})`,
-        rowsCombined: totalCombinedRows,
-        fileIndex: files.length,
-        totalFiles: files.length,
-        percent: Math.min(format === 'xlsx' ? 94 : 98, pct),
-      });
+      const ratio = processedInputRows / Math.max(1, totalInputValidRows);
+      const phaseMsg = `Sorting by date & removing duplicates… (${totalCombinedRows.toLocaleString()} kept${duplicatesRemoved > 0 ? `, ${duplicatesRemoved.toLocaleString()} dupes removed` : ''})`;
+      if (rawZipConfig) {
+        self.postMessage({
+          type: 'ALL_EXPORT_FILES_PROGRESS',
+          key: rawZipConfig.emitAllExportKey,
+          phase: phaseMsg,
+          rowsDone: totalCombinedRows,
+          totalRows: totalInputValidRows,
+          percent: Math.min(86, 56 + Math.round(ratio * 30)),
+        });
+      } else {
+        const pct = 61 + Math.round(ratio * (format === 'xlsx' ? 33 : 37));
+        self.postMessage({
+          type: 'COMBINE_PROGRESS',
+          phase: phaseMsg,
+          rowsCombined: totalCombinedRows,
+          fileIndex: files.length,
+          totalFiles: files.length,
+          percent: Math.min(format === 'xlsx' ? 94 : 98, pct),
+        });
+      }
       lastEmit = now;
     }
+  }
+
+  if (processedInputRows !== totalInputValidRows) {
+    throw new Error(
+      `Incomplete merge prevented: processed ${processedInputRows.toLocaleString()} of ${totalInputValidRows.toLocaleString()} valid rows.`
+    );
   }
 
   const minDate = Number.isFinite(minTs) ? formatTimestampUtc(minTs) : null;
@@ -3863,7 +3955,7 @@ async function combineMultipleFiles(
 
   if (format === 'csv') {
     if (csvBuf.length > 0) {
-      const tailStr = csvBuf.join('\r\n');
+      const tailStr = csvBuf.join('\r\n') + '\r\n';
       if (rawZipConfig) {
         zipCsvChunks.push(encoder.encode(tailStr));
       } else if (writable) {
@@ -3873,16 +3965,53 @@ async function combineMultipleFiles(
       }
     }
     if (rawZipConfig) {
+      if (activeExportAbortSignal.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
       self.postMessage({
         type: 'ALL_EXPORT_FILES_PROGRESS',
         key: rawZipConfig.emitAllExportKey,
-        phase: `Packaging ${rawZipConfig.innerFileName} into ZIP…`,
-        percent: 95,
+        phase: `Checksumming ${rawZipConfig.innerFileName}…`,
+        percent: 87,
         rowsDone: totalCombinedRows,
         totalRows: totalCombinedRows,
       });
       const zip = new StreamingZipBuilder();
-      await zip.addEntryFromChunks(rawZipConfig.innerFileName, zipCsvChunks);
+      await zip.addEntryFromChunks(rawZipConfig.innerFileName, zipCsvChunks, false, {
+        signal: activeExportAbortSignal,
+        onProgress: (stage, frac) => {
+          if (stage === 'crc') {
+            self.postMessage({
+              type: 'ALL_EXPORT_FILES_PROGRESS',
+              key: rawZipConfig.emitAllExportKey,
+              phase: `Checksumming ${rawZipConfig.innerFileName}…`,
+              percent: Math.min(91, 87 + Math.round(frac * 4)),
+              rowsDone: totalCombinedRows,
+              totalRows: totalCombinedRows,
+            });
+          } else {
+            self.postMessage({
+              type: 'ALL_EXPORT_FILES_PROGRESS',
+              key: rawZipConfig.emitAllExportKey,
+              phase: `Compressing ${rawZipConfig.zipFileName}…`,
+              percent: Math.min(98, 91 + Math.round(frac * 7)),
+              rowsDone: totalCombinedRows,
+              totalRows: totalCombinedRows,
+            });
+          }
+        },
+      });
+      if (activeExportAbortSignal.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
+      self.postMessage({
+        type: 'ALL_EXPORT_FILES_PROGRESS',
+        key: rawZipConfig.emitAllExportKey,
+        phase: 'Finalizing ZIP download…',
+        percent: 99,
+        rowsDone: totalCombinedRows,
+        totalRows: totalCombinedRows,
+      });
       const blob = zip.buildBlob('application/zip');
       self.postMessage({
         type: 'ALL_EXPORT_FILES_READY',
@@ -3890,6 +4019,12 @@ async function combineMultipleFiles(
         blob,
         fileName: rawZipConfig.zipFileName,
         totalRows: totalCombinedRows,
+        rowsBeforeDedup: totalInputValidRows,
+        duplicatesRemoved,
+        sourceFileCount: filesProcessed,
+        expectedFileCount: files.length,
+        minDate,
+        maxDate,
         splitSheets: 1,
       });
       return;
@@ -6545,8 +6680,17 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   let finalCallStatus80Plus = 0;
   let finalCallStatusNoAns = 0;
   let totalTsOrder = 0;
+  let totalOrderCount = 0;
   let totalNotRequiredNow = 0;
   let notRequiredNowCustomers = 0;
+  let totalDisconnectedCalls = 0;
+  let totalS30 = 0;
+  let totalS30Plus = 0;
+  let totalS45Plus = 0;
+  let totalS80Plus = 0;
+  let totalMorning = 0;
+  let totalNoon = 0;
+  let totalEvening = 0;
   let outOfAreaCount = 0;
   let neverCallAgainCount = 0;
 
@@ -6915,6 +7059,17 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     if (tsOrderNum !== null && Number.isFinite(tsOrderNum)) {
       totalTsOrder += tsOrderNum;
     }
+    if (orderCountNum !== null && Number.isFinite(orderCountNum)) {
+      totalOrderCount += orderCountNum;
+    }
+    totalS30 += store.s30[i];
+    totalS30Plus += store.s30Plus[i];
+    totalS45Plus += store.s45Plus[i];
+    totalS80Plus += store.s80Plus[i];
+    totalMorning += store.morning[i];
+    totalNoon += store.noon[i];
+    totalEvening += store.evening[i];
+    totalDisconnectedCalls += store.disconnectedCall[i];
     const nrnCount = store.notRequiredNow[i];
     if (nrnCount > 0) {
       totalNotRequiredNow += nrnCount;
@@ -7144,6 +7299,15 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     notRequiredNowCustomers,
     outOfArea: outOfAreaCount,
     neverCallAgain: neverCallAgainCount,
+    totalS30,
+    totalS30Plus,
+    totalS45Plus,
+    totalS80Plus,
+    totalMorning,
+    totalNoon,
+    totalEvening,
+    totalOrderCount,
+    totalDisconnectedCalls,
     timePeriodBreakdown: sortTimePeriod(timePeriodMap),
     answerRatioBreakdown: ansRatioLabels.map((label, idx) => ({
       label,
@@ -12037,7 +12201,17 @@ function buildAllOutputPrecomputedCache(store: CustomerMappingStore): AllOutputP
   const allDnd = computeAllDndRows(store);
   const dispositionWise = computeDispositionWiseRows(store);
   const uniqueDisposition = dispositionWise.map(([label]) => label);
-  return { allDnd, dispositionWise, uniqueDisposition };
+  const result = { allDnd, dispositionWise, uniqueDisposition };
+  self.postMessage({
+    type: 'ALL_OUTPUT_COUNTS_READY',
+    counts: {
+      allDnd: allDnd.length,
+      dispositionWise: dispositionWise.length,
+      uniqueDisposition: uniqueDisposition.length,
+      allOutputData: allDnd.length + dispositionWise.length + uniqueDisposition.length,
+    },
+  });
+  return result;
 }
 
 function getAllOutputCachedData(store: CustomerMappingStore): AllOutputPrecomputedCache {
@@ -12767,6 +12941,12 @@ async function previewAllFilesItem(params: {
         headers,
         rows,
         totalRows: plan.totalUniqueRows,
+        rowsBeforeDedup: plan.totalUniqueRows + plan.duplicatesRemoved,
+        duplicatesRemoved: plan.duplicatesRemoved,
+        sourceFileCount: files.length,
+        expectedFileCount: files.length,
+        minDateTime: plan.minDate,
+        maxDateTime: plan.maxDate,
         truncated: plan.totalUniqueRows > limit,
       });
       return;
@@ -12777,9 +12957,23 @@ async function previewAllFilesItem(params: {
     const headers = keepIndices.map((i) => unifiedHeaders[i]);
     const rows: string[][] = [];
     let totalRowsEst = 0;
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    let fallbackMinDate: string | null = null;
+    let fallbackMaxDate: string | null = null;
     for (let f = 0; f < files.length; f++) {
       const meta = await ensureCombinerFileIndexed(files[f].id, files[f].file);
       totalRowsEst += meta.rowCount;
+      if (meta.minTimestamp !== undefined && meta.minTimestamp !== null && Number.isFinite(meta.minTimestamp)) {
+        if (meta.minTimestamp < minTs) minTs = meta.minTimestamp;
+      } else if (meta.minDate && (!fallbackMinDate || meta.minDate < fallbackMinDate)) {
+        fallbackMinDate = meta.minDate;
+      }
+      if (meta.maxTimestamp !== undefined && meta.maxTimestamp !== null && Number.isFinite(meta.maxTimestamp)) {
+        if (meta.maxTimestamp > maxTs) maxTs = meta.maxTimestamp;
+      } else if (meta.maxDate && (!fallbackMaxDate || meta.maxDate > fallbackMaxDate)) {
+        fallbackMaxDate = meta.maxDate;
+      }
       if (rows.length >= ALL_EXPORT_PREVIEW_ROW_LIMIT) continue;
       const map = meta.headers.map((h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1);
       const take = Math.min(meta.rowCount, ALL_EXPORT_PREVIEW_ROW_LIMIT - rows.length);
@@ -12814,6 +13008,8 @@ async function previewAllFilesItem(params: {
         }
       }
     }
+    const minDateTime = Number.isFinite(minTs) ? formatTimestampUtc(minTs) : fallbackMinDate;
+    const maxDateTime = Number.isFinite(maxTs) ? formatTimestampUtc(maxTs) : fallbackMaxDate;
     self.postMessage({
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
       key,
@@ -12822,6 +13018,11 @@ async function previewAllFilesItem(params: {
       headers,
       rows,
       totalRows: totalRowsEst,
+      rowsBeforeDedup: totalRowsEst,
+      sourceFileCount: files.length,
+      expectedFileCount: files.length,
+      minDateTime,
+      maxDateTime,
       truncated: totalRowsEst > rows.length,
     });
     return;
@@ -14724,7 +14925,13 @@ self.onmessage = async (e: MessageEvent) => {
         break;
       }
 
+      case 'CANCEL_ALL_EXPORT': {
+        activeExportAbortSignal.aborted = true;
+        break;
+      }
+
       case 'EXPORT_ALL_FILES_ITEM': {
+        activeExportAbortSignal = { aborted: false };
         try {
           await exportAllFilesItem({
             key: msg.key as AllExportFileKey,
@@ -14738,14 +14945,21 @@ self.onmessage = async (e: MessageEvent) => {
             autoFix: msg.autoFix as CombinedAutoFixOptions | undefined,
           });
         } catch (err) {
-          self.postMessage({
-            type: 'ALL_EXPORT_FILES_ERROR',
-            key: msg.key as AllExportFileKey,
-            message:
-              err instanceof Error && err.message
-                ? err.message
-                : 'Failed to export requested file.',
-          });
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            self.postMessage({
+              type: 'ALL_EXPORT_FILES_CANCELLED',
+              key: msg.key as AllExportFileKey,
+            });
+          } else {
+            self.postMessage({
+              type: 'ALL_EXPORT_FILES_ERROR',
+              key: msg.key as AllExportFileKey,
+              message:
+                err instanceof Error && err.message
+                  ? err.message
+                  : 'Failed to export requested file.',
+            });
+          }
         }
         break;
       }

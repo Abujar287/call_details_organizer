@@ -447,6 +447,15 @@ export interface CustomerMappingCombinedSummary {
   notRequiredNowCustomers: number;
   outOfArea: number;
   neverCallAgain: number;
+  totalS30?: number;
+  totalS30Plus?: number;
+  totalS45Plus?: number;
+  totalS80Plus?: number;
+  totalMorning?: number;
+  totalNoon?: number;
+  totalEvening?: number;
+  totalOrderCount?: number;
+  totalDisconnectedCalls?: number;
   timePeriodBreakdown?: SummaryBreakdownItem[];
   answerRatioBreakdown?: SummaryBreakdownItem[];
   categoryBreakdown?: SummaryBreakdownItem[];
@@ -513,6 +522,16 @@ export interface AllExportSheetData {
   totalRows: number;
 }
 
+export interface RawZipExportStats {
+  sourceFileCount: number;
+  expectedFileCount: number;
+  rowsBeforeDedup: number;
+  duplicatesRemoved: number;
+  rowsAfterDedup: number;
+  minDateTime?: string | null;
+  maxDateTime?: string | null;
+}
+
 export interface AllExportPreviewData {
   key: AllExportFileKey;
   title: string;
@@ -523,6 +542,12 @@ export interface AllExportPreviewData {
   truncated: boolean;
   sheets?: AllExportSheetData[];
   activeSheet?: string;
+  minDateTime?: string | null;
+  maxDateTime?: string | null;
+  sourceFileCount?: number;
+  expectedFileCount?: number;
+  rowsBeforeDedup?: number;
+  duplicatesRemoved?: number;
 }
 
 export interface CombinedErrorRow {

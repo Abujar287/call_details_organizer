@@ -40,6 +40,7 @@ import {
   type CustomerMappingSortField,
   AllExportFileKey,
   AllExportPreviewData,
+  AllExportProgressState,
   ColumnConfig,
   CombinedAutoFixOptions,
   CombinedErrorRow,
@@ -54,6 +55,7 @@ import {
   FixAllSummary,
   OrderedCustomerRefMeta,
   ParseProgress,
+  RawZipExportStats,
   ReferenceFilesMetaMap,
   RowOverrideMap,
   StagedImportFile,
@@ -61,6 +63,7 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
+import type { OrganizerFolderScanStatus } from './OrganizerWorkspace';
 import { getExpectedFormatMismatch } from '../utils/schemaMismatch';
 
 const SchemaPanel = lazy(() =>
@@ -333,6 +336,8 @@ interface CombinerViewProps {
   allCityColdFixed?: boolean;
   extraFolderName?: string | null;
   extraFolderPaths?: Partial<Record<ReferenceFileRole, string>>;
+  extraFolderStatus?: OrganizerFolderScanStatus | null;
+  resetVersion?: number;
   onToggleAllCityColdFixed?: () => void;
   onUploadReferenceFile?: (role: ReferenceFileRole, file: File) => void;
   onClearReferenceFile?: (role: ReferenceFileRole) => void;
@@ -345,6 +350,9 @@ interface CombinerViewProps {
   onOpenLeadStatusMapping?: () => void;
   // All Export Files (4 independent exports)
   activeAllExportKey?: AllExportFileKey | null;
+  allExportProgress?: AllExportProgressState | null;
+  allExportRowCounts?: Partial<Record<AllExportFileKey, number>>;
+  rawZipStats?: RawZipExportStats | null;
   activeAllExportPreviewKey?: AllExportFileKey | null;
   isLoadingAllExportPreview?: boolean;
   allExportPreview?: AllExportPreviewData | null;
@@ -353,6 +361,7 @@ interface CombinerViewProps {
   onCloseAllExportPreview?: () => void;
   onExportAllFile?: (key: AllExportFileKey, format: ExportFormat) => void;
   onExportWorkbook?: (name: 'all_output_data' | 'dnd') => void;
+  onCancelAllExport?: () => void;
   onDismissAllExportError?: () => void;
   // Combine & export
   onCombine: (opts: {
@@ -444,7 +453,7 @@ async function extractDroppedSpreadsheetFiles(dt: DataTransfer): Promise<Resolve
       const nested = await Promise.all(entries.map((entry) => collectFilesFromEntry(entry)));
       const flat = nested.flat();
       const valid = flat.filter(
-        (item) => !item.file.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(item.file.name)
+        (item) => !item.file.name.startsWith('~$') && /\.(xlsx|xls|csv|zip)$/i.test(item.file.name)
       );
       if (valid.length > 0) return valid;
       if (flat.length > 0) return flat;
@@ -715,6 +724,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   allCityColdFixed: _allCityColdFixed = true,
   extraFolderName = null,
   extraFolderPaths,
+  extraFolderStatus = null,
+  resetVersion = 0,
   onToggleAllCityColdFixed: _onToggleAllCityColdFixed,
   onUploadReferenceFile,
   onClearReferenceFile: _onClearReferenceFile,
@@ -726,6 +737,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onApplyLeadStatusMapping,
   onOpenLeadStatusMapping,
   activeAllExportKey = null,
+  allExportProgress = null,
+  allExportRowCounts,
+  rawZipStats = null,
   activeAllExportPreviewKey = null,
   isLoadingAllExportPreview = false,
   allExportPreview = null,
@@ -734,6 +748,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   onCloseAllExportPreview,
   onExportAllFile,
   onExportWorkbook,
+  onCancelAllExport,
   onDismissAllExportError,
   onCombine,
   isCombining,
@@ -767,6 +782,23 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [combinedRefreshTick, setCombinedRefreshTick] = useState(0);
   const [extraRequiredLocked, setExtraRequiredLocked] = useState(false);
   const autoAppliedWrapupRef = useRef(false);
+  useEffect(() => {
+    if (resetVersion === 0) return;
+    setExtraRequiredLocked(false);
+    setSubTab('files');
+    setPreCombinedSig('');
+    setSelectedFileId(undefined);
+    autoAppliedWrapupRef.current = false;
+    filePreviewCacheRef.current.clear();
+    combinedPreviewCacheRef.current.clear();
+    cmPageCacheRef.current.clear();
+    lastPreviewCacheFilesSigRef.current = '';
+    lastCombinedCacheSigRef.current = '';
+    lastCombinedBaseSigRef.current = '';
+    lastCombinedColsSigRef.current = '';
+    lastCmQueryKeyRef.current = '';
+    lastCmStatsRef.current = null;
+  }, [resetVersion]);
   const [isDraggingUpload, setIsDraggingUpload] = useState(false);
   const [draggedFileId, setDraggedFileId] = useState<string | null>(null);
   const [dragOverFileId, setDragOverFileId] = useState<string | null>(null);
@@ -1713,7 +1745,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         ref={inputRef}
         type="file"
         multiple
-        accept=".xlsx,.xls,.csv"
+        accept=".xlsx,.xls,.csv,.zip"
         onChange={(e) => {
           if (e.target.files?.length) {
             const snapshot = Array.from(e.target.files);
@@ -1738,7 +1770,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) {
-            setExtraRequiredLocked(true);
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
             if (onStageFiles) {
@@ -2089,6 +2120,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     style={{ width: `${Math.min(100, Math.max(2, combineAllProgress.percent))}%` }}
                   />
                 </div>
+              </div>
+            )}
+
+            {extraFolderStatus && (extraFolderStatus.kind === 'error' || extraFolderStatus.kind === 'warning') && (
+              <div
+                role="alert"
+                className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+                  extraFolderStatus.kind === 'error'
+                    ? 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
+                    : 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
+                }`}
+              >
+                <AlertTriangle
+                  className={`h-4 w-4 shrink-0 mt-0.5 ${
+                    extraFolderStatus.kind === 'error' ? 'text-[#dc2626]' : 'text-[#d97706]'
+                  }`}
+                />
+                <span className="leading-[1.45]">{extraFolderStatus.message}</span>
               </div>
             )}
 
@@ -3536,6 +3585,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               customerMappingStale={customerMappingStale}
               isBuildingCustomerMapping={isBuildingCustomerMapping}
               activeExportKey={activeAllExportKey}
+              allExportProgress={allExportProgress}
+              rowCounts={allExportRowCounts}
+              rawZipStats={rawZipStats}
               activePreviewKey={activeAllExportPreviewKey}
               isLoadingPreview={isLoadingAllExportPreview}
               previewData={allExportPreview}
@@ -3548,6 +3600,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               onClosePreview={() => onCloseAllExportPreview?.()}
               onExportFile={(key, fmt) => onExportAllFile?.(key, fmt)}
               onExportWorkbook={(name) => onExportWorkbook?.(name)}
+              onCancelExport={onCancelAllExport}
               onDismissError={onDismissAllExportError}
             />
           </Suspense>

@@ -219,29 +219,90 @@ interface ZipEntryRecord {
 
 const encoder = new TextEncoder();
 
+const DEFLATE_SLICE_BYTES = 1024 * 1024; // 1 MB slices keep CompressionStream responsive
+
 async function compressDeflateRawChunks(
-  rawChunks: Uint8Array[]
+  rawChunks: Uint8Array[],
+  totalBytes: number,
+  onProgress?: (fraction: number) => void,
+  signal?: { aborted: boolean }
 ): Promise<Uint8Array[]> {
   const cs = new CompressionStream('deflate-raw');
   const writer = cs.writable.getWriter();
   const reader = cs.readable.getReader();
 
   const out: Uint8Array[] = [];
+  let readErr: unknown = null;
   const readPromise = (async () => {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        out.push(value);
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          out.push(value);
+        }
       }
+    } catch (err) {
+      readErr = err;
     }
   })();
 
-  for (let i = 0; i < rawChunks.length; i++) {
-    await writer.write(rawChunks[i] as BufferSource);
+  let written = 0;
+  let lastEmit = performance.now();
+  try {
+    for (let i = 0; i < rawChunks.length; i++) {
+      if (signal?.aborted) {
+        try {
+          await writer.abort();
+        } catch {}
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
+      const chunk = rawChunks[i];
+      if (chunk.byteLength <= DEFLATE_SLICE_BYTES) {
+        await writer.write(chunk as BufferSource);
+        written += chunk.byteLength;
+      } else {
+        for (let off = 0; off < chunk.byteLength; off += DEFLATE_SLICE_BYTES) {
+          if (signal?.aborted) {
+            try {
+              await writer.abort();
+            } catch {}
+            try {
+              await reader.cancel();
+            } catch {}
+            throw new DOMException('Export cancelled', 'AbortError');
+          }
+          const slice = chunk.subarray(off, Math.min(chunk.byteLength, off + DEFLATE_SLICE_BYTES));
+          await writer.write(slice as BufferSource);
+          written += slice.byteLength;
+        }
+      }
+      if (onProgress && totalBytes > 0) {
+        const now = performance.now();
+        if (now - lastEmit > 120 || written >= totalBytes) {
+          onProgress(Math.min(1, written / totalBytes));
+          lastEmit = now;
+        }
+      }
+    }
+    await writer.close();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    try {
+      await writer.abort();
+    } catch {}
+    try {
+      await reader.cancel();
+    } catch {}
+    throw err;
   }
-  await writer.close();
   await readPromise;
+  if (readErr) throw readErr;
   return out;
 }
 
@@ -271,14 +332,33 @@ export class StreamingZipBuilder {
     this.dosDate = dt.dosDate;
   }
 
-  async addEntryFromChunks(name: string, rawChunks: Uint8Array[], forceStore = false): Promise<void> {
+  async addEntryFromChunks(
+    name: string,
+    rawChunks: Uint8Array[],
+    forceStore = false,
+    options?: {
+      onProgress?: (stage: 'crc' | 'deflate', fraction: number) => void;
+      signal?: { aborted: boolean };
+    }
+  ): Promise<void> {
     const nameBytes = encoder.encode(name);
     let crc = 0xffffffff;
     let uncompressedSize = 0;
+    let lastCrcEmit = performance.now();
     for (let i = 0; i < rawChunks.length; i++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Export cancelled', 'AbortError');
+      }
       const chunk = rawChunks[i];
       uncompressedSize += chunk.byteLength;
       crc = updateCrc32(crc, chunk);
+      if (options?.onProgress) {
+        const now = performance.now();
+        if (now - lastCrcEmit > 120 || i === rawChunks.length - 1) {
+          options.onProgress('crc', (i + 1) / Math.max(1, rawChunks.length));
+          lastCrcEmit = now;
+        }
+      }
     }
     const finalCrc = finalizeCrc32(crc);
 
@@ -288,7 +368,14 @@ export class StreamingZipBuilder {
 
     if (CAN_DEFLATE_NATIVE && !forceStore && uncompressedSize > 1024) {
       try {
-        const deflated = await compressDeflateRawChunks(rawChunks);
+        const deflated = await compressDeflateRawChunks(
+          rawChunks,
+          uncompressedSize,
+          options?.onProgress
+            ? (frac) => options.onProgress!('deflate', frac)
+            : undefined,
+          options?.signal
+        );
         let dSize = 0;
         for (let i = 0; i < deflated.length; i++) dSize += deflated[i].byteLength;
         if (dSize < uncompressedSize) {
@@ -296,7 +383,10 @@ export class StreamingZipBuilder {
           payloadChunks = deflated;
           compressedSize = dSize;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
         // Fallback to STORE silently
       }
     }

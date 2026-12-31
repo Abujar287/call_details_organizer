@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Loader2, RefreshCw } from 'lucide-react';
+import { BarChart3, Check, Copy, Loader2, RefreshCw } from 'lucide-react';
 import type { CustomerMappingSummaryStats } from '../types/schema';
 import {
   getCustomerStatusSortPriority,
@@ -53,6 +53,31 @@ const SummaryElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) =>
   return <span className="font-numeric tabular-nums text-[#64748b]">{formatDuration(elapsed)}</span>;
 };
 
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+function formatMonthYearFromIsoDate(raw?: string | null): string | null {
+  if (!raw) return null;
+  const m = raw.trim().match(/^(\d{4})-(\d{1,2})/);
+  if (!m) return raw.trim() || null;
+  const year = m[1];
+  const monthIdx = Number(m[2]) - 1;
+  if (monthIdx < 0 || monthIdx > 11) return raw.trim() || null;
+  return `${MONTH_NAMES[monthIdx]} ${year}`;
+}
+
 export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   fileCount,
   totalRows,
@@ -98,7 +123,100 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
   const neverAnswered = sum?.neverAnswer ?? 0;
   const totalOrders = sum?.totalTsOrder ?? 0;
   const conversionRatioPct =
-    totalAnswered > 0 ? `${((totalOrders / totalAnswered) * 100).toFixed(2)}%` : '0%';
+    totalAnswered > 0 ? `${((totalOrders / totalAnswered) * 100).toFixed(2)}%` : '0.00%';
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
+  const perfEndLabel = formatMonthYearFromIsoDate(customerMappingStats?.recentRangeMaxDate);
+  const perfHeader = perfEndLabel
+    ? `Telesales Lead Performance Summary (December 2023 to ${perfEndLabel})`
+    : 'Telesales Lead Performance Summary (December 2023)';
+
+  // Count "Not Record Now" as 1 per customer only if its value is > 0 (1, 2, 3 all count as 1)
+  const notRecordNowCount = sum?.notRequiredNowCustomers ?? 0;
+  const notRecordNowRatioPct =
+    uniqueCustomers > 0 ? `${((notRecordNowCount / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
+  const outOfAreaRatioPct =
+    uniqueCustomers > 0 ? `${((outOfArea / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
+  const neverCallAgainRatioPct =
+    uniqueCustomers > 0 ? `${((neverCallAgain / uniqueCustomers) * 100).toFixed(2)}%` : '0.00%';
+
+  type PerfRow = {
+    metric: string;
+    value: string;
+    highlight?: 'answer' | 'conversion' | 'danger';
+  };
+
+  const perfSummaryRows = useMemo<PerfRow[]>(
+    () => [
+      { metric: 'Total Unique Customer Leads', value: uniqueCustomers.toLocaleString() },
+      { metric: 'Total Dials', value: dialDenominator.toLocaleString() },
+      { metric: 'Total Answered', value: totalAnswered.toLocaleString() },
+      { metric: 'Answer Ratio', value: answerRatioPct, highlight: 'answer' },
+      { metric: '30s+ Count', value: (sum?.totalS30Plus ?? 0).toLocaleString() },
+      { metric: '45s+ Count', value: (sum?.totalS45Plus ?? 0).toLocaleString() },
+      { metric: '80s+ Count', value: (sum?.totalS80Plus ?? 0).toLocaleString() },
+      { metric: 'Morning', value: (sum?.totalMorning ?? 0).toLocaleString() },
+      { metric: 'Noon', value: (sum?.totalNoon ?? 0).toLocaleString() },
+      { metric: 'Evening', value: (sum?.totalEvening ?? 0).toLocaleString() },
+      { metric: 'Order Count', value: (sum?.totalOrderCount ?? 0).toLocaleString() },
+      { metric: 'TS Order Total', value: totalOrders.toLocaleString() },
+      { metric: 'Conversion Ratio', value: conversionRatioPct, highlight: 'conversion' },
+      { metric: 'Not Record Now', value: notRecordNowCount.toLocaleString() },
+      { metric: 'Not Record Now Ratio', value: notRecordNowRatioPct },
+      { metric: 'Out of Area', value: outOfArea.toLocaleString(), highlight: 'danger' },
+      { metric: 'Out of Area Ratio', value: outOfAreaRatioPct, highlight: 'danger' },
+      { metric: 'Never Call Again', value: neverCallAgain.toLocaleString(), highlight: 'danger' },
+      { metric: 'Never Call Again Ratio', value: neverCallAgainRatioPct, highlight: 'danger' },
+    ],
+    [
+      uniqueCustomers,
+      dialDenominator,
+      totalAnswered,
+      answerRatioPct,
+      sum?.totalS30Plus,
+      sum?.totalS45Plus,
+      sum?.totalS80Plus,
+      sum?.totalMorning,
+      sum?.totalNoon,
+      sum?.totalEvening,
+      sum?.totalOrderCount,
+      totalOrders,
+      conversionRatioPct,
+      notRecordNowCount,
+      notRecordNowRatioPct,
+      outOfArea,
+      outOfAreaRatioPct,
+      neverCallAgain,
+      neverCallAgainRatioPct,
+    ]
+  );
+
+  const handleCopyPerformanceSummary = async () => {
+    const lines = [
+      perfHeader,
+      'Metric\tValue',
+      ...perfSummaryRows.map((r) => `${r.metric}\t${r.value}`),
+    ];
+    const text = lines.join('\n');
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedSummary(true);
+      window.setTimeout(() => setCopiedSummary(false), 2000);
+    } catch {
+      // Ignore clipboard failures in restricted contexts
+    }
+  };
   const errorCountDisplay = isScanningErrors
     ? '…'
     : hasScannedErrors
@@ -109,7 +227,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     label: string;
     value: string;
     valueColor?: string;
-    tone?: 'slate' | 'forest' | 'deepRed';
+    tone?: 'slate' | 'forest' | 'deepRed' | 'answerBlue' | 'conversionPurple';
   };
 
   const duplicateRowsCount = duplicateRows ?? customerMappingStats?.duplicateRows ?? 0;
@@ -132,81 +250,81 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
     { label: 'Internal Lead', value: internalLeads.toLocaleString() },
   ];
 
-  const statusCards: KpiCardItem[] = [
-    { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
-    { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
-    { label: 'Never Answer', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
-  ];
-
-  const callMetricCards: KpiCardItem[] = hideConversionSummary
+  const topKpiBar: KpiCardItem[] = hideConversionSummary
     ? [
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
-        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
-        {
-          label: 'Answer Ratio',
-          value: answerRatioPct,
-          valueColor: 'text-[#1d4ed8]',
-          tone: 'forest',
-        },
-        ...statusCards,
+        { label: 'Answered', value: totalAnswered.toLocaleString(), tone: 'forest' },
+        { label: 'Answer Ratio', value: answerRatioPct, tone: 'answerBlue' },
+        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Answered', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
       ]
     : [
         { label: 'Total Calls', value: totalRows.toLocaleString(), tone: 'forest' },
-        { label: 'Answer', value: totalAnswered.toLocaleString(), tone: 'forest' },
-        {
-          label: 'Answer Ratio',
-          value: answerRatioPct,
-          valueColor: 'text-[#1d4ed8]',
-          tone: 'forest',
-        },
-        {
-          label: 'Total Orders',
-          value: totalOrders.toLocaleString(),
-          tone: 'forest',
-        },
-        {
-          label: 'Conversion Ratio',
-          value: conversionRatioPct,
-          valueColor: 'text-[#1d4ed8]',
-          tone: 'forest',
-        },
+        { label: 'Answered', value: totalAnswered.toLocaleString(), tone: 'forest' },
+        { label: 'Answer Ratio', value: answerRatioPct, tone: 'answerBlue' },
+        { label: 'Total Orders', value: totalOrders.toLocaleString(), tone: 'forest' },
+        { label: 'Conversion Ratio', value: conversionRatioPct, tone: 'conversionPurple' },
+        { label: 'Never Call Again', value: neverCallAgain.toLocaleString(), tone: 'deepRed' },
+        { label: 'Out of Area', value: outOfArea.toLocaleString(), tone: 'deepRed' },
+        { label: 'Never Answered', value: neverAnswered.toLocaleString(), tone: 'deepRed' },
       ];
 
   const renderRowCard = (
     card: KpiCardItem,
-    defaultTone: 'slate' | 'forest' | 'deepRed'
+    defaultTone: 'slate' | 'forest' | 'deepRed',
+    compact = false
   ) => {
     const tone = card.tone ?? defaultTone;
     const cardClass =
-      tone === 'deepRed'
-        ? 'border-[#e2e8f0] bg-white'
-        : tone === 'forest'
-          ? 'border-[#a7f3d0] bg-[#ecfdf5]'
-          : 'border-[#cbd5e1] bg-[#f1f5f9]';
+      tone === 'answerBlue'
+        ? 'border-[#93c5fd] bg-[#eff6ff]'
+        : tone === 'conversionPurple'
+          ? 'border-[#c4b5fd] bg-[#f5f3ff]'
+          : tone === 'deepRed'
+            ? 'border-[#fecaca] bg-[#fef2f2]'
+            : tone === 'forest'
+              ? 'border-[#a7f3d0] bg-[#ecfdf5]'
+              : 'border-[#cbd5e1] bg-[#f1f5f9]';
     const labelClass =
-      tone === 'deepRed'
-        ? 'text-[#64748b]'
-        : tone === 'forest'
-          ? 'text-[#065f46]'
-          : 'text-[#475569]';
+      tone === 'answerBlue'
+        ? 'text-[#1e40af]'
+        : tone === 'conversionPurple'
+          ? 'text-[#5b21b6]'
+          : tone === 'deepRed'
+            ? 'text-[#991b1b]'
+            : tone === 'forest'
+              ? 'text-[#065f46]'
+              : 'text-[#475569]';
     const valClass =
       card.valueColor ??
-      (tone === 'deepRed'
-        ? 'text-[#dc2626]'
-        : tone === 'forest'
-          ? 'text-[#064e3b]'
-          : 'text-[#0f172a]');
+      (tone === 'answerBlue'
+        ? 'text-[#1d4ed8]'
+        : tone === 'conversionPurple'
+          ? 'text-[#7c3aed]'
+          : tone === 'deepRed'
+            ? 'text-[#dc2626]'
+            : tone === 'forest'
+              ? 'text-[#064e3b]'
+              : 'text-[#0f172a]');
 
     return (
       <div
         key={card.label}
-        className={`rounded-xl border px-5 py-5 flex flex-col justify-between shadow-xs ${cardClass}`}
+        className={`rounded-xl border flex flex-col justify-between shadow-xs min-w-0 ${
+          compact ? 'px-3.5 py-3' : 'px-4 py-3.5'
+        } ${cardClass}`}
       >
-        <div className={`text-xs font-semibold leading-[1.45] truncate ${labelClass}`}>
+        <div
+          title={card.label}
+          className={`text-[11px] font-semibold leading-[1.35] truncate ${labelClass}`}
+        >
           {card.label}
         </div>
         <div
-          className={`mt-2 font-numeric text-2xl sm:text-3xl font-bold tabular-nums leading-[1.25] ${valClass}`}
+          className={`mt-1.5 font-numeric font-bold tabular-nums leading-[1.2] truncate ${
+            compact ? 'text-xl xl:text-2xl' : 'text-xl sm:text-2xl'
+          } ${valClass}`}
         >
           {card.value}
         </div>
@@ -379,28 +497,21 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             </div>
           ) : (
             <div className="w-full space-y-5">
-              {/* Row 1: Files, Duplicates & Leads Overview (Neutral Slate Tint) */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4">
-                {row1.map((card) => renderRowCard(card, 'slate'))}
-              </div>
-
-              {/* Row 2: Call Performance (+ Total Orders & Conversion Ratio for Combined and Organized File only) */}
+              {/* Single-Row Top KPI Bar */}
               <div
-                className={`grid gap-4 ${
+                className={`grid gap-2.5 ${
                   hideConversionSummary
                     ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'
+                    : 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8'
                 }`}
               >
-                {callMetricCards.map((card) => renderRowCard(card, 'forest'))}
+                {topKpiBar.map((card) => renderRowCard(card, 'forest', true))}
               </div>
 
-              {/* Status Outcomes Row (Combined and Organized File only — rendered ONCE above Period Summary, no duplicate below) */}
-              {!hideConversionSummary && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  {statusCards.map((card) => renderRowCard(card, 'deepRed'))}
-                </div>
-              )}
+              {/* Files, Duplicates & Leads Overview (Neutral Slate Tint) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+                {row1.map((card) => renderRowCard(card, 'slate', true))}
+              </div>
 
               {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
               {(() => {
@@ -464,6 +575,90 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                   </div>
                 );
               })()}
+
+              {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
+              {customerMappingStats && (
+                <section className="w-full max-w-[560px] rounded-xl border-2 border-[#0f172a] bg-white overflow-hidden shadow-sm">
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white">
+                    <h3 className="text-xs sm:text-sm font-bold tracking-tight leading-[1.3]">
+                      {perfHeader}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPerformanceSummary()}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/30 bg-white/15 hover:bg-white/25 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer shrink-0 transition-colors"
+                    >
+                      {copiedSummary ? (
+                        <>
+                          <Check className="h-3 w-3 text-[#86efac]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-[#e2e8f0] text-[#0f172a]">
+                        <th className="border-b border-r border-[#cbd5e1] px-3.5 py-1.5 text-left font-bold">
+                          Metric
+                        </th>
+                        <th className="w-40 border-b border-[#cbd5e1] px-3.5 py-1.5 text-right font-bold">
+                          Value
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {perfSummaryRows.map((row, idx) => {
+                        const rowBg =
+                          row.highlight === 'answer'
+                            ? 'bg-[#eff6ff]'
+                            : row.highlight === 'conversion'
+                              ? 'bg-[#f5f3ff]'
+                              : row.highlight === 'danger'
+                                ? 'bg-[#fef2f2]/60'
+                                : idx % 2 === 0
+                                  ? 'bg-white'
+                                  : 'bg-[#f8fafc]';
+                        const labelColor =
+                          row.highlight === 'answer'
+                            ? 'text-[#1e40af] font-bold'
+                            : row.highlight === 'conversion'
+                              ? 'text-[#5b21b6] font-bold'
+                              : row.highlight === 'danger'
+                                ? 'text-[#991b1b] font-medium'
+                                : 'text-[#0f172a] font-medium';
+                        const valColor =
+                          row.highlight === 'answer'
+                            ? 'text-[#1d4ed8] font-bold'
+                            : row.highlight === 'conversion'
+                              ? 'text-[#7c3aed] font-bold'
+                              : row.highlight === 'danger'
+                                ? 'text-[#dc2626] font-bold'
+                                : 'text-[#0f172a] font-semibold';
+                        return (
+                          <tr key={row.metric} className={rowBg}>
+                            <td
+                              className={`border-b border-r border-[#e2e8f0] px-3.5 py-1.5 ${labelColor}`}
+                            >
+                              {row.metric}
+                            </td>
+                            <td
+                              className={`border-b border-[#e2e8f0] px-3.5 py-1.5 text-right font-numeric tabular-nums ${valColor}`}
+                            >
+                              {row.value}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </section>
+              )}
 
               {/* Lifetime / Total Date Range Section */}
               <div className="w-full space-y-4 pt-2">

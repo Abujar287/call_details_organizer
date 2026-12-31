@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   Download,
   Eye,
@@ -13,8 +14,10 @@ import {
 import type {
   AllExportFileKey,
   AllExportPreviewData,
+  AllExportProgressState,
   CustomerMappingSummaryStats,
   ExportFormat,
+  RawZipExportStats,
   ReferenceFilesMetaMap,
 } from '../types/schema';
 
@@ -25,6 +28,9 @@ export interface AllExportFilesPanelProps {
   customerMappingStale: boolean;
   isBuildingCustomerMapping: boolean;
   activeExportKey: AllExportFileKey | null;
+  allExportProgress?: AllExportProgressState | null;
+  rowCounts?: Partial<Record<AllExportFileKey, number>>;
+  rawZipStats?: RawZipExportStats | null;
   activePreviewKey: AllExportFileKey | null;
   isLoadingPreview: boolean;
   previewData: AllExportPreviewData | null;
@@ -34,6 +40,7 @@ export interface AllExportFilesPanelProps {
   onClosePreview: () => void;
   onExportFile: (key: AllExportFileKey, format: ExportFormat) => void;
   onExportWorkbook: (name: 'all_output_data' | 'dnd') => void;
+  onCancelExport?: () => void;
   onDismissError?: () => void;
 }
 
@@ -42,7 +49,7 @@ type ExportFileFormatKind = 'csv' | 'xlsx' | 'zip';
 interface ExportFileRowSpec {
   key: AllExportFileKey;
   title: string;
-  fileBaseName: string;
+  fileName: string;
   columnsLabel: string;
   requiresCustomerMapping: boolean;
   supportedFormat: ExportFileFormatKind;
@@ -52,7 +59,7 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   {
     key: 'allDnd',
     title: 'All DND',
-    fileBaseName: 'all_dnd',
+    fileName: 'all_dnd.csv',
     columnsLabel: 'MSISDN, Final DND Status',
     requiresCustomerMapping: true,
     supportedFormat: 'csv',
@@ -60,7 +67,7 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   {
     key: 'dispositionWise',
     title: 'Disposition Wise',
-    fileBaseName: 'disposition_wise',
+    fileName: 'disposition_wise.csv',
     columnsLabel: 'Wrap-up (Unique), Count',
     requiresCustomerMapping: false,
     supportedFormat: 'csv',
@@ -68,7 +75,7 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   {
     key: 'uniqueDisposition',
     title: 'Unique Disposition',
-    fileBaseName: 'unique_disposition',
+    fileName: 'unique_disposition.csv',
     columnsLabel: 'Wrap-up (Unique)',
     requiresCustomerMapping: false,
     supportedFormat: 'csv',
@@ -76,40 +83,40 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   {
     key: 'outOfAreaNeverCallAgain',
     title: 'Out of Area & Never Call Again',
-    fileBaseName: 'out_of_area',
+    fileName: 'out_of_area.csv',
     columnsLabel: 'A:B Out of Area · C Blank · D:E Never Call Again',
     requiresCustomerMapping: false,
     supportedFormat: 'csv',
   },
   {
     key: 'allOutputData',
-    title: 'all_output_data.xlsx',
-    fileBaseName: 'all_output_data.xlsx',
-    columnsLabel: 'Sheets: all_dnd, disposition_wise, unique_disposition, dnd',
+    title: 'All Output Data',
+    fileName: 'all_output_data.xlsx',
+    columnsLabel: '4 sheets: all_dnd, disposition_wise, unique_disposition, dnd',
     requiresCustomerMapping: true,
     supportedFormat: 'xlsx',
   },
   {
     key: 'customerStatusCsv',
     title: 'Shift Price Customer Status New (CSV)',
-    fileBaseName: 'customer_status_new.csv',
-    columnsLabel: 'Full Customer Status output (CSV)',
+    fileName: 'customer_status_new.csv',
+    columnsLabel: 'Full Customer Status output',
     requiresCustomerMapping: true,
     supportedFormat: 'csv',
   },
   {
     key: 'customerStatusExcel',
     title: 'Shift Price Customer Status New (Excel)',
-    fileBaseName: 'Shift Price Customer Status New.xlsx',
-    columnsLabel: 'Full Customer Status output (Excel)',
+    fileName: 'Shift Price Customer Status New.xlsx',
+    columnsLabel: 'Full Customer Status output',
     requiresCustomerMapping: true,
     supportedFormat: 'xlsx',
   },
   {
     key: 'combinedRawZip',
     title: 'Combined Raw Data (ZIP)',
-    fileBaseName: 'all_call_raw_new.zip',
-    columnsLabel: 'all_call_raw_new.csv · Universal Date → End (no Source File)',
+    fileName: 'all_call_raw_new.zip',
+    columnsLabel: 'all_call_raw_new.csv · Universal Date → End',
     requiresCustomerMapping: false,
     supportedFormat: 'zip',
   },
@@ -134,6 +141,9 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   customerMappingStale,
   isBuildingCustomerMapping,
   activeExportKey,
+  allExportProgress,
+  rowCounts,
+  rawZipStats,
   activePreviewKey,
   isLoadingPreview,
   previewData,
@@ -143,6 +153,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
   onClosePreview,
   onExportFile,
   onExportWorkbook,
+  onCancelExport,
   onDismissError,
 }) => {
   const isAnyExporting = activeExportKey !== null;
@@ -182,17 +193,35 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
 
   const showPreviewCard = isLoadingPreview || Boolean(previewData);
 
+  const resolveRowCountDisplay = (spec: ExportFileRowSpec): string => {
+    const direct = rowCounts?.[spec.key];
+    if (typeof direct === 'number') return direct.toLocaleString();
+    if (previewData && previewData.key === spec.key) {
+      if (spec.key === 'allOutputData' && previewData.sheets && previewData.sheets.length > 0) {
+        return previewData.sheets[0].totalRows.toLocaleString();
+      }
+      return previewData.totalRows.toLocaleString();
+    }
+    if (
+      (spec.key === 'customerStatusCsv' || spec.key === 'customerStatusExcel') &&
+      customerMappingStats
+    ) {
+      return customerMappingStats.totalCustomers.toLocaleString();
+    }
+    return '—';
+  };
+
   return (
-    <div className="w-full h-full overflow-auto bg-[#f8fafc] px-6 py-4 space-y-4">
-      {/* Compact Header & Export Table */}
-      <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+    <div className="w-full h-full overflow-auto bg-[#f8fafc] px-4 py-3 space-y-3">
+      {/* Compact Full-Width Export Table */}
+      <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
             <FolderDown className="h-4 w-4 text-[#15803d] shrink-0" />
             <h2 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
               All Export Files
             </h2>
-            <span className="text-xs font-mono tabular-nums text-[#64748b] whitespace-nowrap">
+            <span className="text-[11px] font-mono tabular-nums text-[#64748b] whitespace-nowrap">
               · {EXPORT_FILE_SPECS.length} files
             </span>
             <span className="hidden sm:inline text-[#cbd5e1]">|</span>
@@ -206,7 +235,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               ) : (
                 <AlertTriangle className="h-3 w-3 shrink-0" />
               )}
-              Customer Mapping:{' '}
+              Mapping:{' '}
               {hasCustomerMapping && customerMappingStats
                 ? customerMappingStats.totalCustomers.toLocaleString()
                 : isBuildingCustomerMapping
@@ -218,7 +247,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             {refStatus.map(({ label, loaded }) => (
               <span
                 key={label}
-                className={`hidden md:inline-flex items-center gap-1 text-[11px] whitespace-nowrap ${
+                className={`hidden lg:inline-flex items-center gap-1 text-[11px] whitespace-nowrap ${
                   loaded ? 'text-[#15803d] font-medium' : 'text-[#94a3b8]'
                 }`}
               >
@@ -232,21 +261,21 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping}
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting}
               onClick={() => onExportWorkbook('all_output_data')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <FileSpreadsheet className="h-3 w-3" />
               <span>all_output_data.xlsx</span>
             </button>
             <button
               type="button"
-              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping}
+              disabled={fileCount === 0 || isBuildingCustomerMapping || !hasCustomerMapping || isAnyExporting}
               onClick={() => onExportWorkbook('dnd')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <FileSpreadsheet className="h-3 w-3" />
               <span>dnd.xlsx</span>
@@ -255,7 +284,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               type="button"
               disabled={fileCount === 0 || isBuildingCustomerMapping || isAnyExporting}
               onClick={onBuildCustomerMapping}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RefreshCw
                 className={`h-3 w-3 text-[#15803d] ${isBuildingCustomerMapping ? 'animate-spin' : ''}`}
@@ -266,7 +295,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
         </div>
 
         {/* Single-line Priority Order Strip */}
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 border-b border-[#f1f5f9] bg-white text-[11px] text-[#475569]">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-3.5 py-1.5 border-b border-[#e2e8f0] bg-white text-[11px] text-[#475569]">
           <span className="font-semibold text-[#334155]">DND Priority:</span>
           {PRIORITY_ITEMS.map((item, idx) => (
             <React.Fragment key={item}>
@@ -278,10 +307,52 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
           ))}
         </div>
 
+        {/* Live Progress Strip with Cancel */}
+        {isAnyExporting && allExportProgress && (
+          <div className="px-3.5 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
+                <span className="font-semibold text-[#0f172a] truncate">
+                  {allExportProgress.phase || 'Preparing export…'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span className="text-[11px] font-mono tabular-nums text-[#334155]">
+                  {allExportProgress.totalRows !== undefined
+                    ? `${(allExportProgress.rowsDone ?? 0).toLocaleString()} / ${allExportProgress.totalRows.toLocaleString()} rows`
+                    : allExportProgress.rowsDone !== undefined
+                      ? `${allExportProgress.rowsDone.toLocaleString()} rows`
+                      : ''}
+                </span>
+                <span className="text-xs font-mono font-bold tabular-nums text-[#15803d]">
+                  {allExportProgress.percent ?? 0}%
+                </span>
+                {onCancelExport && (
+                  <button
+                    type="button"
+                    onClick={onCancelExport}
+                    className="inline-flex items-center gap-1 rounded border border-[#fca5a5] bg-white hover:bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#b91c1c] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>Cancel</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+              <div
+                className="h-full bg-[#15803d] transition-all duration-150 ease-out rounded-full"
+                style={{ width: `${Math.min(100, Math.max(2, allExportProgress.percent ?? 0))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-4 py-2 text-xs text-[#991b1b]"
+            className="flex items-center justify-between gap-2 border-b border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-xs text-[#991b1b]"
           >
             <div className="flex items-center gap-2 font-medium min-w-0">
               <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
@@ -299,31 +370,30 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
           </div>
         )}
 
-        {/* Scannable 4-File Table */}
-        <div className="overflow-x-auto">
+        {/* Compact Full-Width 8-Column Table (Separated Excel & ZIP Columns) */}
+        <div className="w-full overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
-            <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+            <thead className="bg-[#f8fafc] border-b border-[#cbd5e1] text-[#475569] text-[11px] uppercase tracking-wide">
               <tr>
-                <th className="w-10 px-4 py-2 font-semibold text-right">#</th>
-                <th className="px-4 py-2 font-semibold">Export File</th>
-                <th className="px-4 py-2 font-semibold">Columns</th>
-                <th className="px-4 py-2 font-semibold text-right">
-                  <div className="ml-auto grid grid-cols-[88px_128px_132px] items-center gap-1.5 text-center">
-                    <span>Preview</span>
-                    <span>CSV</span>
-                    <span>Excel / ZIP</span>
-                  </div>
-                </th>
+                <th className="px-3 py-2 font-semibold whitespace-nowrap">Export File / Source</th>
+                <th className="px-3 py-2 font-semibold whitespace-nowrap">File Name</th>
+                <th className="px-3 py-2 font-semibold whitespace-nowrap">Columns</th>
+                <th className="w-24 px-3 py-2 font-semibold text-right whitespace-nowrap">Rows</th>
+                <th className="w-[82px] px-2 py-2 font-semibold text-center whitespace-nowrap">Preview</th>
+                <th className="w-[82px] px-2 py-2 font-semibold text-center whitespace-nowrap">CSV</th>
+                <th className="w-[82px] px-2 py-2 font-semibold text-center whitespace-nowrap">Excel</th>
+                <th className="w-[82px] px-2 py-2 font-semibold text-center whitespace-nowrap">ZIP</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#f1f5f9]">
-              {EXPORT_FILE_SPECS.map((spec, idx) => {
+            <tbody className="divide-y divide-[#e2e8f0]">
+              {EXPORT_FILE_SPECS.map((spec) => {
                 const isThisExporting = activeExportKey === spec.key;
                 const isThisPreviewActive = activePreviewKey === spec.key;
                 const isThisPreviewLoading = isLoadingPreview && activePreviewKey === spec.key;
                 const missingCm = spec.requiresCustomerMapping && !customerMappingStats;
                 const actionDisabled =
                   fileCount === 0 || isAnyExporting || isBuildingCustomerMapping || missingCm;
+                const IconComp = spec.supportedFormat === 'zip' ? Archive : FileSpreadsheet;
 
                 return (
                   <tr
@@ -332,100 +402,122 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       isThisPreviewActive ? 'bg-[#f0fdf4]/70' : 'hover:bg-[#f8fafc]'
                     }`}
                   >
-                    <td className="px-4 py-2.5 text-right font-mono text-[11px] tabular-nums text-[#64748b]">
-                      {idx + 1}
-                    </td>
-                    <td className="px-4 py-2.5 min-w-[210px]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[#0f172a] truncate">
-                            {spec.title}
-                          </div>
-                          <div className="text-[11px] font-mono text-[#64748b] truncate">
-                            {spec.fileBaseName}
-                            {missingCm ? ' · Build Customer Mapping first' : ''}
-                          </div>
-                        </div>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <IconComp
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            spec.supportedFormat === 'zip' ? 'text-[#0f766e]' : 'text-[#15803d]'
+                          }`}
+                        />
+                        <span className="font-semibold text-[#0f172a]">{spec.title}</span>
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px] text-[#334155]">
-                      {spec.columnsLabel}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <div className="ml-auto grid grid-cols-[88px_128px_132px] items-center gap-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          disabled={actionDisabled || isLoadingPreview}
-                          onClick={() => onPreviewFile(spec.key)}
-                          className={`inline-flex w-full items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                            isThisPreviewActive
-                              ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
-                              : 'border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
+                    <td className="px-3 py-2 font-mono text-[11px] text-[#475569] whitespace-nowrap">
+                      <span>{spec.fileName}</span>
+                      {missingCm && (
+                        <span className="ml-1.5 text-[10px] font-sans font-medium text-[#b45309]">
+                          (Build mapping first)
+                        </span>
+                      )}
+                      {spec.key === 'combinedRawZip' && rawZipStats && (
+                        <span
+                          className={`ml-1.5 text-[10px] font-sans font-semibold ${
+                            rawZipStats.sourceFileCount < rawZipStats.expectedFileCount
+                              ? 'text-[#dc2626]'
+                              : 'text-[#0f766e]'
                           }`}
                         >
-                          {isThisPreviewLoading ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+                          ({rawZipStats.sourceFileCount}/{rawZipStats.expectedFileCount} files ·{' '}
+                          {rawZipStats.rowsBeforeDedup.toLocaleString()} →{' '}
+                          {rawZipStats.rowsAfterDedup.toLocaleString()})
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-[11px] text-[#334155] whitespace-nowrap">
+                      {spec.columnsLabel}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono text-[11px] tabular-nums text-[#0f172a] whitespace-nowrap">
+                      {resolveRowCountDisplay(spec)}
+                    </td>
+                    <td className="px-2 py-1.5 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={actionDisabled || isLoadingPreview}
+                        onClick={() => onPreviewFile(spec.key)}
+                        className={`inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                          isThisPreviewActive
+                            ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
+                            : 'border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a]'
+                        }`}
+                      >
+                        {isThisPreviewLoading ? (
+                          <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
+                        ) : (
+                          <Eye className="h-3 w-3 text-[#15803d]" />
+                        )}
+                        <span>Preview</span>
+                      </button>
+                    </td>
+                    <td className="px-2 py-1.5 text-center whitespace-nowrap">
+                      {spec.supportedFormat === 'csv' ? (
+                        <button
+                          type="button"
+                          disabled={actionDisabled}
+                          onClick={() => onExportFile(spec.key, 'csv')}
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {isThisExporting ? (
+                            <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
                           ) : (
-                            <Eye className="h-3.5 w-3.5 text-[#15803d]" />
+                            <Download className="h-3 w-3 text-[#15803d]" />
                           )}
-                          <span>Preview</span>
+                          <span>CSV</span>
                         </button>
-
-                        {spec.supportedFormat === 'csv' ? (
-                          <button
-                            type="button"
-                            disabled={actionDisabled}
-                            onClick={() => onExportFile(spec.key, 'csv')}
-                            className="inline-flex w-full items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                          >
-                            {isThisExporting ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5 text-[#15803d]" />
-                            )}
-                            <span>Download CSV</span>
-                          </button>
-                        ) : (
-                          <span aria-hidden="true" />
-                        )}
-
-                        {spec.supportedFormat === 'xlsx' ? (
-                          <button
-                            type="button"
-                            disabled={actionDisabled}
-                            onClick={() =>
-                              spec.key === 'allOutputData'
-                                ? onExportWorkbook('all_output_data')
-                                : onExportFile(spec.key, 'xlsx')
-                            }
-                            className="inline-flex w-full items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                          >
-                            {isThisExporting ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                            <span>Download Excel</span>
-                          </button>
-                        ) : spec.supportedFormat === 'zip' ? (
-                          <button
-                            type="button"
-                            disabled={actionDisabled}
-                            onClick={() => onExportFile(spec.key, 'csv')}
-                            className="inline-flex w-full items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-[#0f766e] hover:bg-[#115e59] text-white transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                          >
-                            {isThisExporting ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                            <span>Download ZIP</span>
-                          </button>
-                        ) : (
-                          <span aria-hidden="true" />
-                        )}
-                      </div>
+                      ) : (
+                        <span className="text-[11px] text-[#cbd5e1]">—</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 text-center whitespace-nowrap">
+                      {spec.supportedFormat === 'xlsx' ? (
+                        <button
+                          type="button"
+                          disabled={actionDisabled}
+                          onClick={() =>
+                            spec.key === 'allOutputData'
+                              ? onExportWorkbook('all_output_data')
+                              : onExportFile(spec.key, 'xlsx')
+                          }
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {isThisExporting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          <span>Excel</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-[#cbd5e1]">—</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 text-center whitespace-nowrap">
+                      {spec.supportedFormat === 'zip' ? (
+                        <button
+                          type="button"
+                          disabled={actionDisabled}
+                          onClick={() => onExportFile(spec.key, 'csv')}
+                          className="inline-flex w-[74px] items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-[#0f766e] hover:bg-[#115e59] text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {isThisExporting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          <span>ZIP</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-[#cbd5e1]">—</span>
+                      )}
                     </td>
                   </tr>
                 );
@@ -437,14 +529,12 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
 
       {/* Inline Preview Section */}
       {showPreviewCard && (
-        <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs flex flex-col max-h-[520px]">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
+        <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden flex flex-col max-h-[500px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <Eye className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
               <span className="text-xs font-semibold text-[#0f172a] truncate">
-                {previewData
-                  ? `Preview: ${previewData.title}`
-                  : 'Loading preview…'}
+                {previewData ? `Preview: ${previewData.title}` : 'Loading preview…'}
               </span>
               {previewData && (
                 <span className="text-[11px] font-mono tabular-nums text-[#64748b] whitespace-nowrap">
@@ -465,7 +555,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       type="button"
                       disabled={isAnyExporting || isBuildingCustomerMapping}
                       onClick={() => onExportFile(previewData.key, 'csv')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Download className="h-3 w-3 text-[#15803d]" />
                       <span>Download CSV</span>
@@ -478,7 +568,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                       type="button"
                       disabled={isAnyExporting || isBuildingCustomerMapping}
                       onClick={() => onExportFile(previewData.key, 'csv')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded bg-[#0f766e] hover:bg-[#115e59] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Download className="h-3 w-3" />
                       <span>Download ZIP</span>
@@ -494,7 +584,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                         ? onExportWorkbook('all_output_data')
                         : onExportFile(previewData.key, 'xlsx')
                     }
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Download className="h-3 w-3" />
                     <span>Download Excel</span>
@@ -505,7 +595,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                 type="button"
                 onClick={onClosePreview}
                 aria-label="Close preview"
-                className="inline-flex items-center gap-1 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2 py-1 text-[11px] font-semibold text-[#475569] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-2 py-1 text-[11px] font-semibold text-[#475569] cursor-pointer"
               >
                 <X className="h-3 w-3" />
                 <span>Close</span>
@@ -513,9 +603,52 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
             </div>
           </div>
 
+          {/* Combined Raw Data Date Range & File Verification Bar */}
+          {previewData?.key === 'combinedRawZip' && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3.5 py-2 border-b border-[#e2e8f0] bg-[#f0fdfa] text-[11px] shrink-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-[#115e59]">Min Universal Date Time:</span>
+                <span className="font-mono font-bold tabular-nums text-[#0f172a]">
+                  {previewData.minDateTime ?? rawZipStats?.minDateTime ?? '—'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-[#115e59]">Max Universal Date Time:</span>
+                <span className="font-mono font-bold tabular-nums text-[#0f172a]">
+                  {previewData.maxDateTime ?? rawZipStats?.maxDateTime ?? '—'}
+                </span>
+              </div>
+              {(previewData.sourceFileCount !== undefined || rawZipStats) && (
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-[#115e59]">Source Files:</span>
+                  <span className="font-mono font-bold tabular-nums text-[#0f172a]">
+                    {(previewData.sourceFileCount ?? rawZipStats?.sourceFileCount ?? 0).toLocaleString()}
+                    {' / '}
+                    {(previewData.expectedFileCount ?? rawZipStats?.expectedFileCount ?? fileCount).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(previewData.rowsBeforeDedup !== undefined || rawZipStats) && (
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-[#115e59]">Before → After Dedup:</span>
+                  <span className="font-mono font-bold tabular-nums text-[#0f172a]">
+                    {(previewData.rowsBeforeDedup ?? rawZipStats?.rowsBeforeDedup ?? 0).toLocaleString()}
+                    {' → '}
+                    {(rawZipStats?.rowsAfterDedup ?? previewData.totalRows).toLocaleString()}
+                  </span>
+                  {(previewData.duplicatesRemoved ?? rawZipStats?.duplicatesRemoved ?? 0) > 0 && (
+                    <span className="font-mono text-[#0369a1] tabular-nums">
+                      ({(previewData.duplicatesRemoved ?? rawZipStats?.duplicatesRemoved ?? 0).toLocaleString()} dupes)
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Multi-Sheet Tab Switcher for all_output_data.xlsx */}
           {previewData?.sheets && previewData.sheets.length > 0 && (
-            <div className="flex items-center gap-1 px-4 py-1.5 border-b border-[#e2e8f0] bg-white shrink-0 overflow-x-auto">
+            <div className="flex items-center gap-1 px-3.5 py-1 border-b border-[#e2e8f0] bg-white shrink-0 overflow-x-auto">
               {previewData.sheets.map((sheet) => {
                 const isActive = sheet.sheetName === (activeSheetObj?.sheetName ?? '');
                 return (
@@ -523,7 +656,7 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                     key={sheet.sheetName}
                     type="button"
                     onClick={() => setSelectedSheetName(sheet.sheetName)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-t-md border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-t border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                       isActive
                         ? 'border-[#15803d] bg-[#f0fdf4] text-[#15803d]'
                         : 'border-transparent text-[#64748b] hover:text-[#0f172a] hover:bg-[#f8fafc]'
@@ -540,12 +673,12 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
           )}
 
           {isLoadingPreview ? (
-            <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-[#64748b]">
+            <div className="py-10 flex flex-col items-center justify-center gap-2 text-xs text-[#64748b]">
               <Loader2 className="h-5 w-5 animate-spin text-[#15803d]" />
               <span>Preparing preview rows…</span>
             </div>
           ) : previewData && displayRows.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[#64748b]">
+            <div className="py-8 text-center text-xs text-[#64748b]">
               No matching rows found for this export.
             </div>
           ) : previewData ? (
@@ -553,14 +686,14 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
               <table className="w-max min-w-full border-collapse text-left text-xs">
                 <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569] text-[11px]">
                   <tr>
-                    <th className="w-12 px-3 py-2 font-semibold text-right border-r border-[#e2e8f0] text-[#94a3b8]">
+                    <th className="w-10 px-2.5 py-1.5 font-semibold text-right border-r border-[#e2e8f0] text-[#94a3b8]">
                       #
                     </th>
                     {displayHeaders.map((header, colIdx) => (
                       <th
                         key={`${header}-${colIdx}`}
-                        className={`px-3 py-2 font-semibold whitespace-nowrap border-r border-[#f1f5f9] last:border-r-0 ${
-                          header === '' ? 'w-8 bg-[#f1f5f9]' : ''
+                        className={`px-2.5 py-1.5 font-semibold whitespace-nowrap border-r border-[#f1f5f9] last:border-r-0 ${
+                          header === '' ? 'w-6 bg-[#f1f5f9]' : ''
                         }`}
                       >
                         {header || ''}
@@ -571,13 +704,13 @@ export const AllExportFilesPanel: React.FC<AllExportFilesPanelProps> = ({
                 <tbody className="divide-y divide-[#f1f5f9]">
                   {displayRows.map((row, rowIdx) => (
                     <tr key={rowIdx} className="hover:bg-[#f8fafc]">
-                      <td className="px-3 py-1.5 text-right font-mono text-[11px] tabular-nums text-[#94a3b8] border-r border-[#f1f5f9]">
+                      <td className="px-2.5 py-1 text-right font-mono text-[11px] tabular-nums text-[#94a3b8] border-r border-[#f1f5f9]">
                         {rowIdx + 1}
                       </td>
                       {displayHeaders.map((header, colIdx) => (
                         <td
                           key={colIdx}
-                          className={`px-3 py-1.5 whitespace-nowrap border-r border-[#f8fafc] last:border-r-0 font-mono text-[11px] text-[#0f172a] ${
+                          className={`px-2.5 py-1 whitespace-nowrap border-r border-[#f8fafc] last:border-r-0 font-mono text-[11px] text-[#0f172a] ${
                             header === '' ? 'bg-[#f8fafc]' : ''
                           }`}
                         >
