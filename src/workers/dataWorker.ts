@@ -5081,7 +5081,7 @@ async function getCombinerPreviewPage(params: {
   start: number;
   count: number;
   search: string;
-  columnFilters?: Record<number, string>;
+  columnFilters?: Record<number, string | string[]>;
   applyRules: boolean;
   globalStrategy: ErrorHandlingStrategy;
   overrides?: RowOverrideMap;
@@ -5108,16 +5108,41 @@ async function getCombinerPreviewPage(params: {
 
   activeCombinerPreviewReqId = requestId;
   const q = search.trim().toLowerCase();
-  const activeColFilters: Array<[number, string]> = [];
+  const activeColFilters: Array<{ colIdx: number; valuesSet?: Set<string>; textNeedle?: string }> = [];
   if (columnFilters) {
     for (const [k, v] of Object.entries(columnFilters)) {
       const idx = Number(k);
-      const val = typeof v === 'string' ? v.trim().toLowerCase() : '';
-      if (Number.isInteger(idx) && idx >= 0 && val) {
-        activeColFilters.push([idx, val]);
+      if (!Number.isInteger(idx) || idx < 0) continue;
+      if (Array.isArray(v)) {
+        const cleaned = v
+          .map((item) => (typeof item === 'string' ? item.trim().toLowerCase() : ''))
+          .filter((item) => item !== '');
+        if (cleaned.length > 0) {
+          activeColFilters.push({ colIdx: idx, valuesSet: new Set(cleaned) });
+        }
+      } else if (typeof v === 'string') {
+        const val = v.trim().toLowerCase();
+        if (val) {
+          activeColFilters.push({ colIdx: idx, textNeedle: val });
+        }
       }
     }
   }
+
+  const matchesActiveColFilters = (rowCells: string[]): boolean => {
+    for (let fi = 0; fi < activeColFilters.length; fi++) {
+      const flt = activeColFilters[fi];
+      const rawCell = rowCells[flt.colIdx] ?? '';
+      const normCell = rawCell.trim().toLowerCase();
+      if (flt.valuesSet) {
+        const checkVal = normCell === '' ? '(blank)' : normCell;
+        if (!flt.valuesSet.has(checkVal)) return false;
+      } else if (flt.textNeedle) {
+        if (!normCell.includes(flt.textNeedle)) return false;
+      }
+    }
+    return true;
+  };
 
   if (!files || files.length === 0) {
     self.postMessage({
@@ -6036,14 +6061,8 @@ async function getCombinerPreviewPage(params: {
             }
           }
         }
-        if (matches && activeColFilters.length > 0) {
-          for (let fi = 0; fi < activeColFilters.length; fi++) {
-            const [colIdx, needle] = activeColFilters[fi];
-            if (!(searchCells[colIdx] ?? '').toLowerCase().includes(needle)) {
-              matches = false;
-              break;
-            }
-          }
+        if (matches && activeColFilters.length > 0 && !matchesActiveColFilters(searchCells)) {
+          matches = false;
         }
         if (matches) {
           matchedGlobals.push(gIdx);
@@ -6120,14 +6139,8 @@ async function getCombinerPreviewPage(params: {
                   }
                 }
               }
-              if (matches && activeColFilters.length > 0) {
-                for (let fi = 0; fi < activeColFilters.length; fi++) {
-                  const [colIdx, needle] = activeColFilters[fi];
-                  if (!(searchCells[colIdx] ?? '').toLowerCase().includes(needle)) {
-                    matches = false;
-                    break;
-                  }
-                }
+              if (matches && activeColFilters.length > 0 && !matchesActiveColFilters(searchCells)) {
+                matches = false;
               }
               if (matches) {
                 matchedGlobals.push(gIdx);
@@ -6871,6 +6884,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   let neverCallAgainSum = 0;
   let outOfAreaUnique = 0;
   let neverCallAgainUnique = 0;
+  let notTargetedCustomerSum = 0;
+  let notTargetedCustomerUnique = 0;
 
   // Single-pass breakdown accumulators for Combined Summary tables (no Final Lead summary)
   const timePeriodMap = new Map<string, number>();
@@ -7263,6 +7278,11 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       neverCallAgainSum += ncaVal;
       neverCallAgainUnique++;
     }
+    const ntgVal = store.notTargetedCustomer[i];
+    if (ntgVal > 0) {
+      notTargetedCustomerSum += ntgVal;
+      notTargetedCustomerUnique++;
+    }
     let dndKind = dndKindCache.get(finalDnd);
     if (dndKind === undefined) {
       const dndNorm = finalDnd.trim().toLowerCase().replace(/[\s_-]+/g, '_');
@@ -7500,6 +7520,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     neverCallAgainSum,
     outOfAreaUnique,
     neverCallAgainUnique,
+    notTargetedCustomer: notTargetedCustomerUnique,
+    notTargetedCustomerSum,
     totalS30,
     totalS30Plus,
     totalS45Plus,
@@ -8705,13 +8727,24 @@ function matchTimePeriodBytes(bytes: Uint8Array, start: number, end: number): nu
   return -1;
 }
 
+function normalizeWrapupActionKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_–—-]+/g, ' ')
+    .replace(/\s+/g, ' ');
+}
+
 function matchDirectWrapupBytes(bytes: Uint8Array, start: number, end: number): number {
+  while (start < end && bytes[start] <= 32) start++;
+  while (end > start && bytes[end - 1] <= 32) end--;
   const len = end - start;
-  if (len === 16 && equalsAsciiBytes(bytes, start, end, 'Not Required Now')) return 0;
-  if (len === 17 && equalsAsciiBytes(bytes, start, end, 'Disconnected Call')) return 1;
-  if (len === 16 && equalsAsciiBytes(bytes, start, end, 'Never Call Again')) return 2;
-  if (len === 11 && equalsAsciiBytes(bytes, start, end, 'Out Of Area')) return 3;
-  if (len === 21 && equalsAsciiBytes(bytes, start, end, 'Not targeted customer')) return 4;
+  if (len === 16 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'not required now')) return 0;
+  if (len === 17 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'disconnected call')) return 1;
+  if (len === 16 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'never call again')) return 2;
+  if (len === 11 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'out of area')) return 3;
+  if (len === 21 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'not targeted customer')) return 4;
+  if (len === 6 && equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'not tg')) return 4;
   return -1;
 }
 
@@ -8740,11 +8773,12 @@ function isNullLikeWrapupBytes(bytes: Uint8Array, start: number, end: number): b
 }
 
 function wrapupLabelToActionCode(label: string): number {
-  if (label === 'Not Required Now') return 0;
-  if (label === 'Disconnected Call') return 1;
-  if (label === 'Never Call Again') return 2;
-  if (label === 'Out Of Area') return 3;
-  if (label === 'Not targeted customer') return 4;
+  const norm = normalizeWrapupActionKey(label);
+  if (norm === 'not required now') return 0;
+  if (norm === 'disconnected call') return 1;
+  if (norm === 'never call again') return 2;
+  if (norm === 'out of area') return 3;
+  if (norm === 'not targeted customer' || norm === 'not tg') return 4;
   return -1;
 }
 
@@ -8897,10 +8931,16 @@ async function accumulateCustomerMappingSingleFile(params: {
   if (hasWrapupMap && wrapupMap) {
     for (const key in wrapupMap) {
       if (Object.prototype.hasOwnProperty.call(wrapupMap, key)) {
-        wrapupActionLookup.set(key, wrapupLabelToActionCode(wrapupMap[key]));
+        const code = wrapupLabelToActionCode(wrapupMap[key]);
+        wrapupActionLookup.set(key, code);
+        const normKeyStr = normalizeWrapupActionKey(key);
+        if (normKeyStr && !wrapupActionLookup.has(normKeyStr)) {
+          wrapupActionLookup.set(normKeyStr, code);
+        }
       }
     }
-    const mappedMissing = wrapupActionLookup.get('Wrap-up Missing');
+    const mappedMissing =
+      wrapupActionLookup.get('Wrap-up Missing') ?? wrapupActionLookup.get('wrap up missing');
     if (mappedMissing !== undefined) missingWrapupAction = mappedMissing;
   }
 
@@ -9332,9 +9372,13 @@ async function accumulateCustomerMappingSingleFile(params: {
       if (isMissing) {
         if (missingWrapupAction >= 0) incrementWrapupAction(buckets, slot, missingWrapupAction);
       } else if (hasWrapupMap) {
-        const mappedAct = wrapupActionLookup.get(rawWrap);
-        const action = mappedAct !== undefined ? mappedAct : wrapupLabelToActionCode(rawWrap);
-        if (action >= 0) incrementWrapupAction(buckets, slot, action);
+        let mappedAct = wrapupActionLookup.get(rawWrap);
+        if (mappedAct === undefined) {
+          const normRaw = normalizeWrapupActionKey(rawWrap);
+          mappedAct = wrapupActionLookup.get(normRaw);
+          if (mappedAct === undefined) mappedAct = wrapupLabelToActionCode(normRaw);
+        }
+        if (mappedAct >= 0) incrementWrapupAction(buckets, slot, mappedAct);
       } else {
         const action = wrapupLabelToActionCode(rawWrap);
         if (action >= 0) incrementWrapupAction(buckets, slot, action);
@@ -9652,9 +9696,13 @@ async function accumulateCustomerMappingSingleFile(params: {
             if (missingWrapupAction >= 0) incrementWrapupAction(buckets, slot, missingWrapupAction);
           } else if (hasWrapupMap) {
             const rawWrap = decodeByteSlice(utf8Decoder, bytes, wS, wE);
-            const mappedAct = wrapupActionLookup.get(rawWrap);
-            const action = mappedAct !== undefined ? mappedAct : matchDirectWrapupBytes(bytes, wS, wE);
-            if (action >= 0) incrementWrapupAction(buckets, slot, action);
+            let mappedAct = wrapupActionLookup.get(rawWrap);
+            if (mappedAct === undefined) {
+              const normRaw = normalizeWrapupActionKey(rawWrap);
+              mappedAct = wrapupActionLookup.get(normRaw);
+              if (mappedAct === undefined) mappedAct = wrapupLabelToActionCode(normRaw);
+            }
+            if (mappedAct >= 0) incrementWrapupAction(buckets, slot, mappedAct);
           } else {
             const action = matchDirectWrapupBytes(bytes, wS, wE);
             if (action >= 0) incrementWrapupAction(buckets, slot, action);
@@ -10233,6 +10281,16 @@ async function buildCustomerMapping(
   });
 
   finalizeCustomerStoreFromBuckets(buckets, { duplicateRows: rowHashes.duplicates });
+
+  // Precompute mapped Wrap-Up dispositions + Out of Area/Never Call Again right after Customer Mapping
+  void computeWrapupDispositionCounts({
+    files,
+    applyRules,
+    overrides,
+    wrapupMap,
+    key: 'dispositionWise',
+    phasePrefix: 'Precomputing dispositions',
+  }).catch(() => {});
 }
 
 interface CustomerMappingFilterSpec {
@@ -12399,9 +12457,208 @@ function computeAllDndRows(store: CustomerMappingStore): Array<{ msisdn: string;
   return rows;
 }
 
+let combinerColUniqueValuesCache: {
+  sig: string;
+  valuesByCol: Map<number, { values: Array<{ value: string; count: number }>; totalUnique: number; truncated: boolean }>;
+} | null = null;
+
+async function getCombinerColumnUniqueValues(params: {
+  requestId: number;
+  colIdx: number;
+  files: CombinerFileInput[];
+  applyRules: boolean;
+  globalStrategy: ErrorHandlingStrategy;
+  overrides?: RowOverrideMap;
+  wrapupMap?: WrapupMapping;
+  autoFix?: CombinedAutoFixOptions;
+}) {
+  const { requestId, colIdx, files, applyRules, globalStrategy, overrides, wrapupMap, autoFix } = params;
+  const plan = combinedPreviewPlanCache;
+  if (!plan || !files || files.length === 0 || colIdx < 0 || colIdx >= plan.outHeaders.length) {
+    self.postMessage({
+      type: 'COMBINER_COL_UNIQUE_VALUES_READY',
+      requestId,
+      colIdx,
+      values: [],
+      totalUnique: 0,
+      truncated: false,
+    });
+    return;
+  }
+
+  const ovCount = overrides ? Object.keys(overrides).length : 0;
+  const wrapSig = wrapupMap
+    ? Object.entries(wrapupMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=>${v}`)
+        .join(';')
+    : '';
+  const autoFixSig = autoFix
+    ? `${autoFix.fixDateFromUniversal ? 1 : 0}${autoFix.fixHourFromUniversal ? 1 : 0}:${autoFix.fixTypeErrors}`
+    : '';
+  const sig = `${plan.sig}::${applyRules ? 1 : 0}::${globalStrategy}::${ovCount}::${wrapSig}::${autoFixSig}`;
+
+  if (!combinerColUniqueValuesCache || combinerColUniqueValuesCache.sig !== sig) {
+    combinerColUniqueValuesCache = { sig, valuesByCol: new Map() };
+  }
+
+  const cached = combinerColUniqueValuesCache.valuesByCol.get(colIdx);
+  if (cached) {
+    self.postMessage({
+      type: 'COMBINER_COL_UNIQUE_VALUES_READY',
+      requestId,
+      colIdx,
+      ...cached,
+    });
+    return;
+  }
+
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+  const metas: CachedCombinerFileIndex[] = [];
+  for (let f = 0; f < files.length; f++) {
+    metas.push(await ensureCombinerFileIndexed(files[f].id, files[f].file));
+  }
+  const totalColCount = plan.unifiedHeaders.length;
+  const fileColToUnifieds = metas.map((m) =>
+    m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
+  );
+  const perFileOffsets = new Map<number, Map<number, number>>();
+  for (let g = 0; g < plan.totalUniqueRows; g++) {
+    const fIdx = plan.fileIdxs[g];
+    let map = perFileOffsets.get(fIdx);
+    if (!map) {
+      map = new Map<number, number>();
+      perFileOffsets.set(fIdx, map);
+    }
+    map.set(plan.offsets[g], g);
+  }
+
+  const counts = new Map<string, number>();
+  const MAX_TRACKED_KEYS = 5000;
+  let overflowed = false;
+  const decoder = new TextDecoder('utf-8');
+  const outDisplay = new Array<string>(totalColCount);
+  const aligned = new Array<string>(totalColCount);
+
+  const recordVal = (val: string) => {
+    const trimmed = val.trim();
+    const key = trimmed === '' ? '(Blank)' : trimmed;
+    const prev = counts.get(key);
+    if (prev !== undefined) {
+      counts.set(key, prev + 1);
+    } else if (counts.size < MAX_TRACKED_KEYS) {
+      counts.set(key, 1);
+    } else {
+      overflowed = true;
+    }
+  };
+
+  for (let f = 0; f < files.length; f++) {
+    const surviveMap = perFileOffsets.get(f);
+    if (!surviveMap || surviveMap.size === 0) continue;
+    const meta = metas[f];
+    const fileColToUnified = fileColToUnifieds[f];
+    const fileCols = plan.perFileCols[f];
+    const fileTimeCtx = plan.perFileTimeCtx[f];
+
+    if (meta.ext !== 'csv') {
+      const ex = await ensureExcelLoadedForCombinerPreview(meta.id, files[f].file);
+      for (const [physIdx] of surviveMap.entries()) {
+        const sRow = ex.dense[ex.startRow + physIdx];
+        if (!sRow) continue;
+        for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+        for (let c = 0; c < ex.colCount; c++) {
+          const t = fileColToUnified[c];
+          if (t >= 0) aligned[t] = cellToRawString(sRow[ex.startCol + c]);
+        }
+        const ov = hasOverrides ? overrides![`${meta.id}:${physIdx}`] : undefined;
+        const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        if (applyRules) {
+          evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap, autoFix, ov);
+          recordVal(outDisplay[colIdx] ?? '');
+        } else {
+          recordVal(raw[colIdx] ?? '');
+        }
+      }
+    } else {
+      const fileColCount = meta.headers.length;
+      const srcScratch = new Array<string>(fileColCount);
+      let byteOffset = meta.headerEndByte;
+      let physRowIdx = 0;
+      const CHUNK = 16 * 1024 * 1024;
+      while (byteOffset < files[f].file.size) {
+        const end = Math.min(files[f].file.size, byteOffset + CHUNK);
+        const buf = await files[f].file.slice(byteOffset, end).arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let scanEnd = bytes.length;
+        if (end < files[f].file.size) {
+          const lastNl = bytes.lastIndexOf(10);
+          if (lastNl !== -1) scanEnd = lastNl + 1;
+        }
+        let pos = 0;
+        while (pos < scanEnd) {
+          const nlPos = bytes.indexOf(10, pos);
+          const lineEnd = nlPos !== -1 && nlPos < scanEnd ? nlPos : scanEnd;
+          let trimEnd = lineEnd;
+          if (trimEnd > pos && bytes[trimEnd - 1] === 13) trimEnd--;
+          let hasContent = false;
+          for (let i = pos; i < trimEnd; i++) {
+            const b = bytes[i];
+            if (b !== 32 && b !== 9) {
+              hasContent = true;
+              break;
+            }
+          }
+          if (hasContent) {
+            const curPhys = physRowIdx++;
+            if (surviveMap.has(byteOffset + pos)) {
+              const lineText = decoder.decode(bytes.subarray(pos, trimEnd));
+              splitCsvLineRangeInto(lineText, 0, lineText.length, meta.delimiter, fileColCount, srcScratch);
+              for (let k = 0; k < totalColCount; k++) aligned[k] = '';
+              for (let c = 0; c < fileColToUnified.length; c++) {
+                const t = fileColToUnified[c];
+                if (t >= 0) aligned[t] = srcScratch[c] ?? '';
+              }
+              const ov = hasOverrides ? overrides![`${meta.id}:${curPhys}`] : undefined;
+              const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+              if (applyRules) {
+                evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap, autoFix, ov);
+                recordVal(outDisplay[colIdx] ?? '');
+              } else {
+                recordVal(raw[colIdx] ?? '');
+              }
+            }
+          }
+          pos = nlPos !== -1 && nlPos < scanEnd ? nlPos + 1 : scanEnd;
+        }
+        byteOffset += scanEnd;
+      }
+    }
+  }
+
+  const values = Array.from(counts.entries())
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' }));
+  const payload = { values, totalUnique: values.length, truncated: overflowed };
+  combinerColUniqueValuesCache.valuesByCol.set(colIdx, payload);
+
+  self.postMessage({
+    type: 'COMBINER_COL_UNIQUE_VALUES_READY',
+    requestId,
+    colIdx,
+    ...payload,
+  });
+}
+
 let wrapupDispositionCache: {
   sig: string;
   rows: Array<[string, number]>;
+} | null = null;
+
+let outOfAreaNeverCallCache: {
+  sig: string;
+  outOfAreaRows: Array<[string, string]>;
+  neverCallRows: Array<[string, string]>;
 } | null = null;
 
 function buildWrapupDispositionSig(
@@ -12419,7 +12676,8 @@ function buildWrapupDispositionSig(
         .join(';')
     : '';
   const planSig = combinedPreviewPlanCache ? String(combinedPreviewPlanCache.totalUniqueRows) : 'noplan';
-  return `${fileSig}::${applyRules ? 1 : 0}::${ovCount}::${wrapSig}::${planSig}`;
+  const cmSig = customerMappingCache ? String(customerMappingCache.count) : 'nocm';
+  return `${fileSig}::${applyRules ? 1 : 0}::${ovCount}::${wrapSig}::${planSig}::${cmSig}`;
 }
 
 function normalizeDispositionLabel(raw: string): string {
@@ -12436,23 +12694,38 @@ async function computeWrapupDispositionCounts(params: {
 }): Promise<Array<[string, number]>> {
   const { files, applyRules, overrides, wrapupMap, key, phasePrefix } = params;
   const sig = buildWrapupDispositionSig(files, applyRules, overrides, wrapupMap);
-  if (wrapupDispositionCache && wrapupDispositionCache.sig === sig) {
+  if (wrapupDispositionCache && wrapupDispositionCache.sig === sig && outOfAreaNeverCallCache && outOfAreaNeverCallCache.sig === sig) {
     return wrapupDispositionCache.rows;
   }
 
   const counts = new Map<string, number>();
+  const outOfAreaByMsisdn = new Map<string, string>();
+  const neverCallByMsisdn = new Map<string, string>();
+
+  const recordSpecialWrapup = (normMsisdn: string, mappedWrapup: string) => {
+    if (!normMsisdn || !mappedWrapup) return;
+    const normLabel = normalizeWrapupActionKey(mappedWrapup);
+    if (normLabel === 'out of area' && !outOfAreaByMsisdn.has(normMsisdn)) {
+      outOfAreaByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Out of Area');
+    } else if (normLabel === 'never call again' && !neverCallByMsisdn.has(normMsisdn)) {
+      neverCallByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Never Call Again');
+    }
+  };
 
   // If Combined Preview plan cache exists, scan surviving deduplicated rows strictly from Wrap-Up Description
   if (combinedPreviewPlanCache && files.length > 0) {
     const plan = combinedPreviewPlanCache;
     let unifiedWrapIdx = -1;
     let unifiedTalkIdx = -1;
+    let unifiedMsisdnIdx = -1;
     for (let i = 0; i < plan.unifiedHeaders.length; i++) {
       const k = normKey(plan.unifiedHeaders[i]);
       if (unifiedWrapIdx === -1 && (k === 'wrapupdescription' || k === 'wrapupdesc' || k === 'wrapup')) {
         unifiedWrapIdx = i;
       } else if (unifiedTalkIdx === -1 && (k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktime')) {
         unifiedTalkIdx = i;
+      } else if (unifiedMsisdnIdx === -1 && (k === 'msisdn' || k === 'phonenumber' || k === 'phone' || k === 'mobilenumber' || k === 'mobile')) {
+        unifiedMsisdnIdx = i;
       }
     }
 
@@ -12492,12 +12765,19 @@ async function computeWrapupDispositionCounts(params: {
         );
         const fileWrapIdx = fileColToUnified.indexOf(unifiedWrapIdx);
         const fileTalkIdx = unifiedTalkIdx >= 0 ? fileColToUnified.indexOf(unifiedTalkIdx) : -1;
+        const fileMsisdnIdx =
+          unifiedMsisdnIdx >= 0 ? fileColToUnified.indexOf(unifiedMsisdnIdx) : meta.msisdnColIndex;
         if (fileWrapIdx < 0) {
           completedBytes += files[f].file.size;
           continue;
         }
 
-        const recordWrapup = (rowIdx: number, rawWrap: string, rawTalk: string | undefined) => {
+        const recordWrapup = (
+          rowIdx: number,
+          rawWrap: string,
+          rawTalk: string | undefined,
+          rawMsisdn: string
+        ) => {
           const ov = hasOverrides ? overrides![`${meta.id}:${rowIdx}`] : undefined;
           const effWrap =
             ov && ov[unifiedWrapIdx] !== undefined ? ov[unifiedWrapIdx] : rawWrap;
@@ -12505,11 +12785,19 @@ async function computeWrapupDispositionCounts(params: {
             fileTalkIdx >= 0 && ov && unifiedTalkIdx >= 0 && ov[unifiedTalkIdx] !== undefined
               ? ov[unifiedTalkIdx]
               : rawTalk;
+          const effMsisdn =
+            ov && unifiedMsisdnIdx >= 0 && ov[unifiedMsisdnIdx] !== undefined
+              ? ov[unifiedMsisdnIdx]
+              : rawMsisdn;
           const resolved = resolveEffectiveWrapupValue(effWrap, effTalk, fileTalkIdx >= 0, applyRules);
           const mapped = resolved ? applyWrapupMap(resolved, wrapupMap, normWrapMap) : '';
           const label = normalizeDispositionLabel(mapped);
           if (label) {
             counts.set(label, (counts.get(label) ?? 0) + 1);
+            if (fileMsisdnIdx >= 0) {
+              const normMsisdn = formatNormalizedMsisdn(effMsisdn);
+              if (normMsisdn) recordSpecialWrapup(normMsisdn, label);
+            }
           }
           rowsProcessed++;
         };
@@ -12521,13 +12809,14 @@ async function computeWrapupDispositionCounts(params: {
             if (!sRow) continue;
             const rawWrap = cellToRawString(sRow[ex.startCol + fileWrapIdx]);
             const rawTalk = fileTalkIdx >= 0 ? cellToRawString(sRow[ex.startCol + fileTalkIdx]) : undefined;
-            recordWrapup(physIdx, rawWrap, rawTalk);
+            const rawMsisdn = fileMsisdnIdx >= 0 ? cellToRawString(sRow[ex.startCol + fileMsisdnIdx]) : '';
+            recordWrapup(physIdx, rawWrap, rawTalk, rawMsisdn);
           }
         } else {
           const fileColCount = meta.headers.length;
           const neededMask = new Uint8Array(fileColCount);
           let maxNeededCol = -1;
-          for (const cIdx of [fileWrapIdx, fileTalkIdx]) {
+          for (const cIdx of [fileWrapIdx, fileTalkIdx, fileMsisdnIdx]) {
             if (cIdx >= 0 && cIdx < fileColCount) {
               neededMask[cIdx] = 1;
               if (cIdx > maxNeededCol) maxNeededCol = cIdx;
@@ -12577,7 +12866,8 @@ async function computeWrapupDispositionCounts(params: {
                   recordWrapup(
                     curPhys,
                     srcScratch[fileWrapIdx] ?? '',
-                    fileTalkIdx >= 0 ? (srcScratch[fileTalkIdx] ?? '') : undefined
+                    fileTalkIdx >= 0 ? (srcScratch[fileTalkIdx] ?? '') : undefined,
+                    fileMsisdnIdx >= 0 ? (srcScratch[fileMsisdnIdx] ?? '') : ''
                   );
                 }
               }
@@ -12609,14 +12899,38 @@ async function computeWrapupDispositionCounts(params: {
       key,
       phasePrefix,
       requireMsisdn: false,
-      onRow: (_normMsisdn, mappedWrapup) => {
+      onRow: (normMsisdn, mappedWrapup) => {
         const label = normalizeDispositionLabel(mappedWrapup);
         if (label) {
           counts.set(label, (counts.get(label) ?? 0) + 1);
+          recordSpecialWrapup(normMsisdn, label);
         }
       },
     });
   }
+
+  if (customerMappingCache) {
+    const store = customerMappingCache;
+    for (let i = 0; i < store.count; i++) {
+      const canonical = formatNormalizedMsisdn(getStoreMsisdnStr(store, i));
+      if (!canonical) continue;
+      if (store.outOfArea[i] > 0 && !outOfAreaByMsisdn.has(canonical)) {
+        outOfAreaByMsisdn.set(canonical, 'Out of Area');
+      }
+      if (store.neverCallAgain[i] > 0 && !neverCallByMsisdn.has(canonical)) {
+        neverCallByMsisdn.set(canonical, 'Never Call Again');
+      }
+    }
+  }
+
+  const outOfAreaRows = Array.from(outOfAreaByMsisdn.entries()).sort((a, b) =>
+    compareMsisdnStrings(a[0], b[0])
+  );
+  const neverCallRows = Array.from(neverCallByMsisdn.entries()).sort((a, b) =>
+    compareMsisdnStrings(a[0], b[0])
+  );
+  outOfAreaNeverCallCache = { sig, outOfAreaRows, neverCallRows };
+  const outOfAreaNeverCallCount = Math.max(outOfAreaRows.length, neverCallRows.length);
 
   const sorted = Array.from(counts.entries()).sort(
     (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
@@ -12632,6 +12946,7 @@ async function computeWrapupDispositionCounts(params: {
         allDnd: allOutputPrecomputedCache.allDnd.length,
         dispositionWise: sorted.length,
         uniqueDisposition: sorted.length,
+        outOfAreaNeverCallAgain: outOfAreaNeverCallCount,
         allOutputData: allOutputPrecomputedCache.allDnd.length + sorted.length + sorted.length,
       },
     });
@@ -12641,6 +12956,7 @@ async function computeWrapupDispositionCounts(params: {
       counts: {
         dispositionWise: sorted.length,
         uniqueDisposition: sorted.length,
+        outOfAreaNeverCallAgain: outOfAreaNeverCallCount,
       },
     });
   }
@@ -13188,54 +13504,25 @@ async function exportAllFilesItem(params: {
   }
 
   if (key === 'outOfAreaNeverCallAgain') {
-    const outOfAreaByMsisdn = new Map<string, string>();
-    const neverCallByMsisdn = new Map<string, string>();
-
-    if (files && files.length > 0) {
-      await iterateCombinedCallDetailsWrapupRows({
+    const sig = buildWrapupDispositionSig(files, applyRules, overrides, wrapupMap);
+    if ((!outOfAreaNeverCallCache || outOfAreaNeverCallCache.sig !== sig) && files && files.length > 0) {
+      await computeWrapupDispositionCounts({
         files,
         applyRules,
         overrides,
         wrapupMap,
         key,
         phasePrefix: 'Scanning Out of Area & Never Call Again',
-        onRow: (normMsisdn, mappedWrapup) => {
-          const normLabel = mappedWrapup.trim().toLowerCase().replace(/[_–—-]+/g, ' ').replace(/\s+/g, ' ');
-          if (normLabel === 'out of area' && !outOfAreaByMsisdn.has(normMsisdn)) {
-            outOfAreaByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Out of Area');
-          } else if (normLabel === 'never call again' && !neverCallByMsisdn.has(normMsisdn)) {
-            neverCallByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Never Call Again');
-          }
-        },
       });
     }
-
-    if (customerMappingCache) {
-      const store = customerMappingCache;
-      for (let i = 0; i < store.count; i++) {
-        const canonical = formatNormalizedMsisdn(getStoreMsisdnStr(store, i));
-        if (!canonical) continue;
-        if (store.outOfArea[i] > 0 && !outOfAreaByMsisdn.has(canonical)) {
-          outOfAreaByMsisdn.set(canonical, 'Out of Area');
-        }
-        if (store.neverCallAgain[i] > 0 && !neverCallByMsisdn.has(canonical)) {
-          neverCallByMsisdn.set(canonical, 'Never Call Again');
-        }
-      }
-    }
-
-    const outOfAreaRows = Array.from(outOfAreaByMsisdn.entries()).sort((a, b) =>
-      compareMsisdnStrings(a[0], b[0])
-    );
-    const neverCallRows = Array.from(neverCallByMsisdn.entries()).sort((a, b) =>
-      compareMsisdnStrings(a[0], b[0])
-    );
+    const outOfAreaRows = outOfAreaNeverCallCache?.outOfAreaRows ?? [];
+    const neverCallRows = outOfAreaNeverCallCache?.neverCallRows ?? [];
     const maxLen = Math.max(outOfAreaRows.length, neverCallRows.length);
 
     await emitAllExportCsvOrXlsx({
       key,
       format,
-      fileBaseName: 'Out_of_Area_and_Never_Call_Again',
+      fileBaseName: 'Out_Of_Area_DNC',
       headers: [
         'MSISDN',
         'Wrap-up / Disposition',
@@ -13733,53 +14020,20 @@ async function previewAllFilesItem(params: {
   }
 
   if (key === 'outOfAreaNeverCallAgain') {
-    const outOfAreaByMsisdn = new Map<string, string>();
-    const neverCallByMsisdn = new Map<string, string>();
-
-    if (files && files.length > 0) {
-      await iterateCombinedCallDetailsWrapupRows({
+    const sig = buildWrapupDispositionSig(files, applyRules, overrides, wrapupMap);
+    if ((!outOfAreaNeverCallCache || outOfAreaNeverCallCache.sig !== sig) && files && files.length > 0) {
+      await computeWrapupDispositionCounts({
         files,
         applyRules,
         overrides,
         wrapupMap,
         key,
         phasePrefix: 'Loading Out of Area & Never Call Again preview',
-        requireMsisdn: true,
-        onRow: (normMsisdn, mappedWrapup) => {
-          const normLabel = mappedWrapup
-            .trim()
-            .toLowerCase()
-            .replace(/[_–—-]+/g, ' ')
-            .replace(/\s+/g, ' ');
-          if (normLabel === 'out of area' && !outOfAreaByMsisdn.has(normMsisdn)) {
-            outOfAreaByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Out of Area');
-          } else if (normLabel === 'never call again' && !neverCallByMsisdn.has(normMsisdn)) {
-            neverCallByMsisdn.set(normMsisdn, mappedWrapup.trim() || 'Never Call Again');
-          }
-        },
       });
     }
 
-    if (customerMappingCache) {
-      const store = customerMappingCache;
-      for (let i = 0; i < store.count; i++) {
-        const canonical = formatNormalizedMsisdn(getStoreMsisdnStr(store, i));
-        if (!canonical) continue;
-        if (store.outOfArea[i] > 0 && !outOfAreaByMsisdn.has(canonical)) {
-          outOfAreaByMsisdn.set(canonical, 'Out of Area');
-        }
-        if (store.neverCallAgain[i] > 0 && !neverCallByMsisdn.has(canonical)) {
-          neverCallByMsisdn.set(canonical, 'Never Call Again');
-        }
-      }
-    }
-
-    const outOfAreaRows = Array.from(outOfAreaByMsisdn.entries()).sort((a, b) =>
-      compareMsisdnStrings(a[0], b[0])
-    );
-    const neverCallRows = Array.from(neverCallByMsisdn.entries()).sort((a, b) =>
-      compareMsisdnStrings(a[0], b[0])
-    );
+    const outOfAreaRows = outOfAreaNeverCallCache?.outOfAreaRows ?? [];
+    const neverCallRows = outOfAreaNeverCallCache?.neverCallRows ?? [];
     const maxLen = Math.max(outOfAreaRows.length, neverCallRows.length);
     const { safePage, start, end, truncated } = getSliceRange(maxLen);
     const previewRows: string[][] = [];
@@ -13799,7 +14053,7 @@ async function previewAllFilesItem(params: {
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
       key,
       title: 'Out of Area & Never Call Again',
-      fileBaseName: 'Out_of_Area_and_Never_Call_Again',
+      fileBaseName: 'Out_Of_Area_DNC',
       headers: [
         'MSISDN',
         'Wrap-up / Disposition',
@@ -15310,6 +15564,34 @@ self.onmessage = async (e: MessageEvent) => {
         break;
       }
 
+      case 'GET_COMBINER_COLUMN_UNIQUE_VALUES': {
+        await getCombinerColumnUniqueValues({
+          requestId: msg.requestId,
+          colIdx: msg.colIdx,
+          files: msg.files ?? [],
+          applyRules: Boolean(msg.applyRules),
+          globalStrategy: msg.globalStrategy ?? 'keep',
+          overrides: msg.overrides,
+          wrapupMap: msg.wrapupMap,
+          autoFix: msg.autoFix,
+        });
+        break;
+      }
+
+      case 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS': {
+        if (Array.isArray(msg.files) && msg.files.length > 0) {
+          await computeWrapupDispositionCounts({
+            files: msg.files,
+            applyRules: Boolean(msg.applyRules),
+            overrides: msg.overrides,
+            wrapupMap: msg.wrapupMap,
+            key: 'dispositionWise',
+            phasePrefix: 'Precomputing dispositions',
+          });
+        }
+        break;
+      }
+
       case 'GET_REFERENCE_PREVIEW_PAGE': {
         await getReferencePreviewPage({
           requestId: msg.requestId,
@@ -15327,9 +15609,11 @@ self.onmessage = async (e: MessageEvent) => {
           lastExcelCombinerCache = null;
         }
         combinedPreviewPlanCache = null;
+        combinerColUniqueValuesCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
         wrapupDispositionCache = null;
+        outOfAreaNeverCallCache = null;
         streamingCustomerBuckets = null;
         break;
       }
@@ -15338,18 +15622,22 @@ self.onmessage = async (e: MessageEvent) => {
         combinerFileIndexCache.clear();
         lastExcelCombinerCache = null;
         combinedPreviewPlanCache = null;
+        combinerColUniqueValuesCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
         wrapupDispositionCache = null;
+        outOfAreaNeverCallCache = null;
         streamingCustomerBuckets = null;
         break;
       }
 
       case 'INVALIDATE_COMBINER_DERIVED_CACHE': {
         combinedPreviewPlanCache = null;
+        combinerColUniqueValuesCache = null;
         customerMappingCache = null;
         allOutputPrecomputedCache = null;
         wrapupDispositionCache = null;
+        outOfAreaNeverCallCache = null;
         streamingCustomerBuckets = null;
         break;
       }

@@ -547,10 +547,10 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                   No Wrap-up Description values match your filter.
                 </div>
               ) : (
-                <table className="w-full border-collapse text-left text-xs">
+                <table className="w-auto border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                     <tr className="text-[10.5px]">
-                      <th className="w-7 px-2 py-1 text-center">
+                      <th className="w-px px-2 py-1 text-center whitespace-nowrap">
                         <input
                           type="checkbox"
                           checked={allVisibleSelected}
@@ -566,10 +566,10 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                         />
                       </th>
                       <th className="px-2 py-1 font-semibold whitespace-nowrap">Unique Value</th>
-                      <th className="w-14 px-1.5 py-1 font-semibold text-right whitespace-nowrap">Rows</th>
-                      <th className="w-4 px-0.5 py-1 text-center" aria-hidden="true" />
+                      <th className="w-px px-1.5 py-1 font-semibold text-right whitespace-nowrap">Rows</th>
+                      <th className="w-px px-0.5 py-1 text-center whitespace-nowrap" aria-hidden="true" />
                       <th className="px-2 py-1 font-semibold whitespace-nowrap">Mapped Output</th>
-                      <th className="w-16 px-2 py-1 font-semibold text-right whitespace-nowrap">Action</th>
+                      <th className="w-px px-2 py-1 font-semibold text-right whitespace-nowrap">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
@@ -578,6 +578,10 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                       const isSame = target === item.value;
                       const isChecked = selectedValues.has(item.value);
                       const isEmptySource = item.value === '';
+                      const inputSize = Math.min(
+                        44,
+                        Math.max(12, Math.max(target.length, item.value.length || 7) + 2)
+                      );
 
                       return (
                         <tr
@@ -590,7 +594,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                                 : 'hover:bg-[#f8fafc]'
                           }
                         >
-                          <td className="px-2 py-1 text-center">
+                          <td className="w-px px-2 py-1 text-center whitespace-nowrap">
                             <input
                               type="checkbox"
                               checked={isChecked}
@@ -607,7 +611,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                             />
                           </td>
 
-                          <td className="px-2 py-1 max-w-[180px]">
+                          <td className="px-2 py-1 whitespace-nowrap">
                             {isEmptySource ? (
                               <span className="inline-block rounded bg-[#f1f5f9] px-1 py-0.5 font-mono text-[10.5px] text-[#64748b] italic">
                                 (Empty)
@@ -615,30 +619,31 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                             ) : (
                               <span
                                 title={item.value}
-                                className="block truncate font-medium text-[11px] text-[#0f172a]"
+                                className="inline-block max-w-[260px] truncate align-middle font-medium text-[11px] text-[#0f172a]"
                               >
                                 {item.value}
                               </span>
                             )}
                           </td>
 
-                          <td className="px-1.5 py-1 text-right font-mono text-[10.5px] tabular-nums text-[#64748b] whitespace-nowrap">
+                          <td className="w-px px-1.5 py-1 text-right font-mono text-[10.5px] tabular-nums text-[#64748b] whitespace-nowrap">
                             {items.length > 0 || item.count > 0 ? item.count.toLocaleString() : '—'}
                           </td>
 
-                          <td className="px-0.5 py-1 text-center text-[#94a3b8]">
+                          <td className="w-px px-0.5 py-1 text-center text-[#94a3b8] whitespace-nowrap">
                             <ArrowRight className="h-2.5 w-2.5 inline" />
                           </td>
 
-                          <td className="px-2 py-0.5">
+                          <td className="px-2 py-0.5 whitespace-nowrap">
                             <input
                               type="text"
+                              size={inputSize}
                               list={datalistId}
                               value={target}
                               placeholder={isEmptySource ? '(Empty)' : item.value}
                               onChange={(e) => setTarget(item.value, e.target.value)}
                               aria-label={`Map value for ${item.value || '(Empty)'}`}
-                              className={`w-full rounded border px-1.5 py-0.5 text-[11px] focus:outline-none ${
+                              className={`w-auto max-w-[280px] rounded border px-1.5 py-0.5 text-[11px] focus:outline-none ${
                                 !isSame
                                   ? 'border-[#15803d] bg-white font-semibold text-[#14532d] focus:ring-1 focus:ring-[#15803d]'
                                   : 'border-[#cbd5e1] bg-white text-[#0f172a] focus:border-[#15803d]'
@@ -646,7 +651,7 @@ export const WrapupMappingPanel: React.FC<WrapupMappingPanelProps> = ({
                             />
                           </td>
 
-                          <td className="px-2 py-0.5 text-right whitespace-nowrap">
+                          <td className="w-px px-2 py-0.5 text-right whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => setTarget(item.value, item.value)}

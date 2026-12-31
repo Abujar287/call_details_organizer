@@ -327,6 +327,18 @@ export default function App() {
     phase: string;
     percent: number;
   } | null>(null);
+  const combinerColUniqueReqIdRef = useRef(0);
+  const [combinerColUniqueValues, setCombinerColUniqueValues] = useState<
+    Record<
+      number,
+      {
+        values: Array<{ value: string; count: number }>;
+        totalUnique: number;
+        truncated: boolean;
+        isLoading: boolean;
+      }
+    >
+  >({});
 
   // Customer Mapping Data summary state (MSISDN grouped analytics)
   const customerMappingPageReqIdRef = useRef(0);
@@ -562,6 +574,10 @@ export default function App() {
   const errorsOnlyRef = useRef(errorsOnly);
   const searchQueryRef = useRef(searchQuery);
   const combinerFilesRef = useRef(combinerFiles);
+  const combinerApplyRulesRef = useRef(combinerApplyRules);
+  const combinerOverridesRef = useRef(combinerOverrides);
+  const combinerWrapupMapRef = useRef(combinerWrapupMap);
+  const globalErrorHandlingRef = useRef(globalErrorHandling);
   const pageRef = useRef(page);
   const pageSizeRef = useRef(pageSize);
   const pageRowsCountRef = useRef(pageRows.length);
@@ -570,6 +586,10 @@ export default function App() {
   errorsOnlyRef.current = errorsOnly;
   searchQueryRef.current = searchQuery;
   combinerFilesRef.current = combinerFiles;
+  combinerApplyRulesRef.current = combinerApplyRules;
+  combinerOverridesRef.current = combinerOverrides;
+  combinerWrapupMapRef.current = combinerWrapupMap;
+  globalErrorHandlingRef.current = globalErrorHandling;
   pageRef.current = page;
   pageSizeRef.current = pageSize;
   pageRowsCountRef.current = pageRows.length;
@@ -964,6 +984,21 @@ export default function App() {
           }
           break;
         }
+        case 'COMBINER_COL_UNIQUE_VALUES_READY': {
+          const colIdx = Number(msg.colIdx);
+          if (Number.isInteger(colIdx) && colIdx >= 0) {
+            setCombinerColUniqueValues((prev) => ({
+              ...prev,
+              [colIdx]: {
+                values: Array.isArray(msg.values) ? msg.values : [],
+                totalUnique: typeof msg.totalUnique === 'number' ? msg.totalUnique : 0,
+                truncated: Boolean(msg.truncated),
+                isLoading: false,
+              },
+            }));
+          }
+          break;
+        }
         case 'ALL_FILES_INSPECTED': {
           setInspectBatchProgress(null);
           if (msg.errorCount > 0) {
@@ -1169,6 +1204,15 @@ export default function App() {
             sheetIndex: qState.sheetIndex ?? 0,
             leadSourceFilter: qState.leadSourceFilter ?? 'all',
           });
+          if (combinerFilesRef.current.length > 0) {
+            worker.postMessage({
+              type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+              files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+              applyRules: combinerApplyRulesRef.current,
+              overrides: combinerOverridesRef.current,
+              wrapupMap: combinerWrapupMapRef.current,
+            });
+          }
           if (combineAllMappingWaiterRef.current) {
             const resolve = combineAllMappingWaiterRef.current;
             combineAllMappingWaiterRef.current = null;
@@ -1277,6 +1321,10 @@ export default function App() {
                 typeof msg.counts.uniqueDisposition === 'number'
                   ? msg.counts.uniqueDisposition
                   : prev.uniqueDisposition,
+              outOfAreaNeverCallAgain:
+                typeof msg.counts.outOfAreaNeverCallAgain === 'number'
+                  ? msg.counts.outOfAreaNeverCallAgain
+                  : prev.outOfAreaNeverCallAgain,
               allOutputData:
                 typeof msg.counts.allOutputData === 'number'
                   ? msg.counts.allOutputData
@@ -3215,7 +3263,7 @@ export default function App() {
       start: number;
       count: number;
       search: string;
-      columnFilters?: Record<number, string>;
+      columnFilters?: Record<number, string | string[]>;
     }) => {
       if (opts.mode === 'reference') {
         if (!opts.role) return;
@@ -3266,6 +3314,35 @@ export default function App() {
       combinerAutoFix,
       ensureWorker,
     ]
+  );
+
+  const handleRequestCombinerColUniqueValues = useCallback(
+    (colIdx: number) => {
+      if (combinerFilesRef.current.length === 0) return;
+      setCombinerColUniqueValues((prev) => ({
+        ...prev,
+        [colIdx]: {
+          values: prev[colIdx]?.values ?? [],
+          totalUnique: prev[colIdx]?.totalUnique ?? 0,
+          truncated: prev[colIdx]?.truncated ?? false,
+          isLoading: true,
+        },
+      }));
+      const worker = ensureWorker();
+      const reqId = ++combinerColUniqueReqIdRef.current;
+      worker.postMessage({
+        type: 'GET_COMBINER_COLUMN_UNIQUE_VALUES',
+        requestId: reqId,
+        colIdx,
+        files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+        applyRules: combinerApplyRulesRef.current,
+        globalStrategy: globalErrorHandlingRef.current,
+        overrides: combinerOverridesRef.current,
+        wrapupMap: combinerWrapupMapRef.current,
+        autoFix: combinerAutoFixRef.current,
+      });
+    },
+    [ensureWorker]
   );
 
   const handleScanCombinedErrors = useCallback(
@@ -3649,6 +3726,16 @@ export default function App() {
     (nextMap: WrapupMapping) => {
       setCombinerWrapupMap(nextMap);
       setCustomerMappingStale(true);
+      setCombinerColUniqueValues({});
+      if (combinerFilesRef.current.length > 0 && workerRef.current) {
+        workerRef.current.postMessage({
+          type: 'PRECOMPUTE_ALL_EXPORT_ARTIFACTS',
+          files: combinerFilesRef.current.map((it) => ({ id: it.id, file: it.file })),
+          applyRules: combinerApplyRulesRef.current,
+          overrides: combinerOverridesRef.current,
+          wrapupMap: nextMap,
+        });
+      }
       const cnt = Object.keys(nextMap).length;
       showToast(
         cnt === 0
@@ -4892,6 +4979,8 @@ export default function App() {
             isLoadingPreview={isLoadingCombinerPreview}
             combinePreviewProgress={combinePreviewProgress}
             onRequestPreview={handleRequestCombinerPreview}
+            colUniqueValues={combinerColUniqueValues}
+            onRequestColUniqueValues={handleRequestCombinerColUniqueValues}
             customerMappingStats={
               customerMappingSource === 'combiner' ? customerMappingStats : null
             }

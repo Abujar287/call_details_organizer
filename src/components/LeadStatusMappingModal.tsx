@@ -459,10 +459,10 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                 : 'No Lead_Status values match your filter.'}
             </div>
           ) : (
-            <table className="w-full border-collapse text-left text-xs">
+            <table className="w-auto border-collapse text-left text-xs">
               <thead className="sticky top-0 z-10 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
                 <tr className="text-[10.5px]">
-                  <th className="w-7 px-2 py-1 text-center">
+                  <th className="w-px px-2 py-1 text-center whitespace-nowrap">
                     <input
                       type="checkbox"
                       checked={allVisibleSelected}
@@ -478,9 +478,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                     />
                   </th>
                   <th className="px-2 py-1 font-semibold whitespace-nowrap">Lead_Status</th>
-                  <th className="w-18 px-1.5 py-1 font-semibold whitespace-nowrap">Match</th>
-                  <th className="w-14 px-1.5 py-1 font-semibold text-right whitespace-nowrap">Rows</th>
-                  <th className="w-40 px-2 py-1 font-semibold text-right whitespace-nowrap">Final_Lead_Mapping</th>
+                  <th className="w-px px-1.5 py-1 font-semibold whitespace-nowrap">Match</th>
+                  <th className="w-px px-1.5 py-1 font-semibold text-right whitespace-nowrap">Rows</th>
+                  <th className="w-px px-2 py-1 font-semibold text-right whitespace-nowrap">Final_Lead_Mapping</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#f1f5f9]">
@@ -500,7 +500,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                             : 'hover:bg-[#f8fafc]'
                       }
                     >
-                      <td className="px-2 py-1 text-center">
+                      <td className="w-px px-2 py-1 text-center whitespace-nowrap">
                         <input
                           type="checkbox"
                           checked={isChecked}
@@ -516,11 +516,11 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                           className="h-3 w-3 accent-[#15803d] cursor-pointer"
                         />
                       </td>
-                      <td className="px-2 py-1 max-w-[180px]">
-                        <div className="flex items-center gap-1 min-w-0">
+                      <td className="px-2 py-1 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1 whitespace-nowrap">
                           <span
                             title={item.value}
-                            className={`truncate text-[11px] font-medium ${
+                            className={`max-w-[260px] truncate text-[11px] font-medium ${
                               isUnmatched ? 'text-[#b91c1c] font-semibold' : 'text-[#0f172a]'
                             }`}
                           >
@@ -536,7 +536,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                           ))}
                         </div>
                       </td>
-                      <td className="px-1.5 py-1 whitespace-nowrap">
+                      <td className="w-px px-1.5 py-1 whitespace-nowrap">
                         {isUnmatched ? (
                           <span className="inline-flex items-center gap-0.5 rounded bg-[#fee2e2] border border-[#fecaca] px-1 py-0 text-[10px] font-semibold text-[#b91c1c]">
                             <AlertTriangle className="h-2.5 w-2.5" />
@@ -553,10 +553,10 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="px-1.5 py-1 text-right font-mono text-[10.5px] tabular-nums text-[#64748b] whitespace-nowrap">
+                      <td className="w-px px-1.5 py-1 text-right font-mono text-[10.5px] tabular-nums text-[#64748b] whitespace-nowrap">
                         {item.count > 0 ? item.count.toLocaleString() : '—'}
                       </td>
-                      <td className="px-2 py-0.5 text-right whitespace-nowrap">
+                      <td className="w-px px-2 py-0.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center rounded border border-[#cbd5e1] bg-white p-0.5">
                           <button
                             type="button"

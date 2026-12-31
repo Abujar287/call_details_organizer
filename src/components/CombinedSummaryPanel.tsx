@@ -702,96 +702,21 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             </div>
           ) : (
             <div className="w-full space-y-5">
+              {/* Lower Overview Row: Total Files, Error, Duplicate, Regular, External, Internal */}
+              <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-3 lg:grid-cols-6">
+                {row1.map((card) => renderRowCard(card, 'slate', true))}
+              </div>
+
               {/* Single-Row Top KPI Bar */}
               <div
                 className={`grid gap-2.5 ${
                   hideConversionSummary
-                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8'
+                    ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-7'
+                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-9'
                 }`}
               >
                 {topKpiBar.map((card) => renderRowCard(card, 'forest', true))}
               </div>
-
-              {/* Lower Overview Row aligned directly under first 6 columns of 8-col upper bar (last 2 slots empty) */}
-              <div
-                className={`grid gap-2.5 ${
-                  hideConversionSummary
-                    ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-                    : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-8'
-                }`}
-              >
-                {row1.map((card) => renderRowCard(card, 'slate', true))}
-                {!hideConversionSummary && (
-                  <>
-                    <div aria-hidden="true" className="hidden lg:block" />
-                    <div aria-hidden="true" className="hidden lg:block" />
-                  </>
-                )}
-              </div>
-
-              {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
-              {(() => {
-                const rcLabel = recentRangeLabel ?? customerMappingStats?.recentRangeLabel;
-                const rcStartDate = customerMappingStats?.recentRangeStartDate ?? '';
-                const rcEndDate = customerMappingStats?.recentRangeEndDate ?? '';
-                const rSummary = customerMappingStats?.recentSummary;
-                if (!rcLabel) return null;
-                return (
-                  <div className="w-full space-y-4 pt-2">
-                    <div className="rounded-xl border border-[#a7f3d0] bg-[#ecfdf5] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-[#065f46]">
-                        <span>Period Summary ({rcLabel}):</span>
-                        <span className="font-numeric tabular-nums text-[#047857]">
-                          {rcStartDate || 'Start'} to {rcEndDate || 'End'}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[#047857]">
-                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
-                          Dial Required: {recentDialCount.toLocaleString()}
-                        </span>
-                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
-                          Answer Required: {recentAnsCount.toLocaleString()}
-                        </span>
-                        {recentAnsRatioPct && (
-                          <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums text-[#1d4ed8]">
-                            Answer Ratio Required: {recentAnsRatioPct}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                      {renderBreakdownTable(
-                        'Time Period Wise Summary (Required)',
-                        'Time Period Required',
-                        rSummary?.timePeriodBreakdown ?? [],
-                        'No period time period data available.'
-                      )}
-                      {renderBreakdownTable(
-                        'Answer Ratio Wise Summary (Required)',
-                        'Answer Ratio Required',
-                        rSummary?.answerRatioBreakdown ?? [],
-                        'No period answer ratio data available.'
-                      )}
-                      {renderBreakdownTable(
-                        'Category Wise Summary (Required)',
-                        'Category Required',
-                        rSummary?.categoryBreakdown ?? [],
-                        'No period category data available.'
-                      )}
-                    </div>
-                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                      {renderBreakdownTable(
-                        'Final Call Status Wise Summary (Required)',
-                        'Final Call Status Required',
-                        rSummary?.finalCallStatusBreakdown ?? [],
-                        'No period call status data available.'
-                      )}
-                    </div>
-                  </div>
-                );
-              })()}
 
               {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
               {customerMappingStats && (
@@ -894,6 +819,69 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                   </section>
                 </div>
               )}
+
+              {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
+              {(() => {
+                const rcLabel = recentRangeLabel ?? customerMappingStats?.recentRangeLabel;
+                const rcStartDate = customerMappingStats?.recentRangeStartDate ?? '';
+                const rcEndDate = customerMappingStats?.recentRangeEndDate ?? '';
+                const rSummary = customerMappingStats?.recentSummary;
+                if (!rcLabel) return null;
+                return (
+                  <div className="w-full space-y-4 pt-2">
+                    <div className="rounded-xl border border-[#a7f3d0] bg-[#ecfdf5] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-[#065f46]">
+                        <span>Period Summary ({rcLabel}):</span>
+                        <span className="font-numeric tabular-nums text-[#047857]">
+                          {rcStartDate || 'Start'} to {rcEndDate || 'End'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-[#047857]">
+                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
+                          Dial Required: {recentDialCount.toLocaleString()}
+                        </span>
+                        <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums">
+                          Answer Required: {recentAnsCount.toLocaleString()}
+                        </span>
+                        {recentAnsRatioPct && (
+                          <span className="bg-white px-2.5 py-1 rounded-lg border border-[#a7f3d0] font-numeric tabular-nums text-[#1d4ed8]">
+                            Answer Ratio Required: {recentAnsRatioPct}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {renderBreakdownTable(
+                        'Time Period Wise Summary (Required)',
+                        'Time Period Required',
+                        rSummary?.timePeriodBreakdown ?? [],
+                        'No period time period data available.'
+                      )}
+                      {renderBreakdownTable(
+                        'Answer Ratio Wise Summary (Required)',
+                        'Answer Ratio Required',
+                        rSummary?.answerRatioBreakdown ?? [],
+                        'No period answer ratio data available.'
+                      )}
+                      {renderBreakdownTable(
+                        'Category Wise Summary (Required)',
+                        'Category Required',
+                        rSummary?.categoryBreakdown ?? [],
+                        'No period category data available.'
+                      )}
+                    </div>
+                    <div className="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {renderBreakdownTable(
+                        'Final Call Status Wise Summary (Required)',
+                        'Final Call Status Required',
+                        rSummary?.finalCallStatusBreakdown ?? [],
+                        'No period call status data available.'
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Lifetime / Total Date Range Section */}
               <div className="w-full space-y-4 pt-2">

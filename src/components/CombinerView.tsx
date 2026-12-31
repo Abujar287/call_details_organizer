@@ -6,6 +6,7 @@ import {
   BarChart3,
   Calendar,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -284,8 +285,18 @@ interface CombinerViewProps {
     start: number;
     count: number;
     search: string;
-    columnFilters?: Record<number, string>;
+    columnFilters?: Record<number, string | string[]>;
   }) => void;
+  colUniqueValues?: Record<
+    number,
+    {
+      values: Array<{ value: string; count: number }>;
+      totalUnique: number;
+      truncated: boolean;
+      isLoading: boolean;
+    }
+  >;
+  onRequestColUniqueValues?: (colIdx: number) => void;
   // Customer Mapping Data (MSISDN grouped analytics)
   customerMappingStats: CustomerMappingSummaryStats | null;
   customerMappingRows: CustomerMappingRow[];
@@ -703,6 +714,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   isLoadingPreview,
   combinePreviewProgress = null,
   onRequestPreview,
+  colUniqueValues,
+  onRequestColUniqueValues,
   customerMappingStats,
   customerMappingRows,
   customerMappingTotalFiltered,
@@ -834,8 +847,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [previewSearch, setPreviewSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [showColumnFilters, setShowColumnFilters] = useState(false);
-  const [columnFilters, setColumnFilters] = useState<Record<number, string>>({});
-  const [debouncedColumnFilters, setDebouncedColumnFilters] = useState<Record<number, string>>({});
+  const [columnFilters, setColumnFilters] = useState<Record<number, string | string[]>>({});
+  const [debouncedColumnFilters, setDebouncedColumnFilters] = useState<
+    Record<number, string | string[]>
+  >({});
   const [openFilterColIdx, setOpenFilterColIdx] = useState<number | null>(null);
   const [filterPopoverSearch, setFilterPopoverSearch] = useState('');
   const [pageJumpInput, setPageJumpInput] = useState('1');
@@ -957,25 +972,44 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   }, [columnFilters]);
 
   const activeColumnFilterCount = useMemo(
-    () => Object.values(columnFilters).filter((v) => v.trim() !== '').length,
+    () =>
+      Object.values(columnFilters).filter((v) =>
+        Array.isArray(v) ? v.length > 0 : v.trim() !== ''
+      ).length,
     [columnFilters]
   );
 
   const columnFiltersSig = useMemo(() => {
     const entries = Object.entries(debouncedColumnFilters)
-      .filter(([, v]) => v.trim() !== '')
+      .filter(([, v]) => (Array.isArray(v) ? v.length > 0 : v.trim() !== ''))
       .sort(([a], [b]) => Number(a) - Number(b));
-    return entries.map(([k, v]) => `${k}=${v.trim().toLowerCase()}`).join('|');
+    return entries
+      .map(([k, v]) =>
+        Array.isArray(v)
+          ? `${k}=[${[...v].map((s) => s.trim().toLowerCase()).sort().join(',')}]`
+          : `${k}=${v.trim().toLowerCase()}`
+      )
+      .join('|');
   }, [debouncedColumnFilters]);
 
-  const normalizedDebouncedColFilters = useMemo<Record<number, string> | undefined>(() => {
-    const out: Record<number, string> = {};
+  const normalizedDebouncedColFilters = useMemo<
+    Record<number, string | string[]> | undefined
+  >(() => {
+    const out: Record<number, string | string[]> = {};
     let hasAny = false;
     for (const [k, v] of Object.entries(debouncedColumnFilters)) {
-      const trimmed = v.trim();
-      if (trimmed) {
-        out[Number(k)] = trimmed;
-        hasAny = true;
+      if (Array.isArray(v)) {
+        const cleaned = v.map((s) => s.trim()).filter(Boolean);
+        if (cleaned.length > 0) {
+          out[Number(k)] = cleaned;
+          hasAny = true;
+        }
+      } else {
+        const trimmed = v.trim();
+        if (trimmed) {
+          out[Number(k)] = trimmed;
+          hasAny = true;
+        }
       }
     }
     return hasAny ? out : undefined;
@@ -3115,26 +3149,53 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           const mismatchReason = matchedCol
                             ? getExpectedFormatMismatch(matchedCol, sampleFmt)
                             : null;
-                          const colFilterVal = columnFilters[colIdx] ?? '';
-                          const hasColFilter = colFilterVal.trim() !== '';
+                          const rawColFilter = columnFilters[colIdx];
+                          const selectedValuesArr = Array.isArray(rawColFilter)
+                            ? rawColFilter
+                            : [];
+                          const textFilterVal =
+                            typeof rawColFilter === 'string' ? rawColFilter : '';
+                          const hasColFilter = Array.isArray(rawColFilter)
+                            ? rawColFilter.length > 0
+                            : textFilterVal.trim() !== '';
                           const isPopoverOpen = openFilterColIdx === colIdx;
-                          const distinctSampleVals =
-                            isPopoverOpen && subTab === 'combinedPreview'
-                              ? Array.from(
-                                  new Set(
-                                    activePreviewData.rows
-                                      .map((r) => (r.cells[colIdx]?.display ?? '').trim())
-                                      .filter((v) => v !== '')
-                                  )
-                                )
-                                  .filter(
-                                    (v) =>
-                                      !filterPopoverSearch.trim() ||
-                                      v.toLowerCase().includes(filterPopoverSearch.trim().toLowerCase())
-                                  )
-                                  .sort((a, b) => a.localeCompare(b))
-                                  .slice(0, 80)
-                              : [];
+                          const workerEntry = colUniqueValues?.[colIdx];
+                          const isLoadingUnique = Boolean(workerEntry?.isLoading);
+                          const fallbackPageCounts = new Map<string, number>();
+                          if (
+                            isPopoverOpen &&
+                            subTab === 'combinedPreview' &&
+                            (!workerEntry || workerEntry.values.length === 0)
+                          ) {
+                            for (const r of activePreviewData.rows) {
+                              const rawCell = (r.cells[colIdx]?.display ?? '').trim();
+                              const k = rawCell === '' ? '(Blank)' : rawCell;
+                              fallbackPageCounts.set(k, (fallbackPageCounts.get(k) ?? 0) + 1);
+                            }
+                          }
+                          const sourceUniqueList: Array<{ value: string; count: number }> =
+                            workerEntry && workerEntry.values.length > 0
+                              ? workerEntry.values
+                              : Array.from(fallbackPageCounts.entries())
+                                  .map(([value, count]) => ({ value, count }))
+                                  .sort((a, b) =>
+                                    a.value.localeCompare(b.value, undefined, {
+                                      numeric: true,
+                                      sensitivity: 'base',
+                                    })
+                                  );
+                          const popQuery = filterPopoverSearch.trim().toLowerCase();
+                          const filteredUniqueList = popQuery
+                            ? sourceUniqueList.filter((item) =>
+                                item.value.toLowerCase().includes(popQuery)
+                              )
+                            : sourceUniqueList;
+                          const selectedLowerSet = new Set(
+                            selectedValuesArr.map((s) => s.trim().toLowerCase())
+                          );
+                          const visibleSelectedCount = filteredUniqueList.filter((item) =>
+                            selectedLowerSet.has(item.value.trim().toLowerCase())
+                          ).length;
 
                           return (
                             <th
@@ -3172,7 +3233,13 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                   <button
                                     type="button"
                                     aria-label={`Filter column ${h}`}
-                                    title={hasColFilter ? `Filtered: "${colFilterVal}"` : `Filter ${h}`}
+                                    title={
+                                      hasColFilter
+                                        ? Array.isArray(rawColFilter)
+                                          ? `Filtered (${rawColFilter.length} selected)`
+                                          : `Filtered: "${textFilterVal}"`
+                                        : `Filter ${h}`
+                                    }
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       if (isPopoverOpen) {
@@ -3180,9 +3247,10 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                       } else {
                                         setOpenFilterColIdx(colIdx);
                                         setFilterPopoverSearch('');
+                                        onRequestColUniqueValues?.(colIdx);
                                       }
                                     }}
-                                    className={`inline-flex items-center justify-center rounded p-0.5 transition-colors cursor-pointer shrink-0 ${
+                                    className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 transition-colors cursor-pointer shrink-0 ${
                                       mismatchReason
                                         ? 'text-white/90 hover:bg-white/20'
                                         : hasColFilter || isPopoverOpen
@@ -3191,6 +3259,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                     }`}
                                   >
                                     <Filter className="h-3 w-3" />
+                                    {selectedValuesArr.length > 0 && (
+                                      <span className="text-[9.5px] font-bold leading-none">
+                                        {selectedValuesArr.length}
+                                      </span>
+                                    )}
                                   </button>
                                 )}
                               </div>
@@ -3198,11 +3271,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               {subTab === 'combinedPreview' && isPopoverOpen && (
                                 <div
                                   onClick={(e) => e.stopPropagation()}
-                                  className="absolute left-0 top-full mt-1 z-50 w-56 rounded-lg border border-[#cbd5e1] bg-white p-2 shadow-xl text-left font-normal text-[#0f172a]"
+                                  className="absolute left-0 top-full mt-1 z-50 w-64 rounded-lg border border-[#cbd5e1] bg-white p-2 shadow-xl text-left font-normal text-[#0f172a]"
                                 >
                                   <div className="flex items-center justify-between gap-1 mb-1.5">
                                     <span className="text-[11px] font-semibold truncate" title={h}>
-                                      Filter: {h}
+                                      {h}
+                                      {workerEntry && !isLoadingUnique && (
+                                        <span className="ml-1 font-normal text-[#64748b]">
+                                          ({workerEntry.totalUnique.toLocaleString()}
+                                          {workerEntry.truncated ? '+' : ''})
+                                        </span>
+                                      )}
                                     </span>
                                     <button
                                       type="button"
@@ -3216,44 +3295,119 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                   <input
                                     type="text"
                                     autoFocus
-                                    value={colFilterVal}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setColumnFilters((prev) => {
-                                        const next = { ...prev };
-                                        if (val) next[colIdx] = val;
-                                        else delete next[colIdx];
-                                        return next;
-                                      });
-                                      setFilterPopoverSearch(val);
-                                      setPreviewPage(1);
-                                    }}
-                                    placeholder={`Filter ${h}…`}
+                                    value={filterPopoverSearch}
+                                    onChange={(e) => setFilterPopoverSearch(e.target.value)}
+                                    placeholder={`Search ${h} values…`}
                                     className="w-full rounded border border-[#cbd5e1] bg-[#f8fafc] focus:bg-white px-2 py-1 text-[11px] focus:border-[#15803d] focus:outline-none mb-1.5"
                                   />
-                                  {distinctSampleVals.length > 0 && (
-                                    <div className="max-h-36 overflow-y-auto border border-[#e2e8f0] rounded divide-y divide-[#f1f5f9] mb-1.5">
-                                      {distinctSampleVals.map((val) => (
-                                        <button
-                                          key={val}
-                                          type="button"
-                                          onClick={() => {
-                                            setColumnFilters((prev) => ({ ...prev, [colIdx]: val }));
-                                            setPreviewPage(1);
-                                            setOpenFilterColIdx(null);
-                                          }}
-                                          className={`w-full text-left px-2 py-1 text-[11px] truncate hover:bg-[#ecfdf5] cursor-pointer ${
-                                            colFilterVal === val
-                                              ? 'bg-[#dcfce7] font-semibold text-[#15803d]'
-                                              : 'text-[#334155]'
-                                          }`}
-                                          title={val}
-                                        >
-                                          {val}
-                                        </button>
-                                      ))}
-                                    </div>
-                                  )}
+                                  <div className="flex items-center justify-between gap-1 mb-1 text-[10.5px]">
+                                    <button
+                                      type="button"
+                                      disabled={filteredUniqueList.length === 0}
+                                      onClick={() => {
+                                        const visibleVals = filteredUniqueList.map((it) => it.value);
+                                        const allSel =
+                                          visibleVals.length > 0 &&
+                                          visibleSelectedCount === visibleVals.length;
+                                        setColumnFilters((prev) => {
+                                          const next = { ...prev };
+                                          if (allSel) {
+                                            const visSet = new Set(
+                                              visibleVals.map((s) => s.toLowerCase())
+                                            );
+                                            const remain = selectedValuesArr.filter(
+                                              (s) => !visSet.has(s.toLowerCase())
+                                            );
+                                            if (remain.length > 0) next[colIdx] = remain;
+                                            else delete next[colIdx];
+                                          } else {
+                                            const merged = new Map<string, string>();
+                                            for (const s of selectedValuesArr) {
+                                              merged.set(s.toLowerCase(), s);
+                                            }
+                                            for (const s of visibleVals) {
+                                              merged.set(s.toLowerCase(), s);
+                                            }
+                                            next[colIdx] = Array.from(merged.values());
+                                          }
+                                          return next;
+                                        });
+                                        setPreviewPage(1);
+                                      }}
+                                      className="font-semibold text-[#15803d] hover:underline disabled:opacity-40 cursor-pointer"
+                                    >
+                                      {filteredUniqueList.length > 0 &&
+                                      visibleSelectedCount === filteredUniqueList.length
+                                        ? 'Unselect visible'
+                                        : `Select all (${filteredUniqueList.length})`}
+                                    </button>
+                                    {isLoadingUnique && (
+                                      <span className="inline-flex items-center gap-1 text-[#64748b]">
+                                        <Loader2 className="h-2.5 w-2.5 animate-spin text-[#15803d]" />
+                                        Loading all…
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="max-h-48 overflow-y-auto border border-[#e2e8f0] rounded divide-y divide-[#f1f5f9] mb-1.5">
+                                    {filteredUniqueList.length === 0 ? (
+                                      <div className="px-2 py-3 text-center text-[11px] text-[#94a3b8]">
+                                        {isLoadingUnique
+                                          ? 'Scanning unique values…'
+                                          : 'No matching values'}
+                                      </div>
+                                    ) : (
+                                      filteredUniqueList.slice(0, 400).map((item) => {
+                                        const isChecked = selectedLowerSet.has(
+                                          item.value.trim().toLowerCase()
+                                        );
+                                        return (
+                                          <label
+                                            key={item.value}
+                                            className={`flex items-center justify-between gap-2 px-2 py-1 text-[11px] cursor-pointer hover:bg-[#ecfdf5] ${
+                                              isChecked
+                                                ? 'bg-[#dcfce7]/70 font-semibold text-[#14532d]'
+                                                : 'text-[#334155]'
+                                            }`}
+                                          >
+                                            <span className="flex items-center gap-1.5 min-w-0">
+                                              <input
+                                                type="checkbox"
+                                                checked={isChecked}
+                                                onChange={() => {
+                                                  setColumnFilters((prev) => {
+                                                    const cur = Array.isArray(prev[colIdx])
+                                                      ? (prev[colIdx] as string[])
+                                                      : [];
+                                                    const lower = item.value.trim().toLowerCase();
+                                                    const exists = cur.some(
+                                                      (s) => s.trim().toLowerCase() === lower
+                                                    );
+                                                    const updated = exists
+                                                      ? cur.filter(
+                                                          (s) => s.trim().toLowerCase() !== lower
+                                                        )
+                                                      : [...cur, item.value];
+                                                    const next = { ...prev };
+                                                    if (updated.length > 0) next[colIdx] = updated;
+                                                    else delete next[colIdx];
+                                                    return next;
+                                                  });
+                                                  setPreviewPage(1);
+                                                }}
+                                                className="h-3 w-3 accent-[#15803d] shrink-0 cursor-pointer"
+                                              />
+                                              <span className="truncate" title={item.value}>
+                                                {item.value}
+                                              </span>
+                                            </span>
+                                            <span className="font-mono text-[10px] tabular-nums text-[#64748b] shrink-0">
+                                              {item.count.toLocaleString()}
+                                            </span>
+                                          </label>
+                                        );
+                                      })
+                                    )}
+                                  </div>
                                   <div className="flex items-center justify-between gap-1.5">
                                     <button
                                       type="button"
@@ -3266,7 +3420,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                         });
                                         setFilterPopoverSearch('');
                                         setPreviewPage(1);
-                                        setOpenFilterColIdx(null);
                                       }}
                                       className="rounded border border-[#cbd5e1] px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:bg-[#f1f5f9] disabled:opacity-40 cursor-pointer"
                                     >
@@ -3293,31 +3446,39 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             Column Filter
                           </th>
                           {activePreviewData.headers.map((h, colIdx) => {
-                            const val = columnFilters[colIdx] ?? '';
+                            const rawVal = columnFilters[colIdx];
+                            const selectedArr = Array.isArray(rawVal) ? rawVal : [];
+                            const strVal = typeof rawVal === 'string' ? rawVal : '';
                             return (
                               <th
                                 key={`filter-${colIdx}`}
                                 className="border-r border-[#e2e8f0] px-1.5 py-1 font-normal"
                               >
-                                <div className="relative">
-                                  <input
-                                    type="text"
-                                    value={val}
-                                    onChange={(e) => {
-                                      const v = e.target.value;
-                                      setColumnFilters((prev) => {
-                                        const next = { ...prev };
-                                        if (v) next[colIdx] = v;
-                                        else delete next[colIdx];
-                                        return next;
-                                      });
-                                      setPreviewPage(1);
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenFilterColIdx(colIdx);
+                                      setFilterPopoverSearch('');
+                                      onRequestColUniqueValues?.(colIdx);
                                     }}
-                                    placeholder={`Filter ${h}…`}
-                                    aria-label={`Inline filter for ${h}`}
-                                    className="w-full min-w-[90px] rounded border border-[#cbd5e1] bg-white px-1.5 pr-5 py-0.5 text-[11px] text-[#0f172a] placeholder-[#94a3b8] focus:border-[#15803d] focus:outline-none"
-                                  />
-                                  {val && (
+                                    title={`Choose unique values for ${h}`}
+                                    className={`inline-flex items-center justify-between gap-1 w-full min-w-[96px] rounded border px-1.5 py-0.5 text-[11px] cursor-pointer ${
+                                      selectedArr.length > 0 || strVal
+                                        ? 'border-[#15803d] bg-[#ecfdf5] text-[#14532d] font-semibold'
+                                        : 'border-[#cbd5e1] bg-white text-[#64748b] hover:border-[#15803d]'
+                                    }`}
+                                  >
+                                    <span className="truncate">
+                                      {selectedArr.length > 0
+                                        ? selectedArr.length === 1
+                                          ? selectedArr[0]
+                                          : `${selectedArr.length} selected`
+                                        : strVal || 'All values…'}
+                                    </span>
+                                    <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                                  </button>
+                                  {(selectedArr.length > 0 || strVal) && (
                                     <button
                                       type="button"
                                       aria-label={`Clear ${h} filter`}
@@ -3329,7 +3490,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                         });
                                         setPreviewPage(1);
                                       }}
-                                      className="absolute right-1 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#0f172a] cursor-pointer"
+                                      className="rounded p-0.5 text-[#94a3b8] hover:text-[#0f172a] hover:bg-[#e2e8f0] cursor-pointer shrink-0"
                                     >
                                       <X className="h-3 w-3" />
                                     </button>
