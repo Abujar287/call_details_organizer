@@ -381,8 +381,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setFileRowCounts({});
     setCountingIds({});
     setFileProcessMap({});
+    setCombinedSheets([]);
+    setProcessedFileCount(0);
+    setSelectedSheetKey('');
     setCombineDiagnostics(null);
     setShowSkippedDetails(false);
+    setSearchQuery('');
+    setColumnFilters({});
+    setOpenFilterColIdx(null);
+    setPage(1);
     countingActiveRef.current.clear();
 
     if (isFolder) {
@@ -472,9 +479,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setColumnSearch('');
       setPage(1);
       setSubTab('combine');
-      const totalCombinedRows = sheets.reduce((sum, s) => sum + s.rows.length, 0);
+      const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name)) ?? sheets[0].name;
+      const targetSheet = sheets.find((s) => s.name === targetName) ?? sheets[0];
       onShowToast?.(
-        `Successfully combined ${totalCombinedRows.toLocaleString()} row(s) from ${inRangeFiles.length} file(s) across ${sheets.length} sheet(s).`
+        `Processed ${inRangeFiles.length} file(s) across ${sheets.length} separate tab(s) · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
@@ -1024,33 +1032,67 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           ) : inRangeFiles.length > 0 ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               {combineDiagnostics && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#f0fdf4] border-b border-[#bbf7d0] text-xs">
-                  <div className="flex items-center gap-2 text-[#15803d] font-semibold">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[#16a34a]" />
-                    <span>
-                      Pipeline Complete: {combineDiagnostics.filesProcessed} of {combineDiagnostics.totalFiles} File(s) Processed
-                    </span>
-                    <span className="text-[#94a3b8]">|</span>
-                    <span className="font-mono tabular-nums text-[#0f172a]">
-                      {combineDiagnostics.totalRowsCombined.toLocaleString()} combined data rows
-                    </span>
-                    {combineDiagnostics.matchedFileDates.length > 0 && (
-                      <>
-                        <span className="text-[#94a3b8]">|</span>
-                        <span className="font-mono tabular-nums text-[#334155]">
-                          {combineDiagnostics.matchedFileDates[0].dateLabel} –{' '}
-                          {combineDiagnostics.matchedFileDates[combineDiagnostics.matchedFileDates.length - 1].dateLabel}
+                <div className="bg-[#f0fdf4] border-b border-[#bbf7d0] text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+                    <div className="flex flex-wrap items-center gap-2 text-[#15803d] font-semibold">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-[#16a34a]" />
+                      <span>
+                        Pipeline Complete: {combineDiagnostics.filesProcessed} of {combineDiagnostics.totalFiles} File(s) Processed
+                      </span>
+                      <span className="text-[#94a3b8]">|</span>
+                      <span className="font-mono tabular-nums text-[#0f172a]">
+                        {combineDiagnostics.targetSheetName}: {combineDiagnostics.targetSheetRowCount.toLocaleString()} rows
+                      </span>
+                      <span className="text-[#94a3b8]">|</span>
+                      <span className="font-mono tabular-nums text-[#334155]">
+                        {combineDiagnostics.sheetStats.length} tab{combineDiagnostics.sheetStats.length === 1 ? '' : 's'}
+                      </span>
+                      {combineDiagnostics.matchedFileDates.length > 0 && (
+                        <>
+                          <span className="text-[#94a3b8]">|</span>
+                          <span className="font-mono tabular-nums text-[#334155]">
+                            {combineDiagnostics.matchedFileDates[0].dateLabel} –{' '}
+                            {combineDiagnostics.matchedFileDates[combineDiagnostics.matchedFileDates.length - 1].dateLabel}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {combineDiagnostics.fileStats.some((s) => s.status === 'warning' || s.status === 'error') && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#b45309] bg-[#fef3c7] px-2 py-0.5 rounded border border-[#fde68a]">
+                        <AlertCircle className="h-3 w-3 shrink-0" />
+                        <span>
+                          {combineDiagnostics.fileStats.filter((s) => s.status !== 'ok').length} file(s) had warnings
                         </span>
-                      </>
+                      </span>
                     )}
                   </div>
-                  {combineDiagnostics.fileStats.some((s) => s.status === 'warning' || s.status === 'error') && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#b45309] bg-[#fef3c7] px-2 py-0.5 rounded border border-[#fde68a]">
-                      <AlertCircle className="h-3 w-3 shrink-0" />
-                      <span>
-                        {combineDiagnostics.fileStats.filter((s) => s.status !== 'ok').length} file(s) had warnings
-                      </span>
-                    </span>
+                  {combineDiagnostics.sheetStats.length > 0 && (
+                    <div className="px-4 py-2 border-t border-[#bbf7d0]/70 bg-white/80 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-[#475569]">Per-Tab Audit:</span>
+                      {combineDiagnostics.sheetStats.map((st) => {
+                        const mismatch = st.combinedRowCount !== st.parsedRowCount;
+                        return (
+                          <span
+                            key={st.normalizedKey}
+                            title={`Raw: ${st.rawRowCount.toLocaleString()} · Skipped Empty: ${st.skippedEmptyRows.toLocaleString()} · Parsed: ${st.parsedRowCount.toLocaleString()} · UI Rows: ${st.combinedRowCount.toLocaleString()}`}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border font-mono tabular-nums ${
+                              mismatch
+                                ? 'bg-[#fef2f2] border-[#fecaca] text-[#b91c1c]'
+                                : st.isTargetStatusSheet
+                                  ? 'bg-[#ecfdf5] border-[#86efac] text-[#15803d]'
+                                  : 'bg-[#f8fafc] border-[#cbd5e1] text-[#334155]'
+                            }`}
+                          >
+                            <span className="font-sans font-semibold">{st.sheetName}</span>
+                            <span>{st.combinedRowCount.toLocaleString()}</span>
+                            <span className="text-[10px] opacity-75">
+                              (raw {st.rawRowCount.toLocaleString()}
+                              {st.skippedEmptyRows > 0 ? `, -${st.skippedEmptyRows.toLocaleString()} blank` : ''})
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}
@@ -1222,19 +1264,28 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                     );
                   })}
                 </div>
-                {activeSheet.sourceFiles.length > 0 && (
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-[#475569] whitespace-nowrap">
                   <span
-                    className="text-[11px] font-mono tabular-nums text-[#475569] whitespace-nowrap"
-                    title={activeSheet.sourceFiles
-                      .map((sf) => `${sf.fileName} (${sf.dateLabel} · ${sf.rowsParsed} rows)`)
-                      .join('\n')}
+                    title={`Raw rows: ${activeSheet.rawRowCount.toLocaleString()} · Skipped blank: ${activeSheet.skippedEmptyRows.toLocaleString()} · Parsed: ${activeSheet.parsedRowCount.toLocaleString()} · UI Rows: ${activeSheet.rows.length.toLocaleString()}`}
                   >
-                    Matched Dates: {activeSheet.sourceFiles[0].dateLabel} –{' '}
-                    {activeSheet.sourceFiles[activeSheet.sourceFiles.length - 1].dateLabel} (
-                    {activeSheet.sourceFiles.length} file
-                    {activeSheet.sourceFiles.length === 1 ? '' : 's'})
+                    {activeSheet.name}: {activeSheet.rows.length.toLocaleString()} rows
+                    {activeSheet.skippedEmptyRows > 0
+                      ? ` (raw ${activeSheet.rawRowCount.toLocaleString()}, -${activeSheet.skippedEmptyRows.toLocaleString()} blank)`
+                      : ''}
                   </span>
-                )}
+                  {activeSheet.sourceFiles.length > 0 && (
+                    <span
+                      title={activeSheet.sourceFiles
+                        .map((sf) => `${sf.fileName} (${sf.dateLabel} · ${sf.rowsParsed} rows)`)
+                        .join('\n')}
+                    >
+                      Matched Dates: {activeSheet.sourceFiles[0].dateLabel} –{' '}
+                      {activeSheet.sourceFiles[activeSheet.sourceFiles.length - 1].dateLabel} (
+                      {activeSheet.sourceFiles.length} file
+                      {activeSheet.sourceFiles.length === 1 ? '' : 's'})
+                    </span>
+                  )}
+                </div>
               </div>
 
               {/* Action Toolbar for Active Single Sheet */}

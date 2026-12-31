@@ -68,11 +68,25 @@ export interface TsDiscoverySummary {
   effectiveEndDate: string | null;
 }
 
+export interface TsSheetDiagnostic {
+  sheetName: string;
+  normalizedKey: string;
+  rawRowCount: number;
+  skippedEmptyRows: number;
+  parsedRowCount: number;
+  combinedRowCount: number;
+  sourceFileCount: number;
+  isTargetStatusSheet: boolean;
+}
+
 export interface CombinedSheetData {
   name: string;
   normalizedKey: string;
   headers: string[];
   rows: string[][];
+  rawRowCount: number;
+  skippedEmptyRows: number;
+  parsedRowCount: number;
   sourceFileCount: number;
   sourceFileNames: string[];
   sourceFiles: TsMatchedFileMetadata[];
@@ -534,14 +548,36 @@ interface ZipCentralEntry {
   localHeaderOffset: number;
 }
 
+const NON_DETAILS_SHEET_KEYWORDS = [
+  'order',
+  'summary',
+  'pivot',
+  'report',
+  'stats',
+  'dashboard',
+  'mapping',
+  'total',
+  'count',
+];
+
+function isNonDetailsSheetKey(normKey: string): boolean {
+  return NON_DETAILS_SHEET_KEYWORDS.some((kw) => normKey.includes(kw));
+}
+
 export function getTargetCustomerStatusPriority(sheetName: string): number {
   const k = normalizeHeaderKey(sheetName);
+  if (!k || isNonDetailsSheetKey(k)) return 0;
   if (k === 'customerstatuswisedetails') return 5;
   if (k === 'customerstatusdetails') return 4;
-  if (k === 'calldetails' || k === 'telesalescalldetails' || k === 'telesales') return 3;
-  if (k.includes('customerstatuswisedetails') || k.includes('customerstatusdetails')) return 2;
-  if (k.includes('calldetails') || k.includes('customerstatus')) return 1;
+  if (k.includes('customerstatuswisedetails')) return 3;
+  if (k.includes('customerstatusdetails')) return 2;
+  if (k === 'telesalescalldetails' || k === 'calldetails') return 1;
   return 0;
+}
+
+export function isCustomerStatusOrderSheet(sheetName: string): boolean {
+  const k = normalizeHeaderKey(sheetName);
+  return k === 'customerstatuswiseorder' || (k.includes('customerstatus') && k.includes('order'));
 }
 
 export function pickTargetStatusSheetName(sheetNames: string[]): string | null {
@@ -561,25 +597,48 @@ export function canonicalizeTsSheetName(
   rawName: string,
   totalSheetsInFile: number
 ): { canonicalName: string; canonicalKey: string } {
-  const norm = normalizeHeaderKey(rawName);
-  const prio = getTargetCustomerStatusPriority(rawName);
-  if (
-    prio > 0 ||
-    totalSheetsInFile === 1 ||
-    norm === 'sheet1' ||
-    norm === 'data' ||
-    norm === 'calldetails' ||
-    norm === 'telesales' ||
-    norm === 'export'
-  ) {
+  const trimmed = rawName.trim() || 'Sheet1';
+  const norm = normalizeHeaderKey(trimmed);
+
+  // Always preserve Customer Status Wise Order as its own dedicated tab.
+  if (norm === 'customerstatuswiseorder') {
+    return {
+      canonicalName: 'Customer Status Wise Order',
+      canonicalKey: 'customerstatuswiseorder',
+    };
+  }
+
+  // Exact/casing/spacing variants of Customer Status Wise Details unify to canonical label.
+  if (norm === 'customerstatuswisedetails') {
     return {
       canonicalName: 'Customer Status Wise Details',
       canonicalKey: 'customerstatuswisedetails',
     };
   }
+
+  // For single-sheet files (e.g., daily CSV/XLSX), map generic/details sheets to Details,
+  // while keeping explicit Order/Summary/Report names distinct.
+  if (totalSheetsInFile === 1 && !isNonDetailsSheetKey(norm)) {
+    const prio = getTargetCustomerStatusPriority(trimmed);
+    if (
+      prio > 0 ||
+      norm === 'sheet1' ||
+      norm === 'data' ||
+      norm === 'telesales' ||
+      norm === 'export'
+    ) {
+      return {
+        canonicalName: 'Customer Status Wise Details',
+        canonicalKey: 'customerstatuswisedetails',
+      };
+    }
+  }
+
+  // For multi-sheet workbooks, NEVER merge unrelated sheets (Order, Summary, Sheet1, Data, etc.)
+  // into Customer Status Wise Details. Keep every tab distinct under its own name and key.
   return {
-    canonicalName: rawName.trim() || 'Sheet1',
-    canonicalKey: norm || rawName.toLowerCase().trim(),
+    canonicalName: trimmed,
+    canonicalKey: norm || trimmed.toLowerCase(),
   };
 }
 
@@ -640,7 +699,7 @@ function resolveTargetWorksheetZipPath(
   relsXml: string | null,
   sheetEntryNames: string[]
 ): string | null {
-  const sheetMatches = Array.from(workbookXml.matchAll(/<sheet\b([^>]*)\/>/gi));
+  const sheetMatches = Array.from(workbookXml.matchAll(/<sheet\b([^>]*?)(?:\/>|>)/gi));
   if (sheetMatches.length === 0) return null;
 
   const sheets: { name: string; rId: string }[] = [];
@@ -649,7 +708,13 @@ function resolveTargetWorksheetZipPath(
     const nameMatch = attrs.match(/\bname="([^"]+)"/i);
     const ridMatch = attrs.match(/\br:id="([^"]+)"/i) ?? attrs.match(/\bid="([^"]+)"/i);
     if (nameMatch) {
-      sheets.push({ name: nameMatch[1], rId: ridMatch?.[1] ?? '' });
+      const decodedName = nameMatch[1]
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'");
+      sheets.push({ name: decodedName, rId: ridMatch?.[1] ?? '' });
     }
   }
   if (sheets.length === 0) return null;
@@ -1397,8 +1462,16 @@ export interface TsFileStat {
   fileName: string;
   parsedDate: string | null;
   dateLabel: string | null;
-  rowsParsed: number;
+  rowsParsed: number; // Strictly Customer Status Wise Details row count
+  targetSheetName: string | null;
+  allSheetsTotalRows: number;
   sheetsFound: string[];
+  perSheetCounts: Array<{
+    sheetName: string;
+    rawRows: number;
+    parsedRows: number;
+    skippedEmptyRows: number;
+  }>;
   status: 'ok' | 'warning' | 'error';
   message?: string;
 }
@@ -1407,8 +1480,12 @@ export interface TsCombineDiagnostics {
   totalFiles: number;
   filesProcessed: number;
   skippedInvalidFiles: number;
-  totalRowsParsed: number;
-  totalRowsCombined: number;
+  targetSheetName: string;
+  targetSheetRowCount: number;
+  totalRowsParsed: number; // Sum of target sheet rows across files (source-locked)
+  totalRowsCombined: number; // Strictly target sheet UI-bound row count (never cross-sheet summed)
+  allTabsRowSum: number; // Cross-tab total kept separately for audit diagnostics only
+  sheetStats: TsSheetDiagnostic[];
   matchedFileDates: TsMatchedFileMetadata[];
   fileStats: TsFileStat[];
 }
@@ -1431,8 +1508,12 @@ export async function processAndCombineTsWorkbooks(
         totalFiles: 0,
         filesProcessed: 0,
         skippedInvalidFiles: 0,
+        targetSheetName: 'Customer Status Wise Details',
+        targetSheetRowCount: 0,
         totalRowsParsed: 0,
         totalRowsCombined: 0,
+        allTabsRowSum: 0,
+        sheetStats: [],
         matchedFileDates: [],
         fileStats: [],
       },
@@ -1451,7 +1532,10 @@ export async function processAndCombineTsWorkbooks(
         parsedDate: null,
         dateLabel: null,
         rowsParsed: 0,
+        targetSheetName: null,
+        allSheetsTotalRows: 0,
         sheetsFound: [],
+        perSheetCounts: [],
         status: 'warning',
         message: 'Skipped: filename does not match telesales_call_details_<DD-MMM-YYYY>.<ext>',
       });
@@ -1474,8 +1558,12 @@ export async function processAndCombineTsWorkbooks(
         totalFiles: files.length,
         filesProcessed: 0,
         skippedInvalidFiles: rejectedStats.length,
+        targetSheetName: 'Customer Status Wise Details',
+        targetSheetRowCount: 0,
         totalRowsParsed: 0,
         totalRowsCombined: 0,
+        allTabsRowSum: 0,
+        sheetStats: [],
         matchedFileDates: [],
         fileStats: rejectedStats,
       },
@@ -1507,6 +1595,9 @@ export async function processAndCombineTsWorkbooks(
     headers: string[];
     headerIndexMap: Map<string, number>;
     rows: string[][];
+    rawRowCount: number;
+    skippedEmptyRows: number;
+    parsedRowCount: number;
     sourceFileNames: Set<string>;
     sourceFileMetaMap: Map<string, TsMatchedFileMetadata>;
     sampleValues: string[][];
@@ -1517,7 +1608,7 @@ export async function processAndCombineTsWorkbooks(
   const fileRowCounts: Record<string, number> = {};
   const fileStats: TsFileStat[] = [...rejectedStats];
   const matchedFileDates: TsMatchedFileMetadata[] = [];
-  let totalRowsLoaded = 0;
+  let totalTargetRowsLoaded = 0;
 
   for (let fi = 0; fi < eligibleFiles.length; fi++) {
     const { item, parsed: parsedFileDate } = eligibleFiles[fi];
@@ -1528,12 +1619,20 @@ export async function processAndCombineTsWorkbooks(
       totalFiles: eligibleFiles.length,
       fileName: item.fileName,
       percent: Math.round((fi / eligibleFiles.length) * 90),
-      rowsLoaded: totalRowsLoaded,
+      rowsLoaded: totalTargetRowsLoaded,
     });
 
     await new Promise((r) => setTimeout(r, 0));
 
-    const sheetsToAdd: { sheetName: string; grid: string[][] }[] = [];
+    interface ParsedSheetEntry {
+      sheetName: string;
+      sheetKey: string;
+      rawRows: number;
+      skippedEmptyRows: number;
+      grid: string[][];
+    }
+
+    const sheetsToAdd: ParsedSheetEntry[] = [];
     let fileError: string | null = null;
 
     try {
@@ -1541,14 +1640,27 @@ export async function processAndCombineTsWorkbooks(
         const text = await item.file.text();
         const parsed = Papa.parse<string[]>(text, {
           header: false,
-          skipEmptyLines: true,
+          skipEmptyLines: false,
           dynamicTyping: false,
         });
-        const grid = (parsed.data ?? []).filter(
-          (r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== '')
-        );
-        // Daily Call Details CSV files belong in the primary Customer Status Wise Details sheet
-        sheetsToAdd.push({ sheetName: 'Customer Status Wise Details', grid });
+        const allRows = parsed.data ?? [];
+        const rawDataRows = Math.max(0, allRows.length - 1);
+        const grid: string[][] = [];
+        for (let r = 0; r < allRows.length; r++) {
+          const row = allRows[r];
+          if (Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== '')) {
+            grid.push(row);
+          }
+        }
+        const parsedDataRows = Math.max(0, grid.length - 1);
+        const skippedEmpty = Math.max(0, rawDataRows - parsedDataRows);
+        sheetsToAdd.push({
+          sheetName: 'Customer Status Wise Details',
+          sheetKey: 'customerstatuswisedetails',
+          rawRows: rawDataRows,
+          skippedEmptyRows: skippedEmpty,
+          grid,
+        });
       } else if (XLSX) {
         const buf = await item.file.arrayBuffer();
         const wb = XLSX.read(buf, {
@@ -1559,10 +1671,16 @@ export async function processAndCombineTsWorkbooks(
           cellStyles: false,
         });
         const totalSheets = wb.SheetNames.length;
+        const seenKeysInFile = new Set<string>();
         for (let si = 0; si < totalSheets; si++) {
           const rawSheetName = wb.SheetNames[si];
           const ws = wb.Sheets[rawSheetName];
-          if (!ws || !ws['!ref']) continue;
+          if (!ws || !ws['!ref']) {
+            console.warn(
+              `[TS Call Details] Skipping empty/no-ref sheet "${rawSheetName}" in ${item.fileName}`
+            );
+            continue;
+          }
           const rng = XLSX.utils.decode_range(ws['!ref']);
           const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
           if (colCount === 0 || rng.e.r < rng.s.r) continue;
@@ -1592,7 +1710,9 @@ export async function processAndCombineTsWorkbooks(
           const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
           const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
 
+          const rawDataRows = Math.max(0, rng.e.r - startR);
           const grid: string[][] = [headerRowArr];
+          let skippedEmpty = 0;
           for (let r = startR + 1; r <= rng.e.r; r++) {
             const outRow = new Array<string>(colCount);
             let hasVal = false;
@@ -1618,30 +1738,56 @@ export async function processAndCombineTsWorkbooks(
               if (strVal.trim() !== '') hasVal = true;
               outRow[c] = strVal;
             }
-            if (hasVal) grid.push(outRow);
+            if (hasVal) {
+              grid.push(outRow);
+            } else {
+              skippedEmpty++;
+            }
           }
 
-          const { canonicalName } = canonicalizeTsSheetName(rawSheetName, totalSheets);
-          sheetsToAdd.push({ sheetName: canonicalName, grid });
+          let { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
+          // Prevent two distinct sheets inside the same workbook from ever colliding & doubling rows
+          if (seenKeysInFile.has(canonicalKey)) {
+            canonicalKey = `${canonicalKey}_${si + 1}`;
+            canonicalName = `${canonicalName} (${si + 1})`;
+          }
+          seenKeysInFile.add(canonicalKey);
+
+          sheetsToAdd.push({
+            sheetName: canonicalName,
+            sheetKey: canonicalKey,
+            rawRows: rawDataRows,
+            skippedEmptyRows: skippedEmpty,
+            grid,
+          });
           const sheetPct = 20 + Math.round(((si + 1) / Math.max(1, totalSheets)) * 65);
           onFileProgress?.(item.id, { percent: sheetPct, status: 'processing' });
         }
       }
     } catch (err) {
       fileError = err instanceof Error ? err.message : String(err);
-      console.error(`[TS Call Details Combined] Error reading file ${item.fileName}:`, err);
+      console.error(`[TS Call Details] Error reading file ${item.fileName}:`, err);
     }
 
-    let thisFileRows = 0;
-    for (const { sheetName, grid } of sheetsToAdd) {
-      if (grid.length <= 1) continue;
+    const perSheetCounts: TsFileStat['perSheetCounts'] = [];
+    let allSheetsTotalRows = 0;
+
+    for (const { sheetName, sheetKey, rawRows, skippedEmptyRows, grid } of sheetsToAdd) {
+      if (grid.length <= 1) {
+        perSheetCounts.push({
+          sheetName,
+          rawRows,
+          parsedRows: 0,
+          skippedEmptyRows,
+        });
+        continue;
+      }
       const rawHeaders = (grid[0] ?? []).map(
         (h, idx) => String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`
       );
       if (rawHeaders.length === 0) continue;
 
-      const normSheetKey = normalizeHeaderKey(sheetName) || sheetName.toLowerCase().trim();
-      let acc = sheetMap.get(normSheetKey);
+      let acc = sheetMap.get(sheetKey);
       if (!acc) {
         const headerIndexMap = new Map<string, number>();
         rawHeaders.forEach((h, idx) => {
@@ -1650,16 +1796,19 @@ export async function processAndCombineTsWorkbooks(
         });
         acc = {
           name: sheetName.trim(),
-          normalizedKey: normSheetKey,
+          normalizedKey: sheetKey,
           headers: [...rawHeaders],
           headerIndexMap,
           rows: [],
+          rawRowCount: 0,
+          skippedEmptyRows: 0,
+          parsedRowCount: 0,
           sourceFileNames: new Set<string>(),
           sourceFileMetaMap: new Map<string, TsMatchedFileMetadata>(),
           sampleValues: rawHeaders.map(() => []),
         };
-        sheetMap.set(normSheetKey, acc);
-        sheetOrder.push(normSheetKey);
+        sheetMap.set(sheetKey, acc);
+        sheetOrder.push(sheetKey);
       }
 
       const colMapping = new Array<number>(rawHeaders.length);
@@ -1682,6 +1831,8 @@ export async function processAndCombineTsWorkbooks(
         colMapping.every((targetIdx, srcIdx) => targetIdx === srcIdx);
 
       acc.sourceFileNames.add(item.fileName);
+      acc.rawRowCount += rawRows;
+      acc.skippedEmptyRows += skippedEmptyRows;
       let sheetRowsFromFile = 0;
 
       for (let r = 1; r < grid.length; r++) {
@@ -1712,11 +1863,20 @@ export async function processAndCombineTsWorkbooks(
         }
         if (hasAnyValue) {
           acc.rows.push(outRow);
-          totalRowsLoaded++;
-          thisFileRows++;
+          acc.parsedRowCount++;
           sheetRowsFromFile++;
+          allSheetsTotalRows++;
+        } else {
+          acc.skippedEmptyRows++;
         }
       }
+
+      perSheetCounts.push({
+        sheetName,
+        rawRows,
+        parsedRows: sheetRowsFromFile,
+        skippedEmptyRows,
+      });
 
       const prevMeta = acc.sourceFileMetaMap.get(item.id);
       acc.sourceFileMetaMap.set(item.id, {
@@ -1727,16 +1887,38 @@ export async function processAndCombineTsWorkbooks(
       });
     }
 
-    fileRowCounts[item.id] = thisFileRows;
-    const statStatus = fileError ? 'error' : thisFileRows === 0 ? 'warning' : 'ok';
-    const statMsg = fileError ?? (thisFileRows === 0 ? '0 data rows extracted' : undefined);
+    // Source-lock this file's Row Count strictly to Customer Status Wise Details (never sum other tabs!)
+    const targetNameInFile = pickTargetStatusSheetName(perSheetCounts.map((p) => p.sheetName));
+    const targetEntry = targetNameInFile
+      ? perSheetCounts.find((p) => p.sheetName === targetNameInFile) ?? null
+      : null;
+    const thisFileTargetRows = targetEntry ? targetEntry.parsedRows : 0;
+    totalTargetRowsLoaded += thisFileTargetRows;
+    fileRowCounts[item.id] = thisFileTargetRows;
+
+    const statStatus = fileError
+      ? 'error'
+      : allSheetsTotalRows === 0 || !targetEntry
+        ? 'warning'
+        : 'ok';
+    const statMsg = fileError
+      ? fileError
+      : !targetEntry
+        ? 'Sheet "Customer Status Wise Details" not found in this file'
+        : thisFileTargetRows === 0
+          ? '0 data rows in Customer Status Wise Details'
+          : undefined;
+
     fileStats.push({
       id: item.id,
       fileName: item.fileName,
       parsedDate: parsedFileDate.isoDate,
       dateLabel: parsedFileDate.dateLabel,
-      rowsParsed: thisFileRows,
-      sheetsFound: sheetsToAdd.map((s) => s.sheetName),
+      rowsParsed: thisFileTargetRows,
+      targetSheetName: targetEntry?.sheetName ?? null,
+      allSheetsTotalRows,
+      sheetsFound: perSheetCounts.map((p) => p.sheetName),
+      perSheetCounts,
       status: statStatus,
       message: statMsg,
     });
@@ -1744,19 +1926,24 @@ export async function processAndCombineTsWorkbooks(
       fileName: item.fileName,
       parsedDate: parsedFileDate.isoDate,
       dateLabel: parsedFileDate.dateLabel,
-      rowsParsed: thisFileRows,
+      rowsParsed: thisFileTargetRows,
     });
 
     console.log(
-      `[TS Call Details Combined] File ${fi + 1}/${eligibleFiles.length}: ${item.fileName} ` +
-        `[date=${parsedFileDate.isoDate} (${parsedFileDate.dateLabel})] -> ${thisFileRows} rows parsed ` +
-        `(${sheetsToAdd.map((s) => s.sheetName).join(', ')})`
+      `[TS Call Details] File ${fi + 1}/${eligibleFiles.length}: ${item.fileName} ` +
+        `[date=${parsedFileDate.isoDate}] | target="${targetEntry?.sheetName ?? 'MISSING'}": ${thisFileTargetRows} rows | ` +
+        `sheets: [${perSheetCounts
+          .map(
+            (p) =>
+              `${p.sheetName} (raw=${p.rawRows}, parsed=${p.parsedRows}, skippedEmpty=${p.skippedEmptyRows})`
+          )
+          .join('; ')}]`
     );
 
     onFileProgress?.(item.id, {
       percent: 100,
       status: statStatus === 'error' ? 'error' : 'done',
-      rows: thisFileRows,
+      rows: thisFileTargetRows,
       error: fileError ?? undefined,
     });
 
@@ -1766,11 +1953,28 @@ export async function processAndCombineTsWorkbooks(
       totalFiles: eligibleFiles.length,
       fileName: item.fileName,
       percent: Math.round(((fi + 1) / eligibleFiles.length) * 95),
-      rowsLoaded: totalRowsLoaded,
+      rowsLoaded: totalTargetRowsLoaded,
     });
   }
 
-  const combinedSheets: CombinedSheetData[] = sheetOrder.map((key) => {
+  // Deterministic sheet tab ordering:
+  // 1) Customer Status Wise Details
+  // 2) Customer Status Wise Order
+  // 3) All remaining sheets in discovery order
+  const orderedKeys = [...sheetOrder].sort((a, b) => {
+    const rank = (k: string): number => {
+      if (k === 'customerstatuswisedetails') return 0;
+      if (getTargetCustomerStatusPriority(k) > 0) return 1;
+      if (k === 'customerstatuswiseorder' || isCustomerStatusOrderSheet(k)) return 2;
+      return 3;
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    return sheetOrder.indexOf(a) - sheetOrder.indexOf(b);
+  });
+
+  const combinedSheets: CombinedSheetData[] = orderedKeys.map((key) => {
     const acc = sheetMap.get(key)!;
     const width = acc.headers.length;
     for (let r = 0; r < acc.rows.length; r++) {
@@ -1792,6 +1996,9 @@ export async function processAndCombineTsWorkbooks(
       normalizedKey: acc.normalizedKey,
       headers: acc.headers,
       rows: acc.rows,
+      rawRowCount: acc.rawRowCount,
+      skippedEmptyRows: acc.skippedEmptyRows,
+      parsedRowCount: acc.parsedRowCount,
       sourceFileCount: acc.sourceFileNames.size,
       sourceFileNames: Array.from(acc.sourceFileNames),
       sourceFiles: Array.from(acc.sourceFileMetaMap.values()).sort((a, b) =>
@@ -1802,9 +2009,43 @@ export async function processAndCombineTsWorkbooks(
     };
   });
 
+  const targetSheetName =
+    pickTargetStatusSheetName(combinedSheets.map((s) => s.name)) ??
+    combinedSheets[0]?.name ??
+    'Customer Status Wise Details';
+  const targetSheet = combinedSheets.find((s) => s.name === targetSheetName) ?? null;
+  const targetSheetRowCount = targetSheet ? targetSheet.rows.length : 0;
+
+  const sheetStats: TsSheetDiagnostic[] = combinedSheets.map((s) => {
+    const isTarget = s.name === targetSheetName;
+    if (s.rows.length !== s.parsedRowCount) {
+      console.warn(
+        `[TS Call Details] ROW MISMATCH in "${s.name}": parsed=${s.parsedRowCount}, uiBound=${s.rows.length}`
+      );
+    }
+    console.log(
+      `[TS Call Details] Sheet "${s.name}" (key=${s.normalizedKey}): ` +
+        `raw=${s.rawRowCount}, skippedEmpty=${s.skippedEmptyRows}, parsed=${s.parsedRowCount}, ` +
+        `uiBound=${s.rows.length}, files=${s.sourceFileCount}${isTarget ? ' [TARGET]' : ''}`
+    );
+    return {
+      sheetName: s.name,
+      normalizedKey: s.normalizedKey,
+      rawRowCount: s.rawRowCount,
+      skippedEmptyRows: s.skippedEmptyRows,
+      parsedRowCount: s.parsedRowCount,
+      combinedRowCount: s.rows.length,
+      sourceFileCount: s.sourceFileCount,
+      isTargetStatusSheet: isTarget,
+    };
+  });
+
+  const allTabsRowSum = combinedSheets.reduce((sum, s) => sum + s.rows.length, 0);
+
   console.log(
-    `[TS Call Details Combined] Finished combining ${eligibleFiles.length} file(s) ` +
-      `(${rejectedStats.length} skipped invalid): ${totalRowsLoaded} rows extracted across ${combinedSheets.length} sheet(s).`
+    `[TS Call Details] Finished ${eligibleFiles.length} file(s) (${rejectedStats.length} skipped invalid) -> ` +
+      `${combinedSheets.length} separate tab(s) | "${targetSheetName}": ${targetSheetRowCount} rows ` +
+      `(all-tabs sum: ${allTabsRowSum} rows, NOT merged).`
   );
 
   onProgress?.({
@@ -1813,15 +2054,19 @@ export async function processAndCombineTsWorkbooks(
     totalFiles: eligibleFiles.length,
     fileName: '',
     percent: 100,
-    rowsLoaded: totalRowsLoaded,
+    rowsLoaded: targetSheetRowCount,
   });
 
   const diagnostics: TsCombineDiagnostics = {
     totalFiles: files.length,
     filesProcessed: eligibleFiles.length,
     skippedInvalidFiles: rejectedStats.length,
-    totalRowsParsed: totalRowsLoaded,
-    totalRowsCombined: combinedSheets.reduce((sum, s) => sum + s.rows.length, 0),
+    targetSheetName,
+    targetSheetRowCount,
+    totalRowsParsed: totalTargetRowsLoaded,
+    totalRowsCombined: targetSheetRowCount,
+    allTabsRowSum,
+    sheetStats,
     matchedFileDates: matchedFileDates.sort((a, b) =>
       a.parsedDate.localeCompare(b.parsedDate) || a.fileName.localeCompare(b.fileName)
     ),
