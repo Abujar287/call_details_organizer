@@ -8321,14 +8321,26 @@ function extractTrimmedMsisdnKey(raw: string | undefined): string | null {
   return null;
 }
 
+function isIgnorableStatusWsCode(code: number): boolean {
+  return (
+    code <= 32 ||
+    code === 160 ||
+    code === 0xfeff ||
+    (code >= 0x200b && code <= 0x200d)
+  );
+}
+
 function isStatusAnsweredFast(raw: string): boolean {
   if (!raw) return false;
   let start = 0;
   let end = raw.length;
-  while (start < end && raw.charCodeAt(start) <= 32) start++;
-  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
+  while (start < end && isIgnorableStatusWsCode(raw.charCodeAt(start))) start++;
+  while (end > start && isIgnorableStatusWsCode(raw.charCodeAt(end - 1))) end--;
   if (end <= start) return false;
-  const s = start === 0 && end === raw.length ? raw.toLowerCase() : raw.slice(start, end).toLowerCase();
+  const s =
+    start === 0 && end === raw.length
+      ? raw.toLowerCase()
+      : raw.slice(start, end).toLowerCase();
   return s === 'answered' || s === 'answer' || s === 'ans';
 }
 
@@ -8744,8 +8756,42 @@ function isStatusAnsweredBytes(
   end: number,
   _applyRules: boolean
 ): boolean {
-  while (start < end && bytes[start] <= 32) start++;
-  while (end > start && bytes[end - 1] <= 32) end--;
+  while (start < end) {
+    if (bytes[start] <= 32) {
+      start++;
+    } else if (start + 1 < end && bytes[start] === 0xc2 && bytes[start + 1] === 0xa0) {
+      start += 2;
+    } else if (
+      start + 2 < end &&
+      ((bytes[start] === 0xef && bytes[start + 1] === 0xbb && bytes[start + 2] === 0xbf) ||
+        (bytes[start] === 0xe2 &&
+          bytes[start + 1] === 0x80 &&
+          bytes[start + 2] >= 0x8b &&
+          bytes[start + 2] <= 0x8d))
+    ) {
+      start += 3;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    if (bytes[end - 1] <= 32) {
+      end--;
+    } else if (end - 2 >= start && bytes[end - 2] === 0xc2 && bytes[end - 1] === 0xa0) {
+      end -= 2;
+    } else if (
+      end - 3 >= start &&
+      ((bytes[end - 3] === 0xef && bytes[end - 2] === 0xbb && bytes[end - 1] === 0xbf) ||
+        (bytes[end - 3] === 0xe2 &&
+          bytes[end - 2] === 0x80 &&
+          bytes[end - 1] >= 0x8b &&
+          bytes[end - 1] <= 0x8d))
+    ) {
+      end -= 3;
+    } else {
+      break;
+    }
+  }
   if (start >= end) return false;
   return (
     equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answered') ||
@@ -9103,6 +9149,8 @@ async function accumulateCustomerMappingSingleFile(params: {
     let dateCol = -1;
     let hourCol = -1;
     let statusCol = -1;
+    let callStatusCol = -1;
+    let fallbackStatusCol = -1;
     let talkMapCol = -1;
     let periodCol = -1;
     let wrapCol = -1;
@@ -9147,18 +9195,15 @@ async function accumulateCustomerMappingSingleFile(params: {
         dateCol = i;
       } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
         hourCol = i;
-      } else if (
-        statusCol === -1 &&
-        (k === 'status' ||
-         k === 'callstatus' ||
-         k === 'call_status' ||
-         k === 'call status' ||
-         k === 'leadstatus' ||
-         k === 'statusdetails' ||
-         k === 'customerstatus' ||
-         k === 'customer_status')
-      ) {
+      } else if (statusCol === -1 && k === 'status') {
         statusCol = i;
+      } else if (callStatusCol === -1 && k === 'callstatus') {
+        callStatusCol = i;
+      } else if (
+        fallbackStatusCol === -1 &&
+        (k === 'leadstatus' || k === 'statusdetails' || k === 'customerstatus')
+      ) {
+        fallbackStatusCol = i;
       } else if (talkMapCol === -1 && (k === 'talktimemapping' || k === 'talktimemap')) {
         talkMapCol = i;
       } else if (periodCol === -1 && (k === 'timeperiod' || k === 'period')) {
@@ -9198,6 +9243,12 @@ async function accumulateCustomerMappingSingleFile(params: {
       dtCol = dateCol;
       dateCol = -1;
     }
+    if (statusCol === -1 && callStatusCol >= 0) {
+      statusCol = callStatusCol;
+    }
+    if (statusCol === -1 && fallbackStatusCol >= 0) {
+      statusCol = fallbackStatusCol;
+    }
 
     const fileColToUnified = fileHeaders.map(
       (h) => unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1
@@ -9235,6 +9286,13 @@ async function accumulateCustomerMappingSingleFile(params: {
       if (uDate >= 0) {
         const f = unifiedToFileCol.get(uDate);
         if (f !== undefined && f >= 0) dateCol = f;
+      }
+    }
+    if (statusCol === -1) {
+      const uStatus = unifiedHeaders.findIndex((uh) => normKey(uh) === 'status');
+      if (uStatus >= 0) {
+        const f = unifiedToFileCol.get(uStatus);
+        if (f !== undefined && f >= 0) statusCol = f;
       }
     }
 
@@ -9447,12 +9505,7 @@ async function accumulateCustomerMappingSingleFile(params: {
     let isAns = false;
     if (idxInfo.statusCol >= 0) {
       const rawStatus = rawRow[idxInfo.statusCol] ?? '';
-      if (applyRules) {
-        if (isStatusAnsweredFast(rawStatus)) {
-          buckets.ans[slot]++;
-          isAns = true;
-        }
-      } else if (rawStatus.trim().toLowerCase() === 'answered') {
+      if (isStatusAnsweredFast(rawStatus)) {
         buckets.ans[slot]++;
         isAns = true;
       }

@@ -1809,6 +1809,35 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     return map;
   }, [stagedFiles]);
 
+  const hasAnyRefLoaded =
+    Boolean(effectiveRefs.mainCohort) ||
+    Boolean(effectiveRefs.allCityCold) ||
+    Boolean(effectiveRefs.metabaseDnd) ||
+    Boolean(effectiveRefs.kamTagged) ||
+    Boolean(effectiveRefs.manualExclude);
+  const hasStagedExtra = stagedFiles.some((f) => f.role !== 'main');
+  const hasAnyRefLoading =
+    Boolean(effectiveRefLoading.mainCohort) ||
+    Boolean(effectiveRefLoading.allCityCold) ||
+    Boolean(effectiveRefLoading.metabaseDnd) ||
+    Boolean(effectiveRefLoading.kamTagged) ||
+    Boolean(effectiveRefLoading.manualExclude);
+  const hasAnyRefError =
+    Boolean(effectiveRefErrors.mainCohort) ||
+    Boolean(effectiveRefErrors.allCityCold) ||
+    Boolean(effectiveRefErrors.metabaseDnd) ||
+    Boolean(effectiveRefErrors.kamTagged) ||
+    Boolean(effectiveRefErrors.manualExclude);
+  const hasAnyRefState =
+    hasAnyRefLoaded ||
+    hasStagedExtra ||
+    hasAnyRefLoading ||
+    hasAnyRefError ||
+    Boolean(extraFolderStatus) ||
+    Boolean(extraFolderName);
+  const hasAnySelection = files.length > 0 || stagedFiles.length > 0 || hasAnyRefState;
+  const showSubNav = files.length > 0 || hasAnyExtraPreviewFile || subTab !== 'files';
+
   const renderExtraFileCards = () => (
     <ExtraRequiredFilesSection
       title="Required Data Folder"
@@ -1891,6 +1920,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       />
 
       {/* Edge-to-Edge Sub-Navigation Bar */}
+      {showSubNav && (
       <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 border-b border-[#e2e8f0] bg-white shrink-0">
         <nav aria-label="Combined and Organized File sections" className="flex items-center gap-1 overflow-x-auto">
           <button
@@ -2030,20 +2060,27 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
           </button>
         </nav>
       </div>
+      )}
 
       {/* Main Content Viewport */}
       <div className={`flex-1 w-full min-h-0 ${subTab === 'files' ? 'overflow-auto' : 'overflow-hidden'}`}>
         {subTab === 'files' ? (
-          <div className="w-full px-6 py-4 space-y-4">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isDraggingUpload) setIsDraggingUpload(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setIsDraggingUpload(false);
+            }}
+            onDrop={handleDropUpload}
+            className={`w-full min-h-full px-6 py-4 space-y-4 transition-colors ${
+              isDraggingUpload && !hasAnySelection ? 'bg-[#ecfdf5]/40' : ''
+            }`}
+          >
             {/* Single Horizontal Action Bar — Left: Required Data Folder + Select File | Right: Upload + Combine All Data + Cancel */}
             {(() => {
-              const hasAnyRefLoaded =
-                Boolean(effectiveRefs.mainCohort) ||
-                Boolean(effectiveRefs.allCityCold) ||
-                Boolean(effectiveRefs.metabaseDnd) ||
-                Boolean(effectiveRefs.kamTagged) ||
-                Boolean(effectiveRefs.manualExclude);
-              const hasStagedExtra = stagedFiles.some((f) => f.role !== 'main');
               const isExtraLocked = extraRequiredLocked || hasAnyRefLoaded || hasStagedExtra;
               const hasPendingMainFiles = stagedFiles.some((f) => f.role === 'main');
               const showCombineAllData =
@@ -2153,33 +2190,34 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      disabled={
-                        (stagedFiles.length === 0 && files.length === 0) ||
-                        isCombining ||
-                        isScanningErrors ||
-                        isInspecting ||
-                        isPreCombining ||
-                        isExportingCustomerMapping
-                      }
-                      onClick={() => {
-                        if (stagedFiles.length > 0) {
-                          onClearStagedFiles?.();
-                        } else {
-                          onClearAll();
+                    {(stagedFiles.length > 0 || files.length > 0) && (
+                      <button
+                        type="button"
+                        disabled={
+                          isCombining ||
+                          isScanningErrors ||
+                          isInspecting ||
+                          isPreCombining ||
+                          isExportingCustomerMapping
                         }
-                      }}
-                      title={
-                        stagedFiles.length > 0
-                          ? 'Cancel pending selected files'
-                          : 'Cancel imported files'
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-3 py-1.5 text-xs font-semibold text-[#475569] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                      <span>Cancel</span>
-                    </button>
+                        onClick={() => {
+                          if (stagedFiles.length > 0) {
+                            onClearStagedFiles?.();
+                          } else {
+                            onClearAll();
+                          }
+                        }}
+                        title={
+                          stagedFiles.length > 0
+                            ? 'Cancel pending selected files'
+                            : 'Cancel imported files'
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-3 py-1.5 text-xs font-semibold text-[#475569] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -2239,7 +2277,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             )}
 
             {/* Section 1: Extra Required Files (shared 5-file list & compact Call Details style) */}
-            {renderExtraFileCards()}
+            {hasAnyRefState && renderExtraFileCards()}
 
             {/* Staged / Pending Selection Queue (shared layout, no Remove buttons) */}
             <PendingSelectionSection
@@ -2258,7 +2296,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             />
 
             {/* Section 2: Main File (Call Details) Empty Dropzone */}
-            {files.length === 0 && (
+            {files.length === 0 && hasAnySelection && (
               <section
                 onDragOver={(e) => {
                   e.preventDefault();

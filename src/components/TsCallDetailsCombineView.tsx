@@ -1118,6 +1118,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
+  const hasSelection =
+    rawFiles.length > 0 ||
+    selectedMainCohort !== null ||
+    selectedAllCityCold !== null ||
+    combinedSheets.length > 0 ||
+    isProcessing ||
+    subTab !== 'files';
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[#f6f8fa] overflow-hidden">
       {/* Hidden Folder & File Inputs */}
@@ -1145,6 +1153,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       />
 
       {/* Sub-navigation bar */}
+      {hasSelection && (
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#e2e8f0] bg-white">
         <div className="flex items-center gap-1.5">
           <button
@@ -1200,6 +1209,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           )}
         </div>
       </div>
+      )}
 
       {/* Inline Error Banner */}
       {error && (
@@ -1237,78 +1247,82 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         >
           {/* Unified Single-Row Controls Bar: Files -> Call Details & Required Data Folder -> Start Date -> End Date -> Process */}
           <section className="w-full rounded-xl border border-[#e2e8f0] bg-white px-3.5 py-2.5">
-            <div className="flex flex-nowrap items-center gap-2 min-w-0 overflow-x-auto">
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={() => filesInputRef.current?.click()}
-                title="Select individual files"
-                className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-                <span>Files</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={() => folderInputRef.current?.click()}
-                className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                <span>Call Details &amp; Required Data Folder</span>
-              </button>
-
-              <div className="ml-3 flex items-center gap-1.5 shrink-0">
-                <label
-                  htmlFor="ts-start-date"
-                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
+            <div className="flex flex-nowrap items-center justify-between gap-3 min-w-0 overflow-x-auto">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => filesInputRef.current?.click()}
+                  title="Select individual files"
+                  className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                 >
-                  Start Date
-                </label>
-                <input
-                  id="ts-start-date"
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                />
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Files</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => folderInputRef.current?.click()}
+                  className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                  <span>Call Details &amp; Required Data Folder</span>
+                </button>
               </div>
 
-              <div className="ml-2 flex items-center gap-1.5 shrink-0">
-                <label
-                  htmlFor="ts-end-date"
-                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
-                >
-                  End Date
-                </label>
-                <input
-                  id="ts-end-date"
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                />
-              </div>
+              <div className="flex items-center gap-2.5 shrink-0 ml-auto">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <label
+                    htmlFor="ts-start-date"
+                    className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
+                  >
+                    Start Date
+                  </label>
+                  <input
+                    id="ts-start-date"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                  />
+                </div>
 
-              <button
-                type="button"
-                disabled={isProcessing || !canProcess}
-                onClick={() => void handleProcess()}
-                className="ml-2 h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
-              >
-                {isProcessing ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>Processing…</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-3.5 w-3.5" />
-                    <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
-                  </>
-                )}
-              </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <label
+                    htmlFor="ts-end-date"
+                    className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
+                  >
+                    End Date
+                  </label>
+                  <input
+                    id="ts-end-date"
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isProcessing || !canProcess}
+                  onClick={() => void handleProcess()}
+                  className="h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                >
+                  {isProcessing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Processing…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {/* Progress Bar */}
