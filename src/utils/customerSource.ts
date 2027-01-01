@@ -44,6 +44,7 @@ export interface CustomerSourceRow {
 
 export interface CustomerSourceFileEntry {
   role: CustomerSourceRole;
+  file?: File;
   fileName: string;
   fileSize: number;
   sourceColumnName: string;
@@ -89,6 +90,9 @@ export function detectCustomerSourceRoleFromFileName(
   fileName: string
 ): CustomerSourceRole | null {
   const norm = normalizeWhitespace(fileName).toLowerCase();
+  if (norm.startsWith('telesales_call_details') || norm.startsWith('telesales call details')) {
+    return null;
+  }
   if (
     norm.includes('all city') ||
     norm.includes('allcity') ||
@@ -280,6 +284,7 @@ export async function parseCustomerSourceFile(
   const extracted = extractRawGridRows(grid, roleHint, file.name);
   return {
     role: extracted.role,
+    file,
     fileName: file.name,
     fileSize: file.size,
     sourceColumnName: extracted.sourceColumnName,
@@ -410,9 +415,14 @@ export async function autoMapCustomerSourceFolder(
   }
 
   // Pass 2: if either required file wasn't matched by filename, auto-detect by headers
+  // (skipping daily telesales_call_details files to avoid unnecessary workbook reads)
   if (!allCityCold || !mainCohort) {
     for (const file of unmatched) {
       if (allCityCold && mainCohort) break;
+      const lower = file.name.toLowerCase();
+      if (lower.startsWith('telesales_call_details') || lower.startsWith('telesales call details')) {
+        continue;
+      }
       try {
         const entry = await parseCustomerSourceFile(file);
         if (entry.role === 'allCityCold' && !allCityCold) {
