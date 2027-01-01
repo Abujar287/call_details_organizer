@@ -2670,12 +2670,149 @@ export function pickDefaultCombinedSheet(sheets: CombinedSheetData[]): string {
 
 export function sanitizeTsExportBaseName(name: string): string {
   const cleaned = name
-    .replace(/[\\/:*?"<>|]+/g, '_')
-    .replace(/\s+/g, '_')
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_')
+    .replace(/\s*_\s*/g, '_')
     .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s_]+|[\s_]+$/g, '')
+    .trim();
   return cleaned || 'combined_output';
 }
+
+export const FULL_MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+export interface TsExportDefaultNames {
+  allSheetsExcel: string;
+  activeTabExcel: string;
+  activeTabCsv: string;
+  dateRangeLabel: string;
+}
+
+export function parseExportDateParts(raw?: string | null): { day: number; monthIdx: number; year: number } | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (!s) return null;
+
+  // 1. ISO YYYY-MM-DD
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    const y = Number(iso[1]);
+    const m = Number(iso[2]);
+    const d = Number(iso[3]);
+    if (isValidUtcCalendarDate(y, m, d)) return { day: d, monthIdx: m, year: y };
+  }
+
+  // 2. DD-MMM-YYYY or DD-MMM-YY
+  const dmy = s.match(/^(\d{1,2})[-/]([a-zA-Z]{3,9})[-/](\d{2,4})$/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const mStr = dmy[2].toLowerCase().slice(0, 3);
+    const m = STRICT_MONTH_ABBR_MAP[mStr];
+    let y = Number(dmy[3]);
+    if (y < 100) y += 2000;
+    if (m && isValidUtcCalendarDate(y, m, d)) return { day: d, monthIdx: m, year: y };
+  }
+
+  // 3. Fallback date parse
+  const dt = new Date(s);
+  if (!isNaN(dt.getTime())) {
+    return {
+      day: dt.getDate(),
+      monthIdx: dt.getMonth() + 1,
+      year: dt.getFullYear(),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Computes default file names for TS exports based on active tab and data dates:
+ * - Combined All Sheets Excel: `Combined_TS_Report_<StartDate>_to_<EndDate>` (e.g. `Combined_TS_Report_01-Dec_to_31-Dec`)
+ * - Active Tab (CSV/Excel): `<TabName>_1 December 2026` based on start date
+ */
+export function computeTsExportDefaultNames(
+  activeTabName: string,
+  startDateInput?: string | null,
+  endDateInput?: string | null,
+  matchedDates?: Array<{ fileName: string; parsedDate: string }> | null
+): TsExportDefaultNames {
+  let startParts = parseExportDateParts(startDateInput);
+  if (!startParts && matchedDates && matchedDates.length > 0) {
+    startParts = parseExportDateParts(matchedDates[0].parsedDate);
+  }
+
+  let endParts = parseExportDateParts(endDateInput);
+  if (!endParts && matchedDates && matchedDates.length > 0) {
+    endParts = parseExportDateParts(matchedDates[matchedDates.length - 1].parsedDate);
+  }
+
+  if (!endParts && startParts && matchedDates && matchedDates.length > 1) {
+    endParts = parseExportDateParts(matchedDates[matchedDates.length - 1].parsedDate);
+  }
+
+  const toShort = (p: { day: number; monthIdx: number }): string =>
+    `${pad2(p.day)}-${SHORT_MONTH_LABELS[p.monthIdx - 1]}`;
+
+  const toFullTabDate = (p: { day: number; monthIdx: number; year: number }): string =>
+    `${p.day} ${FULL_MONTH_NAMES[p.monthIdx - 1]} ${p.year}`;
+
+  const cleanTab = activeTabName.trim() || 'Sheet';
+
+  let allSheetsExcel = 'Combined_TS_Report';
+  let dateRangeLabel = '';
+
+  if (startParts && endParts) {
+    const startShort = toShort(startParts);
+    const endShort = toShort(endParts);
+    allSheetsExcel = `Combined_TS_Report_${startShort}_to_${endShort}`;
+    dateRangeLabel = `${startShort}-${startParts.year} to ${endShort}-${endParts.year}`;
+  } else if (startParts) {
+    const startShort = toShort(startParts);
+    allSheetsExcel = `Combined_TS_Report_${startShort}`;
+    dateRangeLabel = `${startShort}-${startParts.year}`;
+  } else if (endParts) {
+    const endShort = toShort(endParts);
+    allSheetsExcel = `Combined_TS_Report_${endShort}`;
+    dateRangeLabel = `${endShort}-${endParts.year}`;
+  }
+
+  let activeTabExcel = cleanTab;
+  let activeTabCsv = cleanTab;
+  if (startParts) {
+    const tabDate = toFullTabDate(startParts);
+    activeTabExcel = `${cleanTab}_${tabDate}`;
+    activeTabCsv = `${cleanTab}_${tabDate}`;
+  } else if (endParts) {
+    const tabDate = toFullTabDate(endParts);
+    activeTabExcel = `${cleanTab}_${tabDate}`;
+    activeTabCsv = `${cleanTab}_${tabDate}`;
+  } else {
+    activeTabExcel = `${cleanTab}_Export`;
+    activeTabCsv = `${cleanTab}_Export`;
+  }
+
+  return {
+    allSheetsExcel,
+    activeTabExcel,
+    activeTabCsv,
+    dateRangeLabel,
+  };
+}
+
 
 /**
  * Exports a single combined sheet to CSV with automatic duplicate removal and applied formats.

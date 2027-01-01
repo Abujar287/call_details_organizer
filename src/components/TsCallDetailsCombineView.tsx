@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../utils/formatters';
 import {
+  computeTsExportDefaultNames,
   countFileDataRows,
   DEFAULT_GLOBAL_COLUMN_FORMATS,
   discoverTsCallDetailsFilesWithSummary,
@@ -40,6 +41,7 @@ import {
   type TsFileProcessStatus,
   type TsProcessProgress,
 } from '../utils/tsCallDetailsCombiner';
+import { TsExportRenameModal, type TsExportModalConfig } from './TsExportRenameModal';
 
 const SKIP_REASON_LABELS: Record<string, string> = {
   temp_or_hidden: 'Temp / Hidden',
@@ -127,6 +129,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const [pageSize, setPageSize] = useState<number>(200);
   const [isExporting, setIsExporting] = useState(false);
   const [exportLabel, setExportLabel] = useState<string | null>(null);
+  const [exportModalConfig, setExportModalConfig] = useState<TsExportModalConfig | null>(null);
 
   useEffect(() => {
     if (openFilterColIdx === null) return;
@@ -620,14 +623,65 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       ? `Exported ${label} (${exportedRows.toLocaleString()} unique rows; ${duplicatesRemoved.toLocaleString()} duplicates removed).`
       : `Exported ${label} (${exportedRows.toLocaleString()} unique rows).`;
 
-  const handleExportActiveCsv = async (exportAll = false) => {
+  const openExportModal = (type: 'csv_active' | 'xlsx_active' | 'xlsx_all') => {
+    if (isExporting) return;
+    const isAll = type === 'xlsx_all';
+    if (isAll && combinedSheets.length === 0) return;
+    if (!isAll && !activeSheet) return;
+
+    const defaultNames = computeTsExportDefaultNames(
+      activeSheet?.name ?? 'Combined',
+      startDate,
+      endDate,
+      combineDiagnostics?.matchedFileDates
+    );
+
+    const rowCount = isAll
+      ? combinedSheets.reduce((sum, s) => sum + s.rows.length, 0)
+      : activeSheet?.rows.length ?? 0;
+
+    const filteredCount = !isAll && hasAnyRowFilter ? totalFilteredRows : null;
+
+    let defaultBaseName = defaultNames.allSheetsExcel;
+    if (type === 'csv_active') {
+      defaultBaseName = defaultNames.activeTabCsv;
+    } else if (type === 'xlsx_active') {
+      defaultBaseName = defaultNames.activeTabExcel;
+    }
+
+    setExportModalConfig({
+      type,
+      defaultBaseName,
+      extension: type === 'csv_active' ? 'csv' : 'xlsx',
+      tabName: isAll ? undefined : activeSheet?.name,
+      rowCount,
+      sheetCount: isAll ? combinedSheets.length : 1,
+      filteredCount,
+      dateRangeLabel: defaultNames.dateRangeLabel || undefined,
+    });
+  };
+
+  const handleModalConfirm = (chosenBaseName: string) => {
+    if (!exportModalConfig) return;
+    const { type } = exportModalConfig;
+    setExportModalConfig(null);
+    if (type === 'csv_active') {
+      void handleExportActiveCsv(chosenBaseName, false);
+    } else if (type === 'xlsx_active') {
+      void handleExportActiveXlsx(chosenBaseName, false);
+    } else if (type === 'xlsx_all') {
+      void handleExportAllSheetsXlsx(chosenBaseName);
+    }
+  };
+
+  const handleExportActiveCsv = async (customBaseName?: string, exportAll = false) => {
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
     const subset = exportAll ? null : filteredRowIndices;
     setExportLabel(`Exporting ${activeSheet.name}.csv…`);
     try {
       const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
-      const baseName = `${activeSheet.name}_${suffix}`;
+      const baseName = customBaseName?.trim() || `${activeSheet.name}_${suffix}`;
       const res = await exportCombinedSheetCsv(activeSheet, baseName, globalFormats, subset);
       onShowToast?.(
         formatExportToast(`${activeSheet.name}.csv`, res.exportedRows, res.duplicatesRemoved)
@@ -640,14 +694,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
-  const handleExportActiveXlsx = async (exportAll = false) => {
+  const handleExportActiveXlsx = async (customBaseName?: string, exportAll = false) => {
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
     const subset = exportAll ? null : filteredRowIndices;
     setExportLabel(`Exporting ${activeSheet.name}.xlsx…`);
     try {
       const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
-      const baseName = `${activeSheet.name}_${suffix}`;
+      const baseName = customBaseName?.trim() || `${activeSheet.name}_${suffix}`;
       const rowMap = subset ? { [activeSheet.normalizedKey]: subset } : undefined;
       const res = await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats, rowMap);
       onShowToast?.(
@@ -661,12 +715,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
-  const handleExportAllSheetsXlsx = async () => {
+  const handleExportAllSheetsXlsx = async (customBaseName?: string) => {
     if (combinedSheets.length === 0 || isExporting) return;
     setIsExporting(true);
     setExportLabel('Exporting all combined sheets (.xlsx)…');
     try {
-      const baseName = `Telesales_Call_Details_Combined_${buildDateRangeSuffix()}`;
+      const defaultNames = computeTsExportDefaultNames(
+        activeSheet?.name ?? 'Combined',
+        startDate,
+        endDate,
+        combineDiagnostics?.matchedFileDates
+      );
+      const baseName = customBaseName?.trim() || defaultNames.allSheetsExcel;
       const res = await exportCombinedSheetsXlsx(combinedSheets, baseName, globalFormats);
       onShowToast?.(
         formatExportToast(
@@ -761,11 +821,12 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             <button
               type="button"
               disabled={isExporting}
-              onClick={handleExportAllSheetsXlsx}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+              onClick={() => openExportModal('xlsx_all')}
+              title="Export all combined sheets as a single Excel workbook (.xlsx)"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4338ca] hover:bg-[#3730a3] text-white text-xs font-semibold shadow-sm ring-1 ring-[#6366f1]/40 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>Combine All Sheets (.xlsx)</span>
+              <Layers className="h-3.5 w-3.5" />
+              <span>Combined All Sheet Excel</span>
             </button>
           )}
         </div>
@@ -1281,38 +1342,40 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   <button
                     type="button"
                     disabled={isExporting || (hasAnyRowFilter && totalFilteredRows === 0)}
-                    onClick={() => void handleExportActiveCsv(false)}
+                    onClick={() => openExportModal('csv_active')}
                     title={
                       hasAnyRowFilter
-                        ? 'Export filtered rows as CSV (duplicates automatically removed)'
-                        : 'Automatically removes duplicate rows on export'
+                        ? 'Export active tab (filtered rows) as CSV'
+                        : 'Export active tab as CSV'
                     }
-                    className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors"
                   >
                     <Download className="h-3.5 w-3.5 text-[#15803d]" />
-                    <span>
-                      {hasAnyRowFilter
-                        ? `Export Filtered CSV (${totalFilteredRows.toLocaleString()})`
-                        : 'Export CSV'}
-                    </span>
+                    <span>Export CSV</span>
                   </button>
                   <button
                     type="button"
                     disabled={isExporting || (hasAnyRowFilter && totalFilteredRows === 0)}
-                    onClick={() => void handleExportActiveXlsx(false)}
+                    onClick={() => openExportModal('xlsx_active')}
                     title={
                       hasAnyRowFilter
-                        ? 'Export filtered rows as Excel (.xlsx) with duplicates removed'
-                        : 'Automatically removes duplicate rows on export'
+                        ? 'Export active tab (filtered rows) as Excel (.xlsx)'
+                        : 'Export active tab as Excel (.xlsx)'
                     }
-                    className="h-8 px-3 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    className="h-8 px-3 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>
-                      {hasAnyRowFilter
-                        ? `Export Filtered (.xlsx) (${totalFilteredRows.toLocaleString()})`
-                        : 'Export Excel (.xlsx)'}
-                    </span>
+                    <span>Export Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExporting || combinedSheets.length === 0}
+                    onClick={() => openExportModal('xlsx_all')}
+                    title="Export all combined sheets as a single Excel workbook (.xlsx)"
+                    className="h-8 px-3 rounded-lg bg-[#4338ca] hover:bg-[#3730a3] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shadow-sm ring-1 ring-[#6366f1]/40 transition-colors"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>Combined All Sheet Excel</span>
                   </button>
                 </div>
               </div>
@@ -1809,6 +1872,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           )}
         </div>
       )}
+
+      {/* Ts Export Rename / Confirm Modal */}
+      <TsExportRenameModal
+        isOpen={Boolean(exportModalConfig)}
+        config={exportModalConfig}
+        onClose={() => setExportModalConfig(null)}
+        onConfirm={handleModalConfirm}
+      />
     </div>
   );
 };
