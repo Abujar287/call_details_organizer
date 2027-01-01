@@ -184,6 +184,7 @@ export interface OrganizerWorkspaceProps {
   stagedFiles?: StagedImportFile[];
   onStageFiles?: (files: FileList | File[], opts?: { referenceOnly?: boolean }) => void;
   onUploadStagedFiles?: () => void;
+  onClearStagedFiles?: () => void;
   extraFolderPaths?: Partial<Record<OrganizerCohortRole, string>>;
   uniqueLeadStatusItems: UniqueLeadStatusItem[];
   customLeadStatusMap: LeadStatusMapping;
@@ -303,6 +304,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   stagedFiles = [],
   onStageFiles,
   onUploadStagedFiles,
+  onClearStagedFiles,
   extraFolderPaths,
   uniqueLeadStatusItems,
   customLeadStatusMap,
@@ -778,13 +780,28 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   disabled={stagedFiles.length === 0 || isExportingCustomerMapping}
                   onClick={() => onUploadStagedFiles?.()}
                   title="Upload and process all selected files"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
+                    stagedFiles.length > 0 && !isExportingCustomerMapping
+                      ? 'ring-2 ring-[#15803d]/25'
+                      : ''
+                  }`}
                 >
                   <Upload className="h-3.5 w-3.5" />
                   <span>
                     {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
                   </span>
                 </button>
+                {stagedFiles.length > 0 && onClearStagedFiles && (
+                  <button
+                    type="button"
+                    onClick={() => onClearStagedFiles()}
+                    title="Clear pending selected files"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Clear</span>
+                  </button>
+                )}
               </div>
               <button
                 type="button"

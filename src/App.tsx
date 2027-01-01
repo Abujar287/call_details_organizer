@@ -5285,6 +5285,7 @@ export default function App() {
             stagedFiles={stagedCombinerFiles}
             onStageFiles={handleStageCombinerFiles}
             onUploadStagedFiles={handleUploadStagedFiles}
+            onClearStagedFiles={handleClearStagedFiles}
             extraFolderPaths={extraFolderPaths}
             uniqueLeadStatusItems={uniqueLeadStatuses}
             customLeadStatusMap={customLeadStatusMap}
