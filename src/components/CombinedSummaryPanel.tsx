@@ -862,22 +862,35 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
 
   const duplicateRowsCount = duplicateRows ?? customerMappingStats?.duplicateRows ?? 0;
 
-  const row1: KpiCardItem[] = [
-    { label: 'Total Files', value: fileCount.toLocaleString() },
-    {
-      label: 'Total Error Count',
-      value: errorCountDisplay,
-      valueColor: hasScannedErrors && totalErrors > 0 ? 'text-[#dc2626]' : undefined,
-    },
-    {
-      label: hideConversionSummary ? 'Duplicate Row' : 'Duplicate Rows',
-      value: duplicateRowsCount.toLocaleString(),
-      valueColor: duplicateRowsCount > 0 ? 'text-[#0369a1]' : undefined,
-    },
-    { label: 'Regular Lead', value: regularLeads.toLocaleString() },
-    { label: 'External Lead', value: externalLeads.toLocaleString() },
-    { label: 'Internal Lead', value: internalLeads.toLocaleString() },
-  ];
+  const row1: KpiCardItem[] = hideConversionSummary
+    ? [
+        { label: 'Total Row Count', value: totalRows.toLocaleString() },
+        { label: 'Total Lead Count', value: uniqueCustomers.toLocaleString() },
+        {
+          label: 'Duplicate Row',
+          value: duplicateRowsCount.toLocaleString(),
+          valueColor: duplicateRowsCount > 0 ? 'text-[#0369a1]' : undefined,
+        },
+        { label: 'Regular Lead', value: regularLeads.toLocaleString() },
+        { label: 'External Lead', value: externalLeads.toLocaleString() },
+        { label: 'Internal Lead', value: internalLeads.toLocaleString() },
+      ]
+    : [
+        { label: 'Total Files', value: fileCount.toLocaleString() },
+        {
+          label: 'Total Error Count',
+          value: errorCountDisplay,
+          valueColor: hasScannedErrors && totalErrors > 0 ? 'text-[#dc2626]' : undefined,
+        },
+        {
+          label: 'Duplicate Rows',
+          value: duplicateRowsCount.toLocaleString(),
+          valueColor: duplicateRowsCount > 0 ? 'text-[#0369a1]' : undefined,
+        },
+        { label: 'Regular Lead', value: regularLeads.toLocaleString() },
+        { label: 'External Lead', value: externalLeads.toLocaleString() },
+        { label: 'Internal Lead', value: internalLeads.toLocaleString() },
+      ];
 
   const notTargetedTotal = sum?.notTargetedCustomerSum ?? sum?.notTargetedCustomer ?? 0;
 
@@ -1062,8 +1075,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             <div className="w-full space-y-5">
               {hideConversionSummary ? (
                 <div className="w-full space-y-3">
-                  <div className="w-full grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  <div className="w-full grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
                     {row1.map((card) => renderRowCard(card, 'slate'))}
+                    <div className="invisible pointer-events-none rounded-xl border border-transparent p-4" aria-hidden="true" />
                   </div>
                   <div className="w-full grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
                     {topKpiBar.map((card) => renderRowCard(card, 'forest'))}

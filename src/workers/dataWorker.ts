@@ -8322,14 +8322,14 @@ function extractTrimmedMsisdnKey(raw: string | undefined): string | null {
 }
 
 function isStatusAnsweredFast(raw: string): boolean {
+  if (!raw) return false;
   let start = 0;
   let end = raw.length;
   while (start < end && raw.charCodeAt(start) <= 32) start++;
   while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
-  const len = end - start;
-  if (len !== 6 && len !== 8) return false;
+  if (end <= start) return false;
   const s = start === 0 && end === raw.length ? raw.toLowerCase() : raw.slice(start, end).toLowerCase();
-  return s === 'answered' || s === 'answer';
+  return s === 'answered' || s === 'answer' || s === 'ans';
 }
 
 interface MutableCustomerBuckets {
@@ -8742,17 +8742,16 @@ function isStatusAnsweredBytes(
   bytes: Uint8Array,
   start: number,
   end: number,
-  applyRules: boolean
+  _applyRules: boolean
 ): boolean {
   while (start < end && bytes[start] <= 32) start++;
   while (end > start && bytes[end - 1] <= 32) end--;
-  const len = end - start;
-  if (applyRules) {
-    if (len === 8) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answered');
-    if (len === 6) return equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answer');
-    return false;
-  }
-  return len === 8 && equalsAsciiBytes(bytes, start, end, 'Answered');
+  if (start >= end) return false;
+  return (
+    equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answered') ||
+    equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'answer') ||
+    equalsAsciiCaseInsensitiveBytes(bytes, start, end, 'ans')
+  );
 }
 
 function matchTalktimeMapBytes(bytes: Uint8Array, start: number, end: number): number {
@@ -9148,7 +9147,17 @@ async function accumulateCustomerMappingSingleFile(params: {
         dateCol = i;
       } else if (hourCol === -1 && (k === 'hour' || k === 'hr' || k === 'callhour')) {
         hourCol = i;
-      } else if (statusCol === -1 && (k === 'status' || k === 'callstatus')) {
+      } else if (
+        statusCol === -1 &&
+        (k === 'status' ||
+         k === 'callstatus' ||
+         k === 'call_status' ||
+         k === 'call status' ||
+         k === 'leadstatus' ||
+         k === 'statusdetails' ||
+         k === 'customerstatus' ||
+         k === 'customer_status')
+      ) {
         statusCol = i;
       } else if (talkMapCol === -1 && (k === 'talktimemapping' || k === 'talktimemap')) {
         talkMapCol = i;

@@ -243,18 +243,6 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 ml-auto shrink-0">
-          {hasAnyPending && !isParsing && (
-            <button
-              type="button"
-              onClick={handleClearClick}
-              title="Clear selected file and pending folder selection"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>Clear</span>
-            </button>
-          )}
-
           <button
             type="button"
             disabled={!canUpload}
@@ -273,6 +261,18 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
                 : 'Upload'}
             </span>
           </button>
+
+          {hasAnyPending && !isParsing && (
+            <button
+              type="button"
+              onClick={handleClearClick}
+              title="Clear selected file and pending folder selection"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Clear</span>
+            </button>
+          )}
         </div>
       </div>
 
