@@ -1623,19 +1623,132 @@ function isZeroOrEmptyDuration(raw: string): boolean {
 }
 
 /**
+ * Buckets Call Status strictly from Talk Time in seconds:
+ * - empty, null, NaN, or <= 0 -> ""
+ * - 1..30 -> "< 30 S"
+ * - 31..45 -> "30+ S"
+ * - 46..80 -> "45+ S"
+ * - > 80 -> "80+ S"
+ */
+export function computeCallStatusFromTalkTimeSeconds(
+  seconds: number | null | undefined
+): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+    return '';
+  }
+  const s = Math.round(seconds);
+  if (s <= 0) return '';
+  if (s <= 30) return '< 30 S';
+  if (s <= 45) return '30+ S';
+  if (s <= 80) return '45+ S';
+  return '80+ S';
+}
+
+/**
+ * Extracts numeric digits from Agent Name as a safe integer (e.g. "zannatul21353" -> 21353).
+ * Returns null if no digits exist.
+ */
+export function extractAgentIdFromName(agentName: string | null | undefined): number | null {
+  const s = String(agentName ?? '').trim();
+  if (!s) return null;
+  const match = s.match(/\d+/);
+  if (!match) return null;
+  const n = parseInt(match[0], 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function isEmptyOrNullAgentId(raw: string | null | undefined): boolean {
+  const s = String(raw ?? '').trim().toLowerCase();
+  return (
+    s === '' ||
+    s === 'null' ||
+    s === 'none' ||
+    s === 'nan' ||
+    s === 'n/a' ||
+    s === 'na' ||
+    s === 'nil' ||
+    s === '-' ||
+    s === '—' ||
+    s === '–'
+  );
+}
+
+function resolveTalkTimeSecondsForBucket(
+  row: string[],
+  talkSecIdx: number,
+  talkTimeIdx: number
+): number | null {
+  if (talkSecIdx >= 0) {
+    const rawSec = (row[talkSecIdx] ?? '').trim();
+    if (rawSec) {
+      const n = parseNumericValue(rawSec);
+      if (n !== null && Number.isFinite(n)) return n;
+    }
+  }
+  if (talkTimeIdx >= 0) {
+    const rawTalk = (row[talkTimeIdx] ?? '').trim();
+    if (rawTalk) {
+      const parsed = formatDurationHms(rawTalk);
+      if (parsed && Number.isFinite(parsed.seconds)) return parsed.seconds;
+      const n = parseNumericValue(rawTalk);
+      if (n !== null && Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function findTalkAndMetaIndices(headers: string[]) {
+  let talkSecIdx = -1;
+  let talkTimeIdx = -1;
+  let callStatusIdx = -1;
+  let agentIdIdx = -1;
+  let agentNameIdx = -1;
+
+  for (let i = 0; i < headers.length; i++) {
+    const k = normalizeHeaderKey(headers[i]);
+    if (callStatusIdx === -1 && k === 'callstatus') callStatusIdx = i;
+    if (agentIdIdx === -1 && k === 'agentid') agentIdIdx = i;
+    if (agentNameIdx === -1 && (k === 'agentname' || k === 'agent')) agentNameIdx = i;
+    if (talkTimeIdx === -1 && (k === 'talktimehis' || k === 'talktimehms')) talkTimeIdx = i;
+    if (
+      talkSecIdx === -1 &&
+      (k === 'talktimetosec' || k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktimeseconds')
+    ) {
+      talkSecIdx = i;
+    }
+  }
+  if (talkSecIdx === -1 && talkTimeIdx !== -1) {
+    for (let i = 0; i < headers.length; i++) {
+      if (normalizeHeaderKey(headers[i]) === 'talktime' && i !== talkTimeIdx) {
+        talkSecIdx = i;
+        break;
+      }
+    }
+  }
+  if (talkTimeIdx === -1) {
+    for (let i = 0; i < headers.length; i++) {
+      if (normalizeHeaderKey(headers[i]) === 'talktime' && i !== talkSecIdx) {
+        talkTimeIdx = i;
+        break;
+      }
+    }
+  }
+  return { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx };
+}
+
+/**
  * Ensures `Talk Time` is converted from integer `Talk_time_to_sec` (whenever blank,
- * raw seconds, or 00:00:00 while seconds > 0) and normalizes `Ring Time` & `Talk Time`:
- * - Ring Time: empty, missing, or zero -> blank ("")
- * - Talk Time: if status is "Answered" and empty/missing/zero -> keep zero ("00:00:00" / "0");
- *   for any non-Answered status, if empty/missing/zero -> blank ("")
+ * raw seconds, or 00:00:00 while seconds > 0), normalizes `Ring Time` & `Talk Time`,
+ * buckets `Call Status` from Talk Time, and auto-extracts `Agent Id` from `Agent Name`
+ * when `Agent Id` is empty/null/missing.
  */
 function populateTalkTimeFromSeconds(
   headers: string[],
   rows: string[][],
   sampleValues: string[][]
 ): void {
-  let talkSecIdx = -1;
-  let talkTimeIdx = -1;
+  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+    findTalkAndMetaIndices(headers);
   let ringTimeIdx = -1;
   const statusColIndices: number[] = [];
 
@@ -1654,51 +1767,6 @@ function populateTalkTimeFromSeconds(
       k === 'status'
     ) {
       statusColIndices.push(i);
-    }
-  }
-
-  // 1. Look for explicit elapsed duration column Talk Time (H:i:s)
-  for (let i = 0; i < headers.length; i++) {
-    const k = normalizeHeaderKey(headers[i]);
-    if (k === 'talktimehis' || k === 'talktimehms') {
-      talkTimeIdx = i;
-      break;
-    }
-  }
-
-  // 2. Look for seconds column (Talk_time_to_sec, talktimetosec, etc.)
-  for (let i = 0; i < headers.length; i++) {
-    const k = normalizeHeaderKey(headers[i]);
-    if (
-      k === 'talktimetosec' ||
-      k === 'talktimeinsec' ||
-      k === 'talktimesec' ||
-      k === 'talktimeseconds'
-    ) {
-      talkSecIdx = i;
-      break;
-    }
-  }
-
-  // 3. If Talktime is renamed from Talk_time_to_sec, k is 'talktime' and talkTimeIdx is already found (talktimehis)
-  if (talkSecIdx === -1 && talkTimeIdx !== -1) {
-    for (let i = 0; i < headers.length; i++) {
-      const k = normalizeHeaderKey(headers[i]);
-      if (k === 'talktime' && i !== talkTimeIdx) {
-        talkSecIdx = i;
-        break;
-      }
-    }
-  }
-
-  // 4. If talkTimeIdx wasn't found as talktimehis, find it as talktime (provided it's not talkSecIdx)
-  if (talkTimeIdx === -1) {
-    for (let i = 0; i < headers.length; i++) {
-      const k = normalizeHeaderKey(headers[i]);
-      if (k === 'talktime' && i !== talkSecIdx) {
-        talkTimeIdx = i;
-        break;
-      }
     }
   }
 
@@ -1787,6 +1855,30 @@ function populateTalkTimeFromSeconds(
       }
       if (talkSecIdx >= 0 && isZeroOrEmptyDuration(row[talkSecIdx] ?? '')) {
         row[talkSecIdx] = isAnswered ? '0' : '';
+      }
+    }
+
+    // Bucket Call Status strictly from Talk Time seconds
+    if (callStatusIdx >= 0) {
+      const talkSec = resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx);
+      const bucket = computeCallStatusFromTalkTimeSeconds(talkSec);
+      row[callStatusIdx] = bucket;
+      if (bucket && sampleValues[callStatusIdx] && sampleValues[callStatusIdx].length < 300) {
+        sampleValues[callStatusIdx].push(bucket);
+      }
+    }
+
+    // Auto-extract integer Agent Id from Agent Name when Agent Id is empty/null/missing
+    if (agentIdIdx >= 0 && agentNameIdx >= 0 && isEmptyOrNullAgentId(row[agentIdIdx])) {
+      const extracted = extractAgentIdFromName(row[agentNameIdx]);
+      if (extracted !== null) {
+        const idStr = String(extracted);
+        row[agentIdIdx] = idStr;
+        if (sampleValues[agentIdIdx] && sampleValues[agentIdIdx].length < 300) {
+          sampleValues[agentIdIdx].push(idStr);
+        }
+      } else {
+        row[agentIdIdx] = '';
       }
     }
   }
@@ -2947,16 +3039,28 @@ export async function exportCombinedSheetCsv(
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const stripGrandTotal = isSummarySheetName(sheet.name);
   const msisdnColIdx = sheet.headers.findIndex(isMsisdnHeader);
+  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+    findTalkAndMetaIndices(sheet.headers);
   const BATCH = 5000;
   const YIELD_EVERY = 8000;
   let buf = '';
   onProgress?.(2, 'Exporting');
   for (let i = 0; i < totalToProcess; i++) {
-    const row = sheet.rows[rowIndices ? rowIndices[i] : i];
-    if (!row) continue;
-    if (stripGrandTotal && isGrandTotalRow(row)) continue;
-    if (msisdnColIdx >= 0 && !isBlankRow(row) && normalizeValidMsisdn(row[msisdnColIdx] ?? '') === null) {
+    const rawRow = sheet.rows[rowIndices ? rowIndices[i] : i];
+    if (!rawRow) continue;
+    if (stripGrandTotal && isGrandTotalRow(rawRow)) continue;
+    if (msisdnColIdx >= 0 && !isBlankRow(rawRow) && normalizeValidMsisdn(rawRow[msisdnColIdx] ?? '') === null) {
       continue;
+    }
+    const row = callStatusIdx >= 0 || agentIdIdx >= 0 ? [...rawRow] : rawRow;
+    if (callStatusIdx >= 0 && !isBlankRow(row)) {
+      row[callStatusIdx] = computeCallStatusFromTalkTimeSeconds(
+        resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
+      );
+    }
+    if (agentIdIdx >= 0 && agentNameIdx >= 0 && !isBlankRow(row) && isEmptyOrNullAgentId(row[agentIdIdx])) {
+      const extracted = extractAgentIdFromName(row[agentNameIdx]);
+      row[agentIdIdx] = extracted !== null ? String(extracted) : '';
     }
     let sig = '';
     const formatted = new Array<string>(colCount);
@@ -3077,6 +3181,8 @@ export async function exportCombinedSheetsXlsx(
 
     const sheetRowIndices = rowIndicesBySheetKey?.[sheet.normalizedKey] ?? null;
     const totalToProcess = sheetRowIndices ? sheetRowIndices.length : sheet.rows.length;
+    const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+      findTalkAndMetaIndices(sheet.headers);
 
     for (let i = 0; i < totalToProcess; i++) {
       processedRows++;
@@ -3085,18 +3191,28 @@ export async function exportCombinedSheetsXlsx(
         onProgress?.(pct, 'Exporting');
         await new Promise<void>((r) => setTimeout(r, 0));
       }
-      const row = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
-      if (!row) continue;
-      if (stripGrandTotal && isGrandTotalRow(row)) continue;
-      if (isMsisdnCol.some(Boolean) && !isBlankRow(row)) {
+      const rawRow = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
+      if (!rawRow) continue;
+      if (stripGrandTotal && isGrandTotalRow(rawRow)) continue;
+      if (isMsisdnCol.some(Boolean) && !isBlankRow(rawRow)) {
         let msisdnInvalid = false;
         for (let c = 0; c < colCount; c++) {
-          if (isMsisdnCol[c] && normalizeValidMsisdn(row[c] ?? '') === null) {
+          if (isMsisdnCol[c] && normalizeValidMsisdn(rawRow[c] ?? '') === null) {
             msisdnInvalid = true;
             break;
           }
         }
         if (msisdnInvalid) continue;
+      }
+      const row = callStatusIdx >= 0 || agentIdIdx >= 0 ? [...rawRow] : rawRow;
+      if (callStatusIdx >= 0 && !isBlankRow(row)) {
+        row[callStatusIdx] = computeCallStatusFromTalkTimeSeconds(
+          resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
+        );
+      }
+      if (agentIdIdx >= 0 && agentNameIdx >= 0 && !isBlankRow(row) && isEmptyOrNullAgentId(row[agentIdIdx])) {
+        const extracted = extractAgentIdFromName(row[agentNameIdx]);
+        row[agentIdIdx] = extracted !== null ? String(extracted) : '';
       }
 
       // Build canonical dedup signature over formatted values (preserves 1 blank separator row)

@@ -850,36 +850,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             isDragging ? 'bg-[#ecfdf5]/30' : ''
           }`}
         >
-          {/* Compact Single-Row Left-Aligned Controls Bar */}
+          {/* Compact Single-Row Controls Bar: Files -> Browse Folder -> Start Date -> End Date -> Process -> Folder (right) */}
           <section className="w-full rounded-xl border border-[#e2e8f0] bg-white px-3.5 py-2.5">
-            <div className="flex flex-wrap items-center justify-start gap-2">
-              <div className="flex items-center gap-1.5 min-w-0 flex-1 max-w-md">
-                <label
-                  htmlFor="ts-folder-path"
-                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap shrink-0"
-                >
-                  Folder
-                </label>
-                <input
-                  id="ts-folder-path"
-                  type="text"
-                  value={folderPathLabel}
-                  onChange={(e) => setFolderPathLabel(e.target.value)}
-                  placeholder="H:\My Drive\Python\Telesales_Lead\Output_All_File\"
-                  className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                />
-              </div>
-
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={() => folderInputRef.current?.click()}
-                className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                <span>Browse Folder</span>
-              </button>
-
+            <div className="flex flex-nowrap items-center gap-2 min-w-0 overflow-x-auto">
               <button
                 type="button"
                 disabled={isProcessing}
@@ -889,6 +862,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
                 <span>Files</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => folderInputRef.current?.click()}
+                className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
+                <span>Browse Folder</span>
               </button>
 
               <div className="flex items-center gap-1.5 shrink-0">
@@ -941,6 +924,24 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   </>
                 )}
               </button>
+
+              <div className="ml-auto flex items-center gap-1.5 shrink-0 min-w-0">
+                <label
+                  htmlFor="ts-folder-path"
+                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap shrink-0"
+                >
+                  Folder
+                </label>
+                <input
+                  id="ts-folder-path"
+                  type="text"
+                  value={folderPathLabel}
+                  onChange={(e) => setFolderPathLabel(e.target.value)}
+                  title={folderPathLabel || 'No folder selected'}
+                  placeholder="Folder path…"
+                  className="w-[150px] sm:w-[180px] h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] truncate placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                />
+              </div>
             </div>
 
             {/* Progress Bar */}
