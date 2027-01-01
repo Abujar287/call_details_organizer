@@ -2,14 +2,16 @@ import { extractDateOnly, pad2, parseDatePartsSmart } from './dateOnly';
 import { resolveConsolidatedDisposition } from './defaultWrapupMapping';
 import {
   escapeCsvCell,
+  formatSecondsToElapsedHms,
   normalizeHeaderKey,
   normalizeWhitespace,
   parseDurationToSeconds,
 } from './formatters';
+import { MSISDN_HEADER_KEYS } from './customerSourceShared';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
 import { readSavedWrapupMapping } from './wrapupStorage';
 
-export { normalizeWhitespace };
+export { formatSecondsToElapsedHms, normalizeWhitespace };
 
 export type TsColumnFormat =
   | 'str'
@@ -1345,7 +1347,7 @@ const COLON_DURATION_RE = /^\d+:[0-5]?\d(?::[0-5]?\d(?:\.\d+)?)?$/;
 
 export function isMsisdnHeader(header: string): boolean {
   const k = normalizeHeaderKey(header);
-  return k === 'msisdn' || k.includes('msisdn');
+  return k === 'msisdn' || k.includes('msisdn') || MSISDN_HEADER_KEYS.has(k);
 }
 
 export function isTalkOrRingTimeHeader(header: string): boolean {
@@ -1610,16 +1612,6 @@ export function formatDateTimeIso(raw: string): string | null {
   const parts = parseDatePartsSmart(raw, 'DMY');
   if (!parts) return null;
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)} ${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`;
-}
-
-/** Formats non-negative seconds as elapsed HH:MM:SS (preserving 0 -> '00:00:00'). */
-export function formatSecondsToElapsedHms(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '';
-  const totalSec = Math.round(seconds);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function isDurationHeaderName(header: string): boolean {

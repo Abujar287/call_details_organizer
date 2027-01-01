@@ -167,11 +167,24 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     return () => document.removeEventListener('mousedown', onDown);
   }, [openFilterColIdx]);
 
-  // Reset triggered from header Reset button
+  // Lifecycle and process run cancellation guard
+  const isMountedRef = useRef(true);
+  const processRunIdRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      processRunIdRef.current++;
+    };
+  }, []);
+
+  // Reset triggered from header Reset button or tab switch
   const prevResetRef = useRef(resetSignal);
   useEffect(() => {
     if (resetSignal !== prevResetRef.current) {
       prevResetRef.current = resetSignal;
+      processRunIdRef.current++;
       const today = getTodayYmd();
       setSubTab('files');
       setStartDate(today);
@@ -188,6 +201,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setCombineDiagnostics(null);
       setSelectedSheetKey('');
       setError(null);
+      setIsProcessing(false);
       setProcessProgress(null);
       setFileProcessMap({});
       setColumnFilters({});
@@ -195,6 +209,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setColumnSearch('');
       setShowSkippedDetails(false);
       setPage(1);
+      setIsExporting(false);
+      setExportModalConfig(null);
     }
   }, [resetSignal]);
 
@@ -489,6 +505,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       return;
     }
 
+    const currentRunId = ++processRunIdRef.current;
     setIsProcessing(true);
     const initialMap: Record<string, TsFileProcessStatus> = {};
     for (const f of inRangeFiles) {
@@ -811,6 +828,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         `Processed ${inRangeFiles.length} file(s) across ${allSheetsWithSource.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows · customer_status: ${csRows.length.toLocaleString()} rows.`
       );
     } catch (err) {
+      if (!isMountedRef.current || processRunIdRef.current !== currentRunId) return;
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
       setExtraFileStatus((prev) => ({
         mainCohort:
@@ -830,7 +848,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         return next;
       });
     } finally {
-      setIsProcessing(false);
+      if (isMountedRef.current && processRunIdRef.current === currentRunId) {
+        setIsProcessing(false);
+      }
     }
   };
 

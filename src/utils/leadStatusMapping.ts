@@ -1,4 +1,5 @@
 import type { ReferenceFileRole } from './customerMappingConstants';
+import { detectCustomerSourceRoleFromFileName } from './customerSourceShared';
 import { isNullLikeValue } from './formatters';
 
 export type LeadStatusGroup = 'Acquisition' | 'Old Customer';
@@ -594,15 +595,12 @@ export function extractRootFolderName(fileList: FileList | File[]): string | nul
 
 export function classifyReferenceFileRole(fileName: string): ReferenceFileRole | null {
   const lower = fileName.toLowerCase();
-  if (lower.startsWith('~$')) return null;
+  if (lower.startsWith('~$') || lower.startsWith('._')) return null;
   if (!/\.(xlsx|xls|csv)$/i.test(lower)) return null;
 
-  if (/(?:^|[^a-z0-9])all[\s_-]*city[\s_-]*(?:cohort|cold)(?:$|[^a-z0-9])/i.test(fileName)) {
-    return 'allCityCold';
-  }
-  if (/(?:^|[^a-z0-9])main[\s_-]*cohort(?:$|[^a-z0-9])/i.test(fileName)) {
-    return 'mainCohort';
-  }
+  const csRole = detectCustomerSourceRoleFromFileName(fileName);
+  if (csRole) return csRole;
+
   if (/metabase[\s_-]*dnd(?:[\s_-]*list)?/i.test(fileName)) {
     return 'metabaseDnd';
   }

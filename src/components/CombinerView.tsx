@@ -102,6 +102,7 @@ import {
   type LeadSourceFilterKey,
   type ReferenceFileRole,
 } from '../utils/customerMappingConstants';
+import type { LeadStatusMapping } from '../utils/leadStatusMapping';
 import {
   extractDateOnly,
 } from '../utils/dateOnly';

@@ -796,6 +796,7 @@ export default function App() {
   }, [resolveCombineAllWaiters]);
 
   const clearReferenceAndCustomerMappingState = useCallback(() => {
+    referenceFilesRef.current = createReferenceRoleRecord(null);
     setReferenceFiles(createReferenceRoleRecord(null));
     setReferenceLoading(createReferenceRoleRecord(false));
     setReferenceProgress(createReferenceRoleRecord(null));
@@ -807,11 +808,15 @@ export default function App() {
     setExtraFolderName(null);
     setExtraFolderPaths({});
     setExtraFolderStatus(null);
+    stagedCombinerFilesRef.current = [];
     setStagedCombinerFiles([]);
     setUniqueLeadStatuses([]);
+    customLeadStatusMapRef.current = {};
     setCustomLeadStatusMap({});
     setShowLeadStatusModal(false);
     setGlobalErrorHandling('keep');
+    globalErrorRef.current = 'keep';
+    customerMappingSourceRef.current = null;
     setCustomerMappingSource(null);
     setCustomerMappingStats(null);
     setCustomerMappingRows([]);
@@ -823,13 +828,17 @@ export default function App() {
     setIsLoadingCustomerMappingPage(false);
     setIsExportingCustomerMapping(false);
     setCustomerMappingExportProgress(null);
+    customerMappingDateRangeRef.current = { mode: 'none', startDate: '', endDate: '' };
     setCustomerMappingDateRange({ mode: 'none', startDate: '', endDate: '' });
   }, []);
 
   const clearOrganizerOnlyState = useCallback(() => {
     singleFileRef.current = null;
+    metaRef.current = null;
     sampleRowsRef.current = [];
     skipNextSingleErrorScanRef.current = false;
+    singleOverridesRef.current = {};
+    columnsRef.current = [];
     setMeta(null);
     setColumns([]);
     setPageRows([]);
@@ -871,10 +880,30 @@ export default function App() {
     setSingleColFilters({});
     setSingleColUniqueValues({});
     singleColUniqueReqMapRef.current.clear();
+    singleColUniqueReqIdRef.current = 0;
+    singleErrorScanIdRef.current = 0;
+    singleFixAllReqIdRef.current = 0;
+    pageReqIdRef.current = 0;
     setIsLoadingPage(false);
   }, []);
 
   const clearCombinerOnlyState = useCallback(() => {
+    combinerFilesRef.current = [];
+    combinerOverridesRef.current = {};
+    combinerColumnsRef.current = [];
+    combinerAutoFixRef.current = {
+      fixDateFromUniversal: false,
+      fixHourFromUniversal: false,
+      fixTypeErrors: 'none',
+    };
+    activeAllExportKeyRef.current = null;
+    exportQueueRef.current = [];
+    combineAllPreviewRangeRef.current = null;
+    combineAllTokenRef.current++;
+    combinerPreviewReqIdRef.current = 0;
+    combinerColUniqueReqIdRef.current = 0;
+    customerMappingPageReqIdRef.current = 0;
+
     setInspectBatchProgress(null);
     setCombinerFiles([]);
     setUploadCompleted(false);
@@ -929,8 +958,6 @@ export default function App() {
     setIsCombining(false);
     setCombineProgress(null);
     setCombineError(null);
-    activeAllExportKeyRef.current = null;
-    exportQueueRef.current = [];
     setQueuedAllExportKeys([]);
     setActiveAllExportKey(null);
     setAllExportProgress(null);
@@ -3234,12 +3261,23 @@ export default function App() {
   const handleSwitchTab = useCallback(
     (nextTab: AppTab) => {
       if (nextTab === activeTabRef.current) return;
+      activeTabRef.current = nextTab;
       terminateAllWorkersAndPools();
       clearOrganizerOnlyState();
       clearCombinerOnlyState();
       clearReferenceAndCustomerMappingState();
-      setWrapupModal((prev) => ({ ...prev, isOpen: false, isLoading: false, progress: null }));
+      setWrapupModal({
+        isOpen: false,
+        scope: 'organizer',
+        columnName: 'Disposition',
+        totalRows: 0,
+        items: [],
+        isLoading: false,
+        progress: null,
+      });
       showCompactExportToast(null);
+      setToastMessage(null);
+      setOpenErrorsSignal(0);
       setTsCombineResetSignal((s) => s + 1);
       setActiveTab(nextTab);
     },
@@ -3469,6 +3507,35 @@ export default function App() {
     ]
   );
 
+  const commitCombinerOverrides = useCallback(
+    (nextOverrides: RowOverrideMap, opts?: { resetAutoFix?: boolean }) => {
+      combinerOverridesRef.current = nextOverrides;
+      setCombinerOverrides(nextOverrides);
+      setCombinerOverridesVersion((v) => v + 1);
+      if (opts?.resetAutoFix) {
+        const resetFix: CombinedAutoFixOptions = {
+          fixDateFromUniversal: false,
+          fixHourFromUniversal: false,
+          fixTypeErrors: 'none',
+        };
+        combinerAutoFixRef.current = resetFix;
+        setCombinerAutoFix(resetFix);
+      }
+      setCustomerMappingStale(true);
+      setLastFixSummary(null);
+      setCombinerColUniqueValues({});
+      workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
+      postPrecomputeAllExportArtifacts(
+        workerRef.current,
+        combinerFilesRef.current,
+        combinerApplyRulesRef.current,
+        nextOverrides,
+        combinerWrapupMapRef.current
+      );
+    },
+    []
+  );
+
   const handleFixAllCombinerErrors = useCallback(() => {
     if (combinerFiles.length === 0) return;
     const customCols = combinerColumnsRef.current;
@@ -3580,35 +3647,6 @@ export default function App() {
     ensureWorker,
     commitCombinerOverrides,
   ]);
-
-  const commitCombinerOverrides = useCallback(
-    (nextOverrides: RowOverrideMap, opts?: { resetAutoFix?: boolean }) => {
-      combinerOverridesRef.current = nextOverrides;
-      setCombinerOverrides(nextOverrides);
-      setCombinerOverridesVersion((v) => v + 1);
-      if (opts?.resetAutoFix) {
-        const resetFix: CombinedAutoFixOptions = {
-          fixDateFromUniversal: false,
-          fixHourFromUniversal: false,
-          fixTypeErrors: 'none',
-        };
-        combinerAutoFixRef.current = resetFix;
-        setCombinerAutoFix(resetFix);
-      }
-      setCustomerMappingStale(true);
-      setLastFixSummary(null);
-      setCombinerColUniqueValues({});
-      workerRef.current?.postMessage({ type: 'INVALIDATE_COMBINER_DERIVED_CACHE' });
-      postPrecomputeAllExportArtifacts(
-        workerRef.current,
-        combinerFilesRef.current,
-        combinerApplyRulesRef.current,
-        nextOverrides,
-        combinerWrapupMapRef.current
-      );
-    },
-    []
-  );
 
   const handleUpdateCombinerOverride = useCallback(
     (rowKey: string, colIndex: number, value: string) => {

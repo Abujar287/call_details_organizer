@@ -217,6 +217,16 @@ export function formatTalkTimeSeconds(seconds: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+/** Formats non-negative seconds as elapsed HH:MM:SS (preserving 0 -> '00:00:00'). */
+export function formatSecondsToElapsedHms(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  const totalSec = Math.round(seconds);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 export function parseDurationToSeconds(raw: string | null | undefined): number {
   if (!raw) return 0;
   const trimmed = raw.trim();
