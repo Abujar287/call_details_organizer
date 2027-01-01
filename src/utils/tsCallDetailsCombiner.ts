@@ -124,9 +124,12 @@ const TS_GLOBAL_FORMAT_STORAGE_KEY = 'ts_call_details_global_formats_v1';
  * Built-in Global / Default Column Format Overrides (matched by normalizeHeaderKey).
  */
 export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
+  final: 'str',
   finalcustomerstatus: 'str',
+  customerstatus: 'str',
   callstatus: 'str',
   talktimetosec: 'int',
+  talktime: 'int',
   shift: 'str',
   team: 'str',
   date: 'date',
@@ -134,11 +137,10 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   skillname: 'str',
   agentid: 'int',
   agentname: 'str',
-  msisdn: 'int',
+  msisdn: 'str',
   ringtime: 'duration',
   ringtimehis: 'duration',
   ringtimehms: 'duration',
-  talktime: 'duration',
   talktimehis: 'duration',
   talktimehms: 'duration',
   talktimemapping: 'str',
@@ -146,6 +148,7 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   status: 'str',
   disposition: 'str',
   pdstatus: 'str',
+  pd: 'str',
   conversionratio: 'percentage',
   leadconversionratio: 'percentage',
   answerratio: 'percentage',
@@ -156,6 +159,280 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   percentage: 'percentage',
   percent: 'percentage',
 };
+
+export function isCustomerStatusWiseDetailsSheet(sheetName: string, sheetKey?: string): boolean {
+  if (sheetKey && (sheetKey === 'customerstatuswisedetails' || sheetKey === 'customerstatusdetails')) {
+    return true;
+  }
+  const norm = normalizeHeaderKey(sheetName);
+  return (
+    norm === 'customerstatuswisedetails' ||
+    norm === 'customerstatusdetails' ||
+    getTargetCustomerStatusPriority(sheetName) >= 4
+  );
+}
+
+export function renameCustomerStatusDetailsHeader(rawHeader: string): string {
+  const trimmed = rawHeader.trim();
+  const lower = trimmed.toLowerCase();
+  const norm = normalizeHeaderKey(trimmed);
+
+  // 1. Final_customer_status -> Customer_Status
+  if (
+    norm === 'finalcustomerstatus' ||
+    norm === 'customerstatus' ||
+    lower === 'final_customer_status' ||
+    lower === 'final customer status' ||
+    lower === 'customer_status' ||
+    lower === 'customer status'
+  ) {
+    return 'Customer_Status';
+  }
+
+  // 2. call_status -> Call Status
+  if (
+    norm === 'callstatus' ||
+    lower === 'call_status' ||
+    lower === 'call status'
+  ) {
+    return 'Call Status';
+  }
+
+  // 3. Talk_time_to_sec -> Talktime (checked before Talk Time)
+  if (
+    norm === 'talktimetosec' ||
+    norm === 'talktimeinsec' ||
+    norm === 'talktimesec' ||
+    norm === 'talktimeinseconds' ||
+    lower === 'talk_time_to_sec' ||
+    lower === 'talk time to sec' ||
+    lower === 'talktime' ||
+    (lower.includes('talk') && (lower.includes('sec') || lower.includes('second')))
+  ) {
+    return 'Talktime';
+  }
+
+  // 4. Shift -> Shift
+  if (norm === 'shift' || lower === 'shift') {
+    return 'Shift';
+  }
+
+  // 5. Team -> Team
+  if (norm === 'team' || lower === 'team') {
+    return 'Team';
+  }
+
+  // 7. DateTime -> Date&Time (checked before Date so Date doesn't match DateTime)
+  if (
+    norm === 'datetime' ||
+    norm === 'dateandtime' ||
+    norm === 'dateetime' ||
+    norm === 'calldatetime' ||
+    norm === 'universaldatetime' ||
+    lower === 'datetime' ||
+    lower === 'date&time' ||
+    lower === 'date time' ||
+    lower === 'date_time'
+  ) {
+    return 'Date&Time';
+  }
+
+  // 6. Date -> Date
+  if (
+    norm === 'date' ||
+    norm === 'calldate' ||
+    lower === 'date' ||
+    lower === 'call date' ||
+    lower === 'call_date'
+  ) {
+    return 'Date';
+  }
+
+  // 8. Skill Name -> Skill Name
+  if (
+    norm === 'skillname' ||
+    norm === 'skill' ||
+    lower === 'skill name' ||
+    lower === 'skill_name'
+  ) {
+    return 'Skill Name';
+  }
+
+  // 9. Agent Id -> Agent Id
+  if (
+    norm === 'agentid' ||
+    norm === 'agentcode' ||
+    lower === 'agent id' ||
+    lower === 'agent_id' ||
+    lower === 'agentid'
+  ) {
+    return 'Agent Id';
+  }
+
+  // 10. Agent Name -> Agent Name
+  if (
+    norm === 'agentname' ||
+    norm === 'agent' ||
+    lower === 'agent name' ||
+    lower === 'agent_name' ||
+    lower === 'agentname'
+  ) {
+    return 'Agent Name';
+  }
+
+  // 11. MSISDN -> MSISDN
+  if (
+    norm === 'msisdn' ||
+    norm === 'phonenumber' ||
+    norm === 'phone' ||
+    norm === 'mobile' ||
+    norm === 'mobileno' ||
+    norm === 'customernumber' ||
+    norm === 'customermsisdn' ||
+    lower === 'msisdn'
+  ) {
+    return 'MSISDN';
+  }
+
+  // 12. Ring Time -> Ring Time (H:i:s)
+  if (
+    norm === 'ringtime' ||
+    norm === 'ringtimehis' ||
+    norm === 'ringtimehms' ||
+    lower === 'ring time' ||
+    lower === 'ring_time' ||
+    lower === 'ring time (h:i:s)'
+  ) {
+    return 'Ring Time (H:i:s)';
+  }
+
+  // 13. Talk Time -> Talk Time (H:i:s)
+  if (
+    norm === 'talktime' ||
+    norm === 'talktimehis' ||
+    norm === 'talktimehms' ||
+    lower === 'talk time' ||
+    lower === 'talk_time' ||
+    lower === 'talk time (h:i:s)'
+  ) {
+    return 'Talk Time (H:i:s)';
+  }
+
+  // 16. PD_Status -> PD (checked before general status)
+  if (
+    norm === 'pdstatus' ||
+    norm === 'pd' ||
+    lower === 'pd_status' ||
+    lower === 'pd status' ||
+    lower === 'pd'
+  ) {
+    return 'PD';
+  }
+
+  // 14. Status -> Status (only pure Status)
+  if (norm === 'status' || lower === 'status') {
+    return 'Status';
+  }
+
+  // 15. Disposition -> Disposition
+  if (
+    norm === 'disposition' ||
+    norm === 'wrapup' ||
+    norm === 'wrapupdesc' ||
+    norm === 'wrapupdescription' ||
+    lower === 'disposition' ||
+    lower === 'wrap up' ||
+    lower === 'wrapup' ||
+    lower === 'wrapup description'
+  ) {
+    return 'Disposition';
+  }
+
+  // 0. Final -> Final
+  if (norm === 'final' || lower === 'final') {
+    return 'Final';
+  }
+
+  // Unmapped columns left unchanged
+  return trimmed;
+}
+
+export const OLD_CUSTOMER_STATUS_SET = new Set([
+  '0 served cold',
+  '1 served',
+  '2-5 served',
+  '6-10 served',
+  '11-20 served',
+  '20+ served',
+]);
+
+export function computeFinalCustomerStatusCategory(rawStatus: string | null | undefined): 'Old Customer' | 'AQN' {
+  if (!rawStatus) return 'AQN';
+  const cleaned = rawStatus.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!cleaned) return 'AQN';
+  return OLD_CUSTOMER_STATUS_SET.has(cleaned) ? 'Old Customer' : 'AQN';
+}
+
+export function ensureFinalColumnFirstInCustomerStatusDetails(
+  headers: string[],
+  rows: string[][],
+  sampleValues: string[][]
+): void {
+  // Find customer status column
+  let statusColIdx = -1;
+  for (let c = 0; c < headers.length; c++) {
+    const norm = normalizeHeaderKey(headers[c]);
+    const lower = headers[c].trim().toLowerCase();
+    if (
+      norm === 'customerstatus' ||
+      norm === 'finalcustomerstatus' ||
+      lower === 'customer_status' ||
+      lower === 'final_customer_status' ||
+      lower === 'customer status' ||
+      lower === 'final customer status'
+    ) {
+      statusColIdx = c;
+      break;
+    }
+  }
+
+  // Check if "Final" already exists anywhere in headers
+  const existingFinalIdx = headers.findIndex((h) => h.trim().toLowerCase() === 'final');
+
+  if (existingFinalIdx === 0) {
+    headers[0] = 'Final';
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const statusVal = statusColIdx >= 0 ? (row[statusColIdx] ?? '') : '';
+      row[0] = computeFinalCustomerStatusCategory(statusVal);
+    }
+    if (!sampleValues[0] || sampleValues[0].length === 0) {
+      sampleValues[0] = ['Old Customer', 'AQN'];
+    }
+    return;
+  }
+
+  if (existingFinalIdx > 0) {
+    headers.splice(existingFinalIdx, 1);
+    if (sampleValues[existingFinalIdx]) {
+      sampleValues.splice(existingFinalIdx, 1);
+    }
+    for (let r = 0; r < rows.length; r++) {
+      rows[r].splice(existingFinalIdx, 1);
+    }
+    if (statusColIdx > existingFinalIdx) {
+      statusColIdx--;
+    }
+  }
+
+  headers.unshift('Final');
+  sampleValues.unshift(['Old Customer', 'AQN']);
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    const statusVal = statusColIdx >= 0 ? (row[statusColIdx] ?? '') : '';
+    row.unshift(computeFinalCustomerStatusCategory(statusVal));
+  }
+}
 
 const PERCENTAGE_HEADER_KEY_RE =
   /(ratio|percent|percentage|pct|hitrate|successrate|convrate|ansrate|share)/i;
@@ -1229,7 +1506,12 @@ export function formatSecondsToElapsedHms(seconds: number): string {
 }
 
 function isDurationHeaderName(header: string): boolean {
-  const k = normalizeHeaderKey(header);
+  const trimmed = header.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'talktime' || lower === 'talktimetosec' || lower.includes('sec')) {
+    return false;
+  }
+  const k = normalizeHeaderKey(trimmed);
   return (
     k === 'ringtime' ||
     k === 'ringtimehis' ||
@@ -1318,23 +1600,59 @@ function populateTalkTimeFromSeconds(
   let talkSecIdx = -1;
   let talkTimeIdx = -1;
   let ringTimeIdx = -1;
+
   for (let i = 0; i < headers.length; i++) {
     const k = normalizeHeaderKey(headers[i]);
     if (
-      talkSecIdx === -1 &&
-      (k === 'talktimetosec' || k === 'talktimeinsec' || k === 'talktimesec' || k === 'talktimeseconds')
-    ) {
-      talkSecIdx = i;
-    } else if (
-      talkTimeIdx === -1 &&
-      (k === 'talktime' || k === 'talktimehis' || k === 'talktimehms')
-    ) {
-      talkTimeIdx = i;
-    } else if (
       ringTimeIdx === -1 &&
       (k === 'ringtime' || k === 'ringtimehis' || k === 'ringtimehms')
     ) {
       ringTimeIdx = i;
+    }
+  }
+
+  // 1. Look for explicit elapsed duration column Talk Time (H:i:s)
+  for (let i = 0; i < headers.length; i++) {
+    const k = normalizeHeaderKey(headers[i]);
+    if (k === 'talktimehis' || k === 'talktimehms') {
+      talkTimeIdx = i;
+      break;
+    }
+  }
+
+  // 2. Look for seconds column (Talk_time_to_sec, talktimetosec, etc.)
+  for (let i = 0; i < headers.length; i++) {
+    const k = normalizeHeaderKey(headers[i]);
+    if (
+      k === 'talktimetosec' ||
+      k === 'talktimeinsec' ||
+      k === 'talktimesec' ||
+      k === 'talktimeseconds'
+    ) {
+      talkSecIdx = i;
+      break;
+    }
+  }
+
+  // 3. If Talktime is renamed from Talk_time_to_sec, k is 'talktime' and talkTimeIdx is already found (talktimehis)
+  if (talkSecIdx === -1 && talkTimeIdx !== -1) {
+    for (let i = 0; i < headers.length; i++) {
+      const k = normalizeHeaderKey(headers[i]);
+      if (k === 'talktime' && i !== talkTimeIdx) {
+        talkSecIdx = i;
+        break;
+      }
+    }
+  }
+
+  // 4. If talkTimeIdx wasn't found as talktimehis, find it as talktime (provided it's not talkSecIdx)
+  if (talkTimeIdx === -1) {
+    for (let i = 0; i < headers.length; i++) {
+      const k = normalizeHeaderKey(headers[i]);
+      if (k === 'talktime' && i !== talkSecIdx) {
+        talkTimeIdx = i;
+        break;
+      }
     }
   }
 
@@ -1898,22 +2216,24 @@ export async function processAndCombineTsWorkbooks(
         });
         continue;
       }
-      const rawHeaders = (grid[0] ?? []).map(
-        (h, idx) => String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`
-      );
-      if (rawHeaders.length === 0) continue;
+      const isDetailsTab = isCustomerStatusWiseDetailsSheet(sheetName, sheetKey);
+      const fileHeaders = (grid[0] ?? []).map((h, idx) => {
+        const raw = String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`;
+        return isDetailsTab ? renameCustomerStatusDetailsHeader(raw) : raw;
+      });
+      if (fileHeaders.length === 0) continue;
 
       let acc = sheetMap.get(sheetKey);
       if (!acc) {
         const headerIndexMap = new Map<string, number>();
-        rawHeaders.forEach((h, idx) => {
+        fileHeaders.forEach((h, idx) => {
           const hk = normalizeHeaderKey(h) || `__col_${idx}`;
           if (!headerIndexMap.has(hk)) headerIndexMap.set(hk, idx);
         });
         acc = {
           name: sheetName.trim(),
           normalizedKey: sheetKey,
-          headers: [...rawHeaders],
+          headers: [...fileHeaders],
           headerIndexMap,
           rows: [],
           rawRowCount: 0,
@@ -1921,15 +2241,15 @@ export async function processAndCombineTsWorkbooks(
           parsedRowCount: 0,
           sourceFileNames: new Set<string>(),
           sourceFileMetaMap: new Map<string, TsMatchedFileMetadata>(),
-          sampleValues: rawHeaders.map(() => []),
+          sampleValues: fileHeaders.map(() => []),
         };
         sheetMap.set(sheetKey, acc);
         sheetOrder.push(sheetKey);
       }
 
-      const colMapping = new Array<number>(rawHeaders.length);
-      for (let c = 0; c < rawHeaders.length; c++) {
-        const h = rawHeaders[c];
+      const colMapping = new Array<number>(fileHeaders.length);
+      for (let c = 0; c < fileHeaders.length; c++) {
+        const h = fileHeaders[c];
         const hk = normalizeHeaderKey(h) || `__col_${c}`;
         let targetIdx = acc.headerIndexMap.get(hk);
         if (targetIdx === undefined) {
@@ -1943,7 +2263,7 @@ export async function processAndCombineTsWorkbooks(
 
       const targetWidth = acc.headers.length;
       const exactMatch =
-        rawHeaders.length === targetWidth &&
+        fileHeaders.length === targetWidth &&
         colMapping.every((targetIdx, srcIdx) => targetIdx === srcIdx);
 
       acc.sourceFileNames.add(item.fileName);
@@ -2180,6 +2500,9 @@ export async function processAndCombineTsWorkbooks(
     if (isRedundantPreviousCallDetailsSheet(acc.normalizedKey) || builtSheetMap.has(acc.normalizedKey)) {
       continue;
     }
+    if (isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey)) {
+      acc.headers = acc.headers.map(renameCustomerStatusDetailsHeader);
+    }
     const width = acc.headers.length;
     for (let r = 0; r < acc.rows.length; r++) {
       if (acc.rows[r].length < width) {
@@ -2194,6 +2517,10 @@ export async function processAndCombineTsWorkbooks(
     let separatorRowCount = 0;
     let parsedCount = acc.parsedRowCount;
     let sampleValues = acc.sampleValues;
+
+    if (isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey)) {
+      ensureFinalColumnFirstInCustomerStatusDetails(acc.headers, finalRows, sampleValues);
+    }
 
     if (isSummarySheetName(acc.name)) {
       const before = finalRows.length;
