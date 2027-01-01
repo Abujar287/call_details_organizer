@@ -1,13 +1,22 @@
 import { escapeCsvCell, normalizeHeaderKey, normalizeWhitespace } from './formatters';
 import { normalizeValidMsisdn } from './msisdn';
+import {
+  CUSTOMER_STATUS_DETAILS_KEYS,
+  detectCustomerSourceRoleFromFileName,
+  LEAD_SOURCE_HEADER_KEYS,
+  MSISDN_HEADER_KEYS,
+  scoreCustomerSourceCandidate,
+  type CustomerSourceRole,
+} from './customerSourceShared';
+
+export type { CustomerSourceRole };
+export { detectCustomerSourceRoleFromFileName };
 
 export const ALL_CITY_COLD_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Extra_File\\All City Cold.csv';
 export const MAIN_COHORT_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Main Cohort.xlsx';
 export const CUSTOMER_STATUS_FALLBACK = 'Created=0';
-
-export type CustomerSourceRole = 'allCityCold' | 'mainCohort';
 
 export interface CustomerSourceSpec {
   role: CustomerSourceRole;
@@ -24,7 +33,7 @@ export const CUSTOMER_SOURCE_SPECS: Record<CustomerSourceRole, CustomerSourceSpe
     label: 'All City Cold',
     fileName: 'All City Cold.csv',
     expectedPath: ALL_CITY_COLD_PATH,
-    requiredColumns: ['ms_isdn', 'lead_source'],
+    requiredColumns: ['MSISDN', 'Lead_Source'],
     priority: 1,
   },
   mainCohort: {
@@ -32,7 +41,7 @@ export const CUSTOMER_SOURCE_SPECS: Record<CustomerSourceRole, CustomerSourceSpe
     label: 'Main Cohort',
     fileName: 'Main Cohort.xlsx',
     expectedPath: MAIN_COHORT_PATH,
-    requiredColumns: ['ms_isdn', 'customer_status_details'],
+    requiredColumns: ['MSISDN', 'Customer_Status_Details'],
     priority: 2,
   },
 };
@@ -40,6 +49,15 @@ export const CUSTOMER_SOURCE_SPECS: Record<CustomerSourceRole, CustomerSourceSpe
 export interface CustomerSourceRow {
   msisdn: number;
   sourceValue: string;
+}
+
+export interface DiscoveredCustomerSourceFile {
+  role: CustomerSourceRole;
+  file: File;
+  fileName: string;
+  relativePath?: string;
+  ext: 'csv' | 'xlsx' | 'xls';
+  fileSize: number;
 }
 
 export interface CustomerSourceFileEntry {
@@ -54,65 +72,81 @@ export interface CustomerSourceFileEntry {
   rows: CustomerSourceRow[];
 }
 
+export interface CustomerSourceParseProgress {
+  percent: number;
+  rowsLoaded: number;
+}
+
+export function discoverCustomerSourceFiles(fileList: FileList | File[]): {
+  allCityCold: DiscoveredCustomerSourceFile | null;
+  mainCohort: DiscoveredCustomerSourceFile | null;
+} {
+  let bestAllCity: { entry: DiscoveredCustomerSourceFile; score: number } | null = null;
+  let bestMainCohort: { entry: DiscoveredCustomerSourceFile; score: number } | null = null;
+
+  const files = Array.from(fileList);
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (!file || file.name.startsWith('~$') || file.name.startsWith('._') || file.name.startsWith('.')) {
+      continue;
+    }
+    const lower = file.name.toLowerCase();
+    const extMatch = lower.match(/\.(xlsx|xls|csv)$/);
+    if (!extMatch) continue;
+    const ext = extMatch[1] as 'csv' | 'xlsx' | 'xls';
+    const role = detectCustomerSourceRoleFromFileName(file.name);
+    if (!role) continue;
+
+    const score = scoreCustomerSourceCandidate(file, role);
+    const rel = (
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+    ).replace(/\\/g, '/');
+
+    if (role === 'allCityCold') {
+      if (!bestAllCity || score > bestAllCity.score) {
+        bestAllCity = {
+          score,
+          entry: {
+            role: 'allCityCold',
+            file,
+            fileName: file.name,
+            relativePath: rel,
+            ext,
+            fileSize: file.size,
+          },
+        };
+      }
+    } else if (role === 'mainCohort') {
+      if (!bestMainCohort || score > bestMainCohort.score) {
+        bestMainCohort = {
+          score,
+          entry: {
+            role: 'mainCohort',
+            file,
+            fileName: file.name,
+            relativePath: rel,
+            ext,
+            fileSize: file.size,
+          },
+        };
+      }
+    }
+  }
+
+  return {
+    allCityCold: bestAllCity?.entry ?? null,
+    mainCohort: bestMainCohort?.entry ?? null,
+  };
+}
+
 export interface CustomerSourceDataset {
-  headers: ['ms_isdn', 'customer_source'];
+  headers: ['MSISDN', 'customer_status'];
   rows: Array<[number, string]>;
   totalInputRows: number;
   allCityCount: number;
   mainCohortCount: number;
   duplicatesRemoved: number;
   overlapCount: number;
-}
-
-const MSISDN_HEADER_KEYS = new Set([
-  'msisdn',
-  'phonenumber',
-  'phone',
-  'mobile',
-  'mobileno',
-  'customernumber',
-  'customermsisdn',
-]);
-
-const LEAD_SOURCE_HEADER_KEYS = new Set(['leadsource', 'source', 'customersource']);
-
-const CUSTOMER_STATUS_DETAILS_KEYS = new Set([
-  'customerstatusdetails',
-  'customerstatusdetail',
-  'leadstatusfinal',
-  'leadstatus',
-  'latestleadstatus',
-  'lateststatus',
-  'customerstatus',
-]);
-
-export function detectCustomerSourceRoleFromFileName(
-  fileName: string
-): CustomerSourceRole | null {
-  const norm = normalizeWhitespace(fileName).toLowerCase();
-  if (norm.startsWith('telesales_call_details') || norm.startsWith('telesales call details')) {
-    return null;
-  }
-  if (
-    norm.includes('all city') ||
-    norm.includes('allcity') ||
-    norm.includes('all_city') ||
-    norm.includes('cold')
-  ) {
-    return 'allCityCold';
-  }
-  if (
-    norm.includes('main cohort') ||
-    norm.includes('maincohort') ||
-    norm.includes('main_cohort') ||
-    norm.includes('cohort') ||
-    norm.includes('main code') ||
-    norm.includes('maincode') ||
-    norm.includes('main_code')
-  ) {
-    return 'mainCohort';
-  }
-  return null;
 }
 
 function findColumnIndexByKeys(headers: string[], keys: Set<string>): number {
@@ -148,16 +182,27 @@ function extractRawGridRows(
 
   let headerIdx = 0;
   let bestCount = 0;
-  const maxProbe = Math.min(4, grid.length);
+  let matchedHeaderRow = -1;
+  const maxProbe = Math.min(10, grid.length);
   for (let r = 0; r < maxProbe; r++) {
-    const count = (grid[r] ?? []).reduce(
-      (acc, cell) => acc + (normalizeWhitespace(cell) ? 1 : 0),
-      0
-    );
+    const rowCells = (grid[r] ?? []).map((cell) => normalizeWhitespace(cell));
+    if (
+      matchedHeaderRow < 0 &&
+      findMsisdnIndex(rowCells) >= 0 &&
+      (findColumnIndexByKeys(rowCells, LEAD_SOURCE_HEADER_KEYS) >= 0 ||
+        findColumnIndexByKeys(rowCells, CUSTOMER_STATUS_DETAILS_KEYS) >= 0)
+    ) {
+      matchedHeaderRow = r;
+      break;
+    }
+    const count = rowCells.reduce((acc, cell) => acc + (cell ? 1 : 0), 0);
     if (count > bestCount) {
       bestCount = count;
       headerIdx = r;
     }
+  }
+  if (matchedHeaderRow >= 0) {
+    headerIdx = matchedHeaderRow;
   }
 
   const headers = (grid[headerIdx] ?? []).map((h) => normalizeWhitespace(h));
@@ -165,7 +210,8 @@ function extractRawGridRows(
   const leadSourceIdx = findColumnIndexByKeys(headers, LEAD_SOURCE_HEADER_KEYS);
   const cohortStatusIdx = findColumnIndexByKeys(headers, CUSTOMER_STATUS_DETAILS_KEYS);
 
-  let role: CustomerSourceRole | null = roleHint ?? detectCustomerSourceRoleFromFileName(fileName);
+  let role: CustomerSourceRole | null =
+    roleHint ?? detectCustomerSourceRoleFromFileName(fileName);
   if (!role) {
     if (leadSourceIdx >= 0 && cohortStatusIdx < 0) role = 'allCityCold';
     else if (cohortStatusIdx >= 0 && leadSourceIdx < 0) role = 'mainCohort';
@@ -175,17 +221,17 @@ function extractRawGridRows(
 
   if (!role) {
     throw new Error(
-      `Could not identify "${fileName}". Expected All City Cold.csv (ms_isdn, lead_source) or Main Cohort.xlsx (ms_isdn, customer_status_details).`
+      `Could not identify "${fileName}". Expected All City Cold.csv (MSISDN, Lead_Source) or Main Cohort.xlsx (MSISDN, Customer_Status_Details).`
     );
   }
 
   if (msisdnIdx < 0) {
-    throw new Error(`Missing required "ms_isdn" column in "${fileName}".`);
+    throw new Error(`Missing required "MSISDN" column in "${fileName}".`);
   }
 
   const valueIdx = role === 'allCityCold' ? leadSourceIdx : cohortStatusIdx;
   const expectedColName =
-    role === 'allCityCold' ? 'lead_source' : 'customer_status_details';
+    role === 'allCityCold' ? 'Lead_Source' : 'Customer_Status_Details';
   if (valueIdx < 0) {
     throw new Error(
       `Missing required "${expectedColName}" column in "${fileName}".`
@@ -223,9 +269,94 @@ function extractRawGridRows(
   };
 }
 
-export async function parseCustomerSourceFile(
+function parseCustomerSourceFileInWorker(
   file: File,
-  roleHint?: CustomerSourceRole
+  roleHint: CustomerSourceRole | undefined,
+  onProgress?: (progress: CustomerSourceParseProgress) => void
+): Promise<CustomerSourceFileEntry> {
+  return new Promise((resolve, reject) => {
+    let worker: Worker | null = null;
+    const cleanup = () => {
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore termination error
+        }
+        worker = null;
+      }
+    };
+
+    try {
+      worker = new Worker(new URL('../workers/customerSourceWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    const requestId = 1;
+    worker.onmessage = (e: MessageEvent) => {
+      const msg = e.data;
+      if (!msg || msg.requestId !== requestId) return;
+      if (msg.type === 'PROGRESS') {
+        onProgress?.({
+          percent: typeof msg.percent === 'number' ? msg.percent : 0,
+          rowsLoaded: typeof msg.rowsLoaded === 'number' ? msg.rowsLoaded : 0,
+        });
+      } else if (msg.type === 'DONE') {
+        const msisdnArr = new Float64Array(msg.msisdnBuf as ArrayBuffer);
+        const vals = (msg.values as string[]) ?? [];
+        const rows: CustomerSourceRow[] = new Array(msisdnArr.length);
+        for (let i = 0; i < msisdnArr.length; i++) {
+          rows[i] = {
+            msisdn: msisdnArr[i],
+            sourceValue: vals[i] ?? '',
+          };
+        }
+        cleanup();
+        onProgress?.({ percent: 100, rowsLoaded: rows.length });
+        resolve({
+          role: msg.role as CustomerSourceRole,
+          file,
+          fileName: file.name,
+          fileSize: file.size,
+          sourceColumnName: msg.sourceColumnName as string,
+          rawRowCount: msg.rawRowCount as number,
+          validRowCount: rows.length,
+          droppedInvalidMsisdn: msg.droppedInvalidMsisdn as number,
+          rows,
+        });
+      } else if (msg.type === 'ERROR') {
+        const errMsg = typeof msg.error === 'string' ? msg.error : `Failed to read "${file.name}".`;
+        cleanup();
+        reject(new Error(errMsg));
+      }
+    };
+
+    worker.onerror = (err) => {
+      const message = err?.message || `Worker error while parsing "${file.name}".`;
+      cleanup();
+      reject(new Error(message));
+    };
+
+    worker.postMessage({
+      type: 'PARSE_CUSTOMER_SOURCE',
+      requestId,
+      file,
+      roleHint,
+    });
+  });
+}
+
+async function parseCustomerSourceFileFallback(
+  file: File,
+  roleHint?: CustomerSourceRole,
+  onProgress?: (progress: CustomerSourceParseProgress) => void
 ): Promise<CustomerSourceFileEntry> {
   const lower = file.name.toLowerCase();
   const isCsv = lower.endsWith('.csv');
@@ -236,10 +367,13 @@ export async function parseCustomerSourceFile(
     );
   }
 
+  onProgress?.({ percent: 10, rowsLoaded: 0 });
+
   let grid: string[][] = [];
   if (isCsv) {
     const [PapaMod, text] = await Promise.all([import('papaparse'), file.text()]);
-    const Papa = PapaMod.default ?? PapaMod;
+    onProgress?.({ percent: 50, rowsLoaded: 0 });
+    const Papa = (PapaMod.default ?? PapaMod) as typeof PapaMod;
     const parsed = Papa.parse<string[]>(text, {
       header: false,
       skipEmptyLines: false,
@@ -250,6 +384,7 @@ export async function parseCustomerSourceFile(
     );
   } else {
     const [XLSXMod, buf] = await Promise.all([import('xlsx'), file.arrayBuffer()]);
+    onProgress?.({ percent: 40, rowsLoaded: 0 });
     const XLSX = (XLSXMod as unknown as { default?: typeof XLSXMod }).default ?? XLSXMod;
     const wb = XLSX.read(buf, {
       type: 'array',
@@ -258,30 +393,57 @@ export async function parseCustomerSourceFile(
       cellNF: false,
       cellStyles: false,
     });
-    const firstSheetName = wb.SheetNames[0];
-    if (!firstSheetName) {
+    const sheetNames = wb.SheetNames;
+    if (!sheetNames.length) {
       throw new Error(`Workbook "${file.name}" has no sheets.`);
     }
-    const ws = wb.Sheets[firstSheetName];
-    if (!ws || !ws['!ref']) {
-      throw new Error(`Sheet "${firstSheetName}" in "${file.name}" is empty.`);
+
+    let extractedResult: ReturnType<typeof extractRawGridRows> | null = null;
+    let lastError: Error | null = null;
+    for (const sheetName of sheetNames) {
+      const ws = wb.Sheets[sheetName];
+      if (!ws || !ws['!ref']) continue;
+      const rawArr = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+        header: 1,
+        raw: true,
+        defval: '',
+      });
+      const candidateGrid = rawArr.map((row) =>
+        Array.isArray(row)
+          ? row.map((cell) => {
+              if (cell === null || cell === undefined) return '';
+              return normalizeWhitespace(String(cell));
+            })
+          : []
+      );
+      try {
+        extractedResult = extractRawGridRows(candidateGrid, roleHint, file.name);
+        break;
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
     }
-    const rawArr = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-      header: 1,
-      raw: true,
-      defval: '',
-    });
-    grid = rawArr.map((row) =>
-      Array.isArray(row)
-        ? row.map((cell) => {
-            if (cell === null || cell === undefined) return '';
-            return normalizeWhitespace(String(cell));
-          })
-        : []
-    );
+
+    if (!extractedResult) {
+      throw lastError ?? new Error(`Workbook "${file.name}" has no readable sheets.`);
+    }
+
+    onProgress?.({ percent: 100, rowsLoaded: extractedResult.rows.length });
+    return {
+      role: extractedResult.role,
+      file,
+      fileName: file.name,
+      fileSize: file.size,
+      sourceColumnName: extractedResult.sourceColumnName,
+      rawRowCount: extractedResult.rawRowCount,
+      validRowCount: extractedResult.rows.length,
+      droppedInvalidMsisdn: extractedResult.droppedInvalidMsisdn,
+      rows: extractedResult.rows,
+    };
   }
 
   const extracted = extractRawGridRows(grid, roleHint, file.name);
+  onProgress?.({ percent: 100, rowsLoaded: extracted.rows.length });
   return {
     role: extracted.role,
     file,
@@ -295,57 +457,83 @@ export async function parseCustomerSourceFile(
   };
 }
 
+export async function parseCustomerSourceFile(
+  file: File,
+  roleHint?: CustomerSourceRole,
+  onProgress?: (progress: CustomerSourceParseProgress) => void
+): Promise<CustomerSourceFileEntry> {
+  if (typeof Worker !== 'undefined') {
+    return parseCustomerSourceFileInWorker(file, roleHint, onProgress);
+  }
+  return parseCustomerSourceFileFallback(file, roleHint, onProgress);
+}
+
 /**
- * Builds the deduplicated `customer_source` dataset:
- * 1. Stacks `(ms_isdn, lead_source)` from All City Cold.csv FIRST (highest priority).
- * 2. Stacks `(ms_isdn, customer_status_details)` from Main Cohort.xlsx SECOND.
- * 3. Deduplicates by normalized integer `ms_isdn`, keeping the first occurrence so
- *    All City Cold.csv's `lead_source` wins on overlap.
+ * Builds the single unified `customer_status` table (`MSISDN`, `customer_status`)
+ * from:
+ * 1. `All City Cold.csv` (`MSISDN`, `Lead_Source`) — Priority 1
+ * 2. `Main Cohort.xlsx` (`MSISDN`, `Customer_Status_Details`) — Priority 2
+ * Deduplicates by normalized integer `MSISDN`, preserving `All City Cold`'s
+ * `Lead_Source` on overlap (and allowing non-empty `Main Cohort` to fill blanks).
  */
 export function buildCustomerSourceDataset(
   allCityColdRows: CustomerSourceRow[],
   mainCohortRows: CustomerSourceRow[]
 ): CustomerSourceDataset {
-  const seen = new Set<number>();
+  const seenMap = new Map<number, { idx: number; val: string }>();
   const allCitySeen = new Set<number>();
   const rows: Array<[number, string]> = [];
+  let allCityCount = 0;
+  let mainCohortCount = 0;
   let duplicatesRemoved = 0;
   let overlapCount = 0;
 
-  // Priority 1: All City Cold.csv (lead_source)
+  // Priority 1: All City Cold.csv (MSISDN, Lead_Source)
   for (let i = 0; i < allCityColdRows.length; i++) {
     const item = allCityColdRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
     const cleanVal = normalizeWhitespace(item.sourceValue);
-    if (seen.has(mInt)) {
+    const existing = seenMap.get(mInt);
+    if (existing) {
       duplicatesRemoved++;
+      if (!existing.val && cleanVal) {
+        rows[existing.idx][1] = cleanVal;
+        existing.val = cleanVal;
+      }
       continue;
     }
-    seen.add(mInt);
+    const idx = rows.length;
+    seenMap.set(mInt, { idx, val: cleanVal });
     allCitySeen.add(mInt);
     rows.push([mInt, cleanVal]);
+    allCityCount++;
   }
-  const allCityCount = rows.length;
 
-  // Priority 2: Main Cohort.xlsx (customer_status_details)
+  // Priority 2: Main Cohort.xlsx (MSISDN, Customer_Status_Details)
   for (let i = 0; i < mainCohortRows.length; i++) {
     const item = mainCohortRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
     const cleanVal = normalizeWhitespace(item.sourceValue);
-    if (seen.has(mInt)) {
+    const existing = seenMap.get(mInt);
+    if (existing) {
       duplicatesRemoved++;
       if (allCitySeen.has(mInt)) overlapCount++;
+      if (!existing.val && cleanVal) {
+        rows[existing.idx][1] = cleanVal;
+        existing.val = cleanVal;
+      }
       continue;
     }
-    seen.add(mInt);
+    const idx = rows.length;
+    seenMap.set(mInt, { idx, val: cleanVal });
     rows.push([mInt, cleanVal]);
+    mainCohortCount++;
   }
-  const mainCohortCount = rows.length - allCityCount;
 
   return {
-    headers: ['ms_isdn', 'customer_source'],
+    headers: ['MSISDN', 'customer_status'],
     rows,
     totalInputRows: allCityColdRows.length + mainCohortRows.length,
     allCityCount,
@@ -357,15 +545,15 @@ export function buildCustomerSourceDataset(
 
 /**
  * Converts a deduplicated `CustomerSourceDataset` into an O(1) lookup map
- * from normalized 10-digit integer `ms_isdn` to `customer_source` status.
+ * from normalized 10-digit integer `MSISDN` to `customer_status`.
  */
 export function buildCustomerStatusLookup(
   dataset: CustomerSourceDataset
 ): Map<number, string> {
   const map = new Map<number, string>();
   for (let i = 0; i < dataset.rows.length; i++) {
-    const [msisdn, source] = dataset.rows[i];
-    const clean = normalizeWhitespace(source);
+    const [msisdn, status] = dataset.rows[i];
+    const clean = normalizeWhitespace(status);
     if (!map.has(msisdn) && clean) {
       map.set(msisdn, clean);
     }
@@ -373,11 +561,9 @@ export function buildCustomerStatusLookup(
   return map;
 }
 
-const VALID_EXTRA_EXT_RE = /\.(csv|xlsx|xls)$/i;
-
 /**
  * Automatically scans a selected folder's file list and maps the required
- * All City Cold / All City Code and Main Cohort / Main Code files without manual selection.
+ * All City Cold.csv and Main Cohort.xlsx files using prioritized path/filename matching first.
  */
 export async function autoMapCustomerSourceFolder(
   fileList: FileList | File[]
@@ -386,53 +572,28 @@ export async function autoMapCustomerSourceFolder(
   mainCohort: CustomerSourceFileEntry | null;
   errors: string[];
 }> {
-  const candidates = Array.from(fileList).filter(
-    (f) => !f.name.startsWith('~$') && VALID_EXTRA_EXT_RE.test(f.name)
-  );
+  const discovered = discoverCustomerSourceFiles(fileList);
   let allCityCold: CustomerSourceFileEntry | null = null;
   let mainCohort: CustomerSourceFileEntry | null = null;
   const errors: string[] = [];
 
-  // Pass 1: match by filename (prioritize exact matches first)
-  const unmatched: File[] = [];
-  for (const file of candidates) {
-    const role = detectCustomerSourceRoleFromFileName(file.name);
-    if (role === 'allCityCold' && !allCityCold) {
-      try {
-        allCityCold = await parseCustomerSourceFile(file, 'allCityCold');
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : `Failed to load ${file.name}`);
-      }
-    } else if (role === 'mainCohort' && !mainCohort) {
-      try {
-        mainCohort = await parseCustomerSourceFile(file, 'mainCohort');
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : `Failed to load ${file.name}`);
-      }
-    } else if (!role) {
-      unmatched.push(file);
+  if (discovered.allCityCold) {
+    try {
+      allCityCold = await parseCustomerSourceFile(discovered.allCityCold.file, 'allCityCold');
+    } catch (err) {
+      errors.push(
+        err instanceof Error ? err.message : `Failed to load ${discovered.allCityCold.fileName}`
+      );
     }
   }
 
-  // Pass 2: if either required file wasn't matched by filename, auto-detect by headers
-  // (skipping daily telesales_call_details files to avoid unnecessary workbook reads)
-  if (!allCityCold || !mainCohort) {
-    for (const file of unmatched) {
-      if (allCityCold && mainCohort) break;
-      const lower = file.name.toLowerCase();
-      if (lower.startsWith('telesales_call_details') || lower.startsWith('telesales call details')) {
-        continue;
-      }
-      try {
-        const entry = await parseCustomerSourceFile(file);
-        if (entry.role === 'allCityCold' && !allCityCold) {
-          allCityCold = entry;
-        } else if (entry.role === 'mainCohort' && !mainCohort) {
-          mainCohort = entry;
-        }
-      } catch {
-        // Ignore unrelated files inside the folder
-      }
+  if (discovered.mainCohort) {
+    try {
+      mainCohort = await parseCustomerSourceFile(discovered.mainCohort.file, 'mainCohort');
+    } catch (err) {
+      errors.push(
+        err instanceof Error ? err.message : `Failed to load ${discovered.mainCohort.fileName}`
+      );
     }
   }
 
@@ -441,14 +602,14 @@ export async function autoMapCustomerSourceFolder(
 
 export async function exportCustomerSourceCsv(
   dataset: CustomerSourceDataset,
-  fileBaseName = 'customer_source'
+  fileBaseName = 'customer_status'
 ): Promise<void> {
-  const chunks: string[] = ['\uFEFFms_isdn,customer_source\r\n'];
+  const chunks: string[] = ['\uFEFFMSISDN,customer_status\r\n'];
   const BATCH = 5000;
   let buf = '';
   for (let i = 0; i < dataset.rows.length; i++) {
-    const [msisdn, source] = dataset.rows[i];
-    buf += `${msisdn},${escapeCsvCell(normalizeWhitespace(source))}\r\n`;
+    const [msisdn, status] = dataset.rows[i];
+    buf += `${msisdn},${escapeCsvCell(normalizeWhitespace(status))}\r\n`;
     if ((i + 1) % BATCH === 0) {
       chunks.push(buf);
       buf = '';
@@ -462,7 +623,7 @@ export async function exportCustomerSourceCsv(
 
 export async function exportCustomerSourceXlsx(
   dataset: CustomerSourceDataset,
-  fileBaseName = 'customer_source'
+  fileBaseName = 'customer_status'
 ): Promise<void> {
   const [{ FastXlsxWriter }, { triggerBlobDownload }] = await Promise.all([
     import('./fastXlsx'),
@@ -471,15 +632,15 @@ export async function exportCustomerSourceXlsx(
   const writer = new FastXlsxWriter();
   const intStyle = writer.registerStyle('0');
   const textStyle = writer.registerStyle('@');
-  writer.beginSheet('customer_source', ['ms_isdn', 'customer_source'], [16, 30]);
+  writer.beginSheet('customer_status', ['MSISDN', 'customer_status'], [16, 32]);
   const types = [2, 1];
   const strVals = ['', ''];
   const numVals = [0, 0];
   const styles = [intStyle, textStyle];
   for (let i = 0; i < dataset.rows.length; i++) {
-    const [msisdn, source] = dataset.rows[i];
+    const [msisdn, status] = dataset.rows[i];
     numVals[0] = msisdn;
-    strVals[1] = normalizeWhitespace(source);
+    strVals[1] = normalizeWhitespace(status);
     writer.appendTypedRow(types, strVals, numVals, styles, 2);
   }
   await writer.finishSheet();

@@ -33,6 +33,7 @@ import {
   formatTalkTimeSeconds,
   parseDurationToSeconds,
 } from '../utils/formatters';
+import { resolveConsolidatedDisposition } from '../utils/defaultWrapupMapping';
 import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
@@ -12232,7 +12233,9 @@ function applyWrapupMap(
     return wrapupMap[rawLabel];
   }
   const nk = rawLabel.trim().toLowerCase().replace(/\s+/g, ' ');
-  return normMap.get(nk) ?? rawLabel;
+  const normHit = normMap.get(nk);
+  if (normHit !== undefined) return normHit;
+  return resolveConsolidatedDisposition(rawLabel, wrapupMap);
 }
 
 function formatNormalizedMsisdn(raw: string): string | null {

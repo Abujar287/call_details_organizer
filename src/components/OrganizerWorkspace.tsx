@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
+  CheckCircle2,
   Download,
   Eye,
   FileSpreadsheet,
@@ -312,8 +313,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   referenceProgress,
   referenceErrors,
   allCityColdFixed,
-  extraFolderName: _extraFolderName,
-  extraFolderStatus: _extraFolderStatus = null,
+  extraFolderName,
+  extraFolderStatus = null,
   onToggleAllCityColdFixed,
   onUploadReferenceFile: _onUploadReferenceFile,
   onClearReferenceFile: _onClearReferenceFile,
@@ -654,17 +655,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         ref={refFolderInputRef}
         type="file"
         multiple
-        webkitdirectory=""
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            if (onStageFiles) {
-              onStageFiles(snapshot, { referenceOnly: true });
-            } else {
-              onSelectReferenceFolder(snapshot);
-            }
+            onSelectReferenceFolder(snapshot);
           } else {
             e.target.value = '';
           }
@@ -674,17 +671,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         ref={refMultiFileFallbackRef}
         type="file"
         multiple
-        accept=".csv,.xlsx,.xls"
+        accept=".xlsx,.xls,.csv"
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            if (onStageFiles) {
-              onStageFiles(snapshot, { referenceOnly: true });
-            } else {
-              onSelectReferenceFolder(snapshot);
-            }
+            onSelectReferenceFolder(snapshot);
           } else {
             e.target.value = '';
           }
@@ -778,10 +771,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                       ? refFolderInputRef.current?.click()
                       : refMultiFileFallbackRef.current?.click()
                   }
+                  title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, and Manual Exclude List"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  Extra required file
+                  <span>Required Data Folder</span>
                 </button>
                 <button
                   type="button"
@@ -823,7 +817,34 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
 
             <PendingSelectionSection stagedFiles={stagedFiles} />
 
+            {extraFolderStatus && (
+              <div
+                role={extraFolderStatus.kind === 'error' ? 'alert' : 'status'}
+                className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+                  extraFolderStatus.kind === 'success'
+                    ? 'border-[#bbf7d0] bg-[#f0fdf4] text-[#14532d]'
+                    : extraFolderStatus.kind === 'warning'
+                      ? 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
+                      : 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
+                }`}
+              >
+                {extraFolderStatus.kind === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#15803d]" />
+                ) : (
+                  <AlertTriangle
+                    className={`h-4 w-4 shrink-0 mt-0.5 ${
+                      extraFolderStatus.kind === 'error' ? 'text-[#dc2626]' : 'text-[#d97706]'
+                    }`}
+                  />
+                )}
+                <span className="leading-[1.45]">{extraFolderStatus.message}</span>
+              </div>
+            )}
+
             <ExtraRequiredFilesSection
+              title="Required Data Folder"
+              folderName={extraFolderName}
+              showAllSlots
               referenceFiles={referenceFiles}
               referenceLoading={referenceLoading}
               referenceProgress={referenceProgress}

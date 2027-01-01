@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Clock,
   FileSpreadsheet,
   FolderOpen,
@@ -29,6 +30,9 @@ export interface ExtraRequiredFilesSectionProps {
   referenceProgress?: Partial<Record<ExtraRequiredRole, ExtraRequiredProgressLike | null>>;
   referenceErrors: Partial<Record<ExtraRequiredRole, string | null>>;
   extraFolderPaths?: Partial<Record<ExtraRequiredRole, string>>;
+  title?: string;
+  folderName?: string | null;
+  showAllSlots?: boolean;
   headerRight?: React.ReactNode;
 }
 
@@ -38,14 +42,19 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
   referenceProgress,
   referenceErrors,
   extraFolderPaths,
+  title = 'Extra Required Files',
+  folderName,
+  showAllSlots = false,
   headerRight,
 }) => {
   const loadedCount = EXTRA_REQUIRED_FILE_SLOTS.filter((slot) =>
     Boolean(referenceFiles[slot.role])
   ).length;
-  const activeSlots = EXTRA_REQUIRED_FILE_SLOTS.filter(({ role }) =>
-    Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
-  );
+  const activeSlots = showAllSlots
+    ? EXTRA_REQUIRED_FILE_SLOTS
+    : EXTRA_REQUIRED_FILE_SLOTS.filter(({ role }) =>
+        Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
+      );
 
   return (
     <section className="w-full rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
@@ -53,11 +62,19 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
         <div className="flex items-center gap-2 min-w-0">
           <FolderOpen className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
           <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
-            Extra Required Files
+            {title}
           </h3>
           <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
-            · {loadedCount}/{EXTRA_REQUIRED_FILE_SLOTS.length} loaded
+            · {loadedCount}/{EXTRA_REQUIRED_FILE_SLOTS.length} {showAllSlots ? 'matched' : 'loaded'}
           </span>
+          {folderName && (
+            <span
+              className="text-[11px] font-mono text-[#475569] truncate max-w-[240px]"
+              title={folderName}
+            >
+              · {folderName}
+            </span>
+          )}
         </div>
         {headerRight}
       </div>
@@ -69,14 +86,16 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
           <table className="w-full border-collapse text-left text-xs">
             <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
               <tr>
+                {showAllSlots && <th className="px-4 py-2 font-semibold">Required File</th>}
                 <th className="px-4 py-2 font-semibold">File Name</th>
+                {showAllSlots && <th className="px-4 py-2 font-semibold">Status</th>}
                 <th className="px-4 py-2 font-semibold text-right">File Size</th>
                 <th className="px-4 py-2 font-semibold">Format</th>
                 <th className="px-4 py-2 font-semibold text-right">Row Count</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f1f5f9]">
-              {activeSlots.map(({ role, title }) => {
+              {activeSlots.map(({ role, title: slotTitle }) => {
                 const refMeta = referenceFiles[role];
                 const loading = Boolean(referenceLoading[role]);
                 const prog = referenceProgress?.[role];
@@ -86,13 +105,14 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                 if (loading) {
                   return (
                     <tr key={role} className="bg-[#f0fdf4]/50">
-                      <td colSpan={4} className="px-4 py-2.5">
+                      <td colSpan={showAllSlots ? 6 : 4} className="px-4 py-2.5">
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2 text-xs text-[#15803d]">
                             <span className="inline-flex items-center gap-2 min-w-0 font-medium">
                               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                               <span className="truncate text-[#0f172a]">
-                                {prog?.fileName || title}
+                                {showAllSlots ? `${slotTitle}: ` : ''}
+                                {prog?.fileName || slotTitle}
                               </span>
                             </span>
                             <span className="font-mono text-[11px] font-semibold tabular-nums shrink-0">
@@ -113,14 +133,27 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
 
                 return (
                   <tr key={role} className="hover:bg-[#f8fafc]">
+                    {showAllSlots && (
+                      <td className="px-4 py-3 font-semibold text-[#334155] whitespace-nowrap">
+                        {slotTitle}
+                      </td>
+                    )}
                     <td
                       className="px-4 py-3 font-medium text-[#0f172a]"
-                      title={extraFolderPaths?.[role] || refMeta?.fileName || title}
+                      title={extraFolderPaths?.[role] || refMeta?.fileName || slotTitle}
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                        <span className="truncate max-w-[420px]">
-                          {refMeta?.fileName || title}
+                        <FileSpreadsheet
+                          className={`h-4 w-4 shrink-0 ${
+                            refMeta ? 'text-[#15803d]' : 'text-[#94a3b8]'
+                          }`}
+                        />
+                        <span
+                          className={`truncate max-w-[420px] ${
+                            refMeta ? 'text-[#0f172a]' : 'text-[#94a3b8] font-normal'
+                          }`}
+                        >
+                          {refMeta?.fileName || (showAllSlots ? 'Not detected' : slotTitle)}
                         </span>
                       </div>
                       {errMsg && (
@@ -130,6 +163,25 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                         </p>
                       )}
                     </td>
+                    {showAllSlots && (
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {errMsg ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#dc2626]">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            Error
+                          </span>
+                        ) : refMeta ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            Matched
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-medium text-[#94a3b8]">
+                            {folderName ? 'Missing' : 'Pending'}
+                          </span>
+                        )}
+                      </td>
+                    )}
                     <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
                       {refMeta ? formatBytes(refMeta.fileSize) : '—'}
                     </td>

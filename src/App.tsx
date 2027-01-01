@@ -2609,7 +2609,7 @@ export default function App() {
         const message =
           spreadsheetCount === 0
             ? `${folderPrefix}No .xlsx, .xls, or .csv files found in that selection.`
-            : `${folderPrefix}No matching Extra Required Files found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}.`;
+            : `${folderPrefix}No matching required data files found among ${spreadsheetCount} spreadsheet${spreadsheetCount === 1 ? '' : 's'}.`;
         setExtraFolderStatus({
           kind: 'error',
           folderName: picked.folderName,
@@ -5304,10 +5304,19 @@ export default function App() {
         >
           <DropzoneView
             onFileSelected={handleFileSelected}
-            onSelectExtraRequiredFiles={handleSelectReferenceFolder}
+            onSelectRequiredDataFolder={handleSelectReferenceFolder}
             isParsing={isParsing}
             progress={parseProgress}
             error={parseError}
+            referenceFiles={referenceFiles}
+            referenceLoading={referenceLoading}
+            referenceProgress={referenceProgress}
+            referenceErrors={referenceErrors}
+            extraFolderName={extraFolderName}
+            extraFolderPaths={extraFolderPaths}
+            extraFolderStatus={extraFolderStatus}
+            allCityColdFixed={allCityColdFixed}
+            onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
           />
         </div>
       ) : (

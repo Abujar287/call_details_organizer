@@ -622,7 +622,7 @@ export function classifyReferenceFileRole(fileName: string): ReferenceFileRole |
   if (/metabase[\s_-]*dnd(?:[\s_-]*list)?/i.test(fileName)) {
     return 'metabaseDnd';
   }
-  if (/kam[\s_-]*tagged(?:[\s_-]*customer)?(?:[\s_-]*list)?/i.test(fileName)) {
+  if (/(?:k|c)am[\s_-]*tagged(?:[\s_-]*customer)?(?:[\s_-]*list)?/i.test(fileName)) {
     return 'kamTagged';
   }
   if (/manual[\s_-]*exclude(?:[\s_-]*list)?/i.test(fileName)) {

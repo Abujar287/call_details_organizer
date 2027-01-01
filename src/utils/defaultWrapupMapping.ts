@@ -30,6 +30,11 @@ export const DEFAULT_WRAPUP_MAPPING: WrapupMapping = {
   "After sales service": "After Sales Service",
   "All_Wallet Issue SP": "All Wallet Issue SP",
   "Ambulance Service_Comp": "Ambulance Service",
+  "Auto Dial": "No Answer",
+  "Auto Dialed": "No Answer",
+  "Auto-Dial": "No Answer",
+  "AutoDial": "No Answer",
+  "Auto_Dial": "No Answer",
   "Bathroom Deep Cleaning_Comp": "Bathroom Deep Cleaning",
   "Bathroom Deep Cleaning_Qry": "Bathroom Deep Cleaning",
   "Bathroom Deep Cleaning_Req": "Bathroom Deep Cleaning",
@@ -37,7 +42,13 @@ export const DEFAULT_WRAPUP_MAPPING: WrapupMapping = {
   "Bill Update by SP-Req": "Bill Update By SP",
   "Body Massage for Men": "Body Massage For Men",
   "Busy": "Busy Call Back Later",
+  "Busy - Auto": "Busy Call Back Later",
   "Busy Auto": "Busy Call Back Later",
+  "Busy Auto Dial": "Busy Call Back Later",
+  "Busy AutoDial": "Busy Call Back Later",
+  "Busy Call Back Later Auto": "Busy Call Back Later",
+  "Busy-Auto": "Busy Call Back Later",
+  "Busy_Auto": "Busy Call Back Later",
   "Busy Did not Talk": "Busy Did Not Talk",
   "Busy Did not Talk, Not Required Now": "Busy Did Not Talk",
   "Service_Busy Did not Talk": "Busy Did Not Talk",
@@ -63,11 +74,19 @@ export const DEFAULT_WRAPUP_MAPPING: WrapupMapping = {
   "Complaint_Tranfer to sManager": "Complaint Transfer To sManager",
   "Customer busy": "Customer Busy",
   "Customer": "Customer Call",
+  "Disconnected Auto": "Disconnected Call",
+  "Disconnected Auto Dial": "Disconnected Call",
+  "Disconnected AutoDial": "Disconnected Call",
+  "Disconnected Call Auto": "Disconnected Call",
   "Disconnected? Call": "Disconnected Call",
   "Disconnected? Call, Not Required Now": "Disconnected Call",
   "Disconnected? Call, Order Placed": "Disconnected Call",
   "Disconnected Number": "Disconnected Call",
+  "Disconnected Number - Auto": "Disconnected Call",
   "Disconnected Number Auto": "Disconnected Call",
+  "Disconnected Number Auto Dial": "Disconnected Call",
+  "Disconnected Number AutoDial": "Disconnected Call",
+  "Disconnected Number-Auto": "Disconnected Call",
   "Disconnected?all": "Disconnected Call",
   "Disconnected?Call": "Disconnected Call",
   "Service_Disconnected Call": "Disconnected Call",
@@ -128,7 +147,14 @@ export const DEFAULT_WRAPUP_MAPPING: WrapupMapping = {
   "Microwave Oven Repair_Qry": "Microwave Oven Repair",
   "Microwave_Oven Repair": "Microwave Oven Repair",
   "MSME-sManager App-Query": "MSME-sManager App",
+  "No Answer - Auto": "No Answer",
+  "No Answer - Auto Dial": "No Answer",
+  "No Answer - AutoDial": "No Answer",
+  "No Answer Auto": "No Answer",
+  "No Answer Auto Dial": "No Answer",
   "No Answer AutoDial": "No Answer",
+  "No Answer-Auto": "No Answer",
+  "No Answer_Auto": "No Answer",
   "No Answer, No Answer": "No Answer",
   "No Answer, Not Required Now": "No Answer",
   "No Answer, Order Placed": "No Answer",
@@ -297,6 +323,11 @@ export const DEFAULT_WRAPUP_CANONICAL_RULES: WrapupMapping = {
   "All_Wallet Issue SP": "All Wallet Issue SP",
   "Ambulance Service_Comp": "Ambulance Service",
   "Auto Close": "Auto Close",
+  "Auto Dial": "No Answer",
+  "Auto Dialed": "No Answer",
+  "Auto-Dial": "No Answer",
+  "AutoDial": "No Answer",
+  "Auto_Dial": "No Answer",
   "Bathroom Deep Cleaning": "Bathroom Deep Cleaning",
   "Bathroom Deep Cleaning_Comp": "Bathroom Deep Cleaning",
   "Bathroom Deep Cleaning_Qry": "Bathroom Deep Cleaning",
@@ -307,8 +338,14 @@ export const DEFAULT_WRAPUP_CANONICAL_RULES: WrapupMapping = {
   "Bill Update by SP-Req": "Bill Update By SP",
   "Body Massage for Men": "Body Massage For Men",
   "Busy": "Busy Call Back Later",
+  "Busy - Auto": "Busy Call Back Later",
   "Busy Auto": "Busy Call Back Later",
+  "Busy Auto Dial": "Busy Call Back Later",
+  "Busy AutoDial": "Busy Call Back Later",
   "Busy Call Back Later": "Busy Call Back Later",
+  "Busy Call Back Later Auto": "Busy Call Back Later",
+  "Busy-Auto": "Busy Call Back Later",
+  "Busy_Auto": "Busy Call Back Later",
   "Busy Did not Talk": "Busy Did Not Talk",
   "Busy Did not Talk, Not Required Now": "Busy Did Not Talk",
   "Service_Busy Did not Talk": "Busy Did Not Talk",
@@ -350,12 +387,20 @@ export const DEFAULT_WRAPUP_CANONICAL_RULES: WrapupMapping = {
   "Decline SP-Unreachable": "Decline SP-Unreachable",
   "Decline-Customer": "Decline-Customer",
   "Desktop Servicing": "Desktop Servicing",
+  "Disconnected Auto": "Disconnected Call",
+  "Disconnected Auto Dial": "Disconnected Call",
+  "Disconnected AutoDial": "Disconnected Call",
   "Disconnected Call": "Disconnected Call",
+  "Disconnected Call Auto": "Disconnected Call",
   "Disconnected? Call": "Disconnected Call",
   "Disconnected? Call, Not Required Now": "Disconnected Call",
   "Disconnected? Call, Order Placed": "Disconnected Call",
   "Disconnected Number": "Disconnected Call",
+  "Disconnected Number - Auto": "Disconnected Call",
   "Disconnected Number Auto": "Disconnected Call",
+  "Disconnected Number Auto Dial": "Disconnected Call",
+  "Disconnected Number AutoDial": "Disconnected Call",
+  "Disconnected Number-Auto": "Disconnected Call",
   "Disconnected?all": "Disconnected Call",
   "Disconnected?Call": "Disconnected Call",
   "Service_Disconnected Call": "Disconnected Call",
@@ -438,7 +483,14 @@ export const DEFAULT_WRAPUP_CANONICAL_RULES: WrapupMapping = {
   "MSME-sManager App-Query": "MSME-sManager App",
   "Never Call Again": "Never Call Again",
   "No Answer": "No Answer",
+  "No Answer - Auto": "No Answer",
+  "No Answer - Auto Dial": "No Answer",
+  "No Answer - AutoDial": "No Answer",
+  "No Answer Auto": "No Answer",
+  "No Answer Auto Dial": "No Answer",
   "No Answer AutoDial": "No Answer",
+  "No Answer-Auto": "No Answer",
+  "No Answer_Auto": "No Answer",
   "No Answer, No Answer": "No Answer",
   "No Answer, Not Required Now": "No Answer",
   "No Answer, Order Placed": "No Answer",
@@ -594,24 +646,85 @@ function normalizeWrapupKey(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+function normalizeWrapupLooseKey(raw: string): string {
+  return raw.trim().replace(/[\s_-]+/g, ' ').toLowerCase();
+}
+
 const DEFAULT_WRAPUP_NORMALIZED_MAP = new Map<string, string>();
+const DEFAULT_WRAPUP_LOOSE_MAP = new Map<string, string>();
 for (const [k, v] of Object.entries(DEFAULT_WRAPUP_CANONICAL_RULES)) {
   const nk = normalizeWrapupKey(k);
   if (nk && !DEFAULT_WRAPUP_NORMALIZED_MAP.has(nk)) {
     DEFAULT_WRAPUP_NORMALIZED_MAP.set(nk, v);
   }
+  const lk = normalizeWrapupLooseKey(k);
+  if (lk && !DEFAULT_WRAPUP_LOOSE_MAP.has(lk)) {
+    DEFAULT_WRAPUP_LOOSE_MAP.set(lk, v);
+  }
 }
 
 /**
  * Returns the canonical mapped Wrap-up label from the default mapping table
- * (exact match first, then case/whitespace-normalized match), or undefined if unknown.
+ * (exact match first, then case/whitespace-normalized match, then separator-normalized match),
+ * or undefined if unknown.
  */
 export function getDefaultWrapupTarget(raw: string): string | undefined {
   if (!raw) return undefined;
   if (Object.prototype.hasOwnProperty.call(DEFAULT_WRAPUP_CANONICAL_RULES, raw)) {
     return DEFAULT_WRAPUP_CANONICAL_RULES[raw];
   }
-  return DEFAULT_WRAPUP_NORMALIZED_MAP.get(normalizeWrapupKey(raw));
+  const nk = normalizeWrapupKey(raw);
+  if (!nk) return undefined;
+  const direct = DEFAULT_WRAPUP_NORMALIZED_MAP.get(nk);
+  if (direct !== undefined) return direct;
+  return DEFAULT_WRAPUP_LOOSE_MAP.get(normalizeWrapupLooseKey(raw));
+}
+
+const CUSTOM_WRAPUP_NORM_CACHE = new WeakMap<WrapupMapping, Map<string, string>>();
+
+function getCustomNormMap(customMap: WrapupMapping): Map<string, string> {
+  let cached = CUSTOM_WRAPUP_NORM_CACHE.get(customMap);
+  if (cached) return cached;
+  cached = new Map<string, string>();
+  for (const [k, v] of Object.entries(customMap)) {
+    if (typeof v !== 'string') continue;
+    const nk = normalizeWrapupKey(k);
+    if (nk && !cached.has(nk)) cached.set(nk, v);
+  }
+  CUSTOM_WRAPUP_NORM_CACHE.set(customMap, cached);
+  return cached;
+}
+
+/**
+ * Resolves a raw Disposition / Wrap-Up value to its single unified canonical label,
+ * honoring explicit customMap overrides first and falling back to default canonical
+ * and Auto/Dial consolidation rules.
+ */
+export function resolveConsolidatedDisposition(
+  raw: string | null | undefined,
+  customMap?: WrapupMapping | null
+): string {
+  if (!raw) return '';
+  const clean = raw.trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+
+  if (customMap) {
+    if (Object.prototype.hasOwnProperty.call(customMap, raw)) {
+      const v = customMap[raw];
+      return typeof v === 'string' ? v.trim().replace(/\s+/g, ' ') : clean;
+    }
+    if (Object.prototype.hasOwnProperty.call(customMap, clean)) {
+      const v = customMap[clean];
+      return typeof v === 'string' ? v.trim().replace(/\s+/g, ' ') : clean;
+    }
+    const normHit = getCustomNormMap(customMap).get(normalizeWrapupKey(clean));
+    if (normHit !== undefined) {
+      return normHit.trim().replace(/\s+/g, ' ');
+    }
+  }
+
+  const def = getDefaultWrapupTarget(clean);
+  return def !== undefined ? def : clean;
 }
 
 const WRAPUP_MAP_STORAGE_KEY = 'telesales_wrapup_custom_map_v1';

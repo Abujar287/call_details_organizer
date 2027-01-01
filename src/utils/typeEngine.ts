@@ -20,6 +20,7 @@ import {
   normalizeHeaderKey,
   normalizeWhitespace,
 } from './formatters';
+import { getDefaultWrapupTarget } from './defaultWrapupMapping';
 import { isValidNormalizedMsisdn, normalizeValidMsisdn } from './msisdn';
 import {
   MONTHS,
@@ -273,13 +274,18 @@ function lookupWrapupValue(
   tables: WrapupLookupTables | null,
   raw: string
 ): string | undefined {
-  if (tables === null) return undefined;
-  const direct = tables.exact.get(raw);
-  if (direct !== undefined) return direct;
-  if (!raw) return undefined;
-  const nk = raw.trim().replace(/\s+/g, ' ').toLowerCase();
-  if (!nk) return undefined;
-  return tables.norm.get(nk);
+  if (tables !== null) {
+    const direct = tables.exact.get(raw);
+    if (direct !== undefined) return direct;
+    if (raw) {
+      const nk = raw.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (nk) {
+        const normHit = tables.norm.get(nk);
+        if (normHit !== undefined) return normHit;
+      }
+    }
+  }
+  return raw ? getDefaultWrapupTarget(raw) : undefined;
 }
 
 export function hasSignificantLeadingZero(s: string): boolean {

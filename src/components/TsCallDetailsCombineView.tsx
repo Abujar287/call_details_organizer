@@ -20,15 +20,17 @@ import {
 } from 'lucide-react';
 import { formatBytes, getTodayYmd } from '../utils/formatters';
 import {
-  autoMapCustomerSourceFolder,
   buildCustomerSourceDataset,
   buildCustomerStatusLookup,
   detectCustomerSourceRoleFromFileName,
+  discoverCustomerSourceFiles,
+  parseCustomerSourceFile,
   type CustomerSourceFileEntry,
+  type DiscoveredCustomerSourceFile,
 } from '../utils/customerSource';
 import {
   computeTsExportDefaultNames,
-  countFileDataRows,
+  countFileDataRowsFastOnly,
   DEFAULT_GLOBAL_COLUMN_FORMATS,
   discoverTsCallDetailsFilesWithSummary,
   ensureGlobalFormatsForSheets,
@@ -110,10 +112,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const [rawFiles, setRawFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Extra Required Files gate (auto-mapped from selected folder)
-  const [allCityColdFile, setAllCityColdFile] = useState<CustomerSourceFileEntry | null>(null);
-  const [mainCohortFile, setMainCohortFile] = useState<CustomerSourceFileEntry | null>(null);
-  const [extraFilesLoading, setExtraFilesLoading] = useState(false);
+  // Extra Required Files staged metadata (parsed only when Process is clicked)
+  const [selectedAllCityCold, setSelectedAllCityCold] =
+    useState<DiscoveredCustomerSourceFile | null>(null);
+  const [selectedMainCohort, setSelectedMainCohort] =
+    useState<DiscoveredCustomerSourceFile | null>(null);
+  const [extraFileRowCounts, setExtraFileRowCounts] = useState<{
+    mainCohort?: number;
+    allCityCold?: number;
+  }>({});
+  const [extraFileStatus, setExtraFileStatus] = useState<{
+    mainCohort?: TsFileProcessStatus;
+    allCityCold?: TsFileProcessStatus;
+  }>({});
 
   const [fileRowCounts, setFileRowCounts] = useState<Record<string, number>>({});
   const [countingIds, setCountingIds] = useState<Record<string, boolean>>({});
@@ -166,8 +177,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setStartDate(today);
       setEndDate(today);
       setRawFiles([]);
-      setAllCityColdFile(null);
-      setMainCohortFile(null);
+      setSelectedAllCityCold(null);
+      setSelectedMainCohort(null);
+      setExtraFileRowCounts({});
+      setExtraFileStatus({});
       setFileRowCounts({});
       setCountingIds({});
       countingActiveRef.current.clear();
@@ -185,26 +198,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   }, [resetSignal]);
 
-  const bothRequiredFilesLoaded = Boolean(allCityColdFile && mainCohortFile);
-
-  const customerSourceDataset = useMemo(() => {
-    if (!allCityColdFile || !mainCohortFile) return null;
-    return buildCustomerSourceDataset(allCityColdFile.rows, mainCohortFile.rows);
-  }, [allCityColdFile, mainCohortFile]);
-
-  const customerStatusLookup = useMemo(() => {
-    if (!customerSourceDataset) return undefined;
-    return buildCustomerStatusLookup(customerSourceDataset);
-  }, [customerSourceDataset]);
-
   const callDetailsCandidateFiles = useMemo(() => {
     const extraFileRefs = new Set<File>();
-    if (allCityColdFile?.file) extraFileRefs.add(allCityColdFile.file);
-    if (mainCohortFile?.file) extraFileRefs.add(mainCohortFile.file);
+    if (selectedAllCityCold?.file) extraFileRefs.add(selectedAllCityCold.file);
+    if (selectedMainCohort?.file) extraFileRefs.add(selectedMainCohort.file);
     return rawFiles.filter(
       (f) => !extraFileRefs.has(f) && detectCustomerSourceRoleFromFileName(f.name) === null
     );
-  }, [rawFiles, allCityColdFile, mainCohortFile]);
+  }, [rawFiles, selectedAllCityCold, selectedMainCohort]);
 
   const discoverySummary = useMemo(
     () => discoverTsCallDetailsFilesWithSummary(callDetailsCandidateFiles, startDate, endDate, 12),
@@ -213,15 +214,43 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
   const inRangeFiles = discoverySummary.matchedFiles;
+  const hasBothExtraFiles = selectedMainCohort !== null && selectedAllCityCold !== null;
+  const canProcess = inRangeFiles.length > 0 || hasBothExtraFiles;
 
-  // Lazily count rows for matched in-range files so Row Count column fills accurately
+  // Lightweight dry-run row counting (CSV LF / XLSX dimension metadata only; never full parse)
   useEffect(() => {
-    if (inRangeFiles.length === 0) return;
     let cancelled = false;
+
+    const countExtra = async () => {
+      if (selectedMainCohort && extraFileRowCounts.mainCohort === undefined) {
+        const c = await countFileDataRowsFastOnly(selectedMainCohort).catch(() => null);
+        if (!cancelled) {
+          setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: c ?? -1 }));
+        }
+      }
+      if (selectedAllCityCold && extraFileRowCounts.allCityCold === undefined) {
+        const c = await countFileDataRowsFastOnly(selectedAllCityCold).catch(() => null);
+        if (!cancelled) {
+          setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: c ?? -1 }));
+        }
+      }
+    };
+    void countExtra();
+
+    if (inRangeFiles.length === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const pending = inRangeFiles.filter(
       (f) => fileRowCounts[f.id] === undefined && !countingActiveRef.current.has(f.id)
     );
-    if (pending.length === 0) return;
+    if (pending.length === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
 
     for (const f of pending) countingActiveRef.current.add(f.id);
     setCountingIds((prev) => {
@@ -234,9 +263,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       for (const f of pending) {
         if (cancelled) break;
         try {
-          const count = await countFileDataRows(f);
+          const count = await countFileDataRowsFastOnly(f);
           if (!cancelled) {
-            setFileRowCounts((prev) => ({ ...prev, [f.id]: count }));
+            setFileRowCounts((prev) => ({ ...prev, [f.id]: count ?? -1 }));
           }
         } catch {
           if (!cancelled) {
@@ -258,7 +287,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     return () => {
       cancelled = true;
     };
-  }, [inRangeFiles, fileRowCounts]);
+  }, [inRangeFiles, fileRowCounts, selectedMainCohort, selectedAllCityCold, extraFileRowCounts]);
 
   const targetStatusSheet = useMemo(() => {
     if (combinedSheets.length === 0) return null;
@@ -386,7 +415,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       .filter(({ col }) => !q || col.name.toLowerCase().includes(q));
   }, [activeSheet, columnSearch]);
 
-  const handleFilesAdded = async (fileList: FileList | File[], isFolder: boolean) => {
+  // Selection / Dry-Run Only on Folder or File Pick (no parsing, uploading, or pipeline run)
+  const handleFilesAdded = (fileList: FileList | File[], isFolder: boolean) => {
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
     setError(null);
@@ -394,6 +424,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setFileRowCounts({});
     setCountingIds({});
     setFileProcessMap({});
+    setExtraFileRowCounts({});
+    setExtraFileStatus({});
     setCombinedSheets([]);
     setSelectedSheetKey('');
     setCombineDiagnostics(null);
@@ -403,40 +435,32 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setPage(1);
     countingActiveRef.current.clear();
 
-    setExtraFilesLoading(true);
-    let mappedAllCity: CustomerSourceFileEntry | null = isFolder ? null : allCityColdFile;
-    let mappedMainCohort: CustomerSourceFileEntry | null = isFolder ? null : mainCohortFile;
-    try {
-      const mapped = await autoMapCustomerSourceFolder(arr);
-      if (mapped.allCityCold) mappedAllCity = mapped.allCityCold;
-      if (mapped.mainCohort) mappedMainCohort = mapped.mainCohort;
-      setAllCityColdFile(mappedAllCity);
-      setMainCohortFile(mappedMainCohort);
-      if (mapped.errors.length > 0) {
-        setError(mapped.errors.join(' · '));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to inspect selected folder/files.');
-    } finally {
-      setExtraFilesLoading(false);
-    }
+    const discovered = discoverCustomerSourceFiles(arr);
+    const nextAllCity = discovered.allCityCold ?? (isFolder ? null : selectedAllCityCold);
+    const nextMainCohort = discovered.mainCohort ?? (isFolder ? null : selectedMainCohort);
+    setSelectedAllCityCold(nextAllCity);
+    setSelectedMainCohort(nextMainCohort);
 
     const extraFileRefs = new Set<File>();
-    if (mappedAllCity?.file) extraFileRefs.add(mappedAllCity.file);
-    if (mappedMainCohort?.file) extraFileRefs.add(mappedMainCohort.file);
+    if (nextAllCity?.file) extraFileRefs.add(nextAllCity.file);
+    if (nextMainCohort?.file) extraFileRefs.add(nextMainCohort.file);
     const callCandidates = arr.filter(
       (f) => !extraFileRefs.has(f) && detectCustomerSourceRoleFromFileName(f.name) === null
     );
     const summary = discoverTsCallDetailsFilesWithSummary(callCandidates, startDate, endDate, 5);
-    if (summary.rangeError) {
+    if (summary.rangeError && summary.matchedCount === 0 && !(nextAllCity && nextMainCohort)) {
       setError(summary.rangeError);
-    } else if (summary.matchedCount > 0 || (mappedAllCity && mappedMainCohort)) {
-      const extraStatus =
-        mappedAllCity && mappedMainCohort
-          ? 'Both Main Cohort & All City Cold loaded'
-          : 'Missing required mapping file(s)';
+    } else if (summary.matchedCount > 0) {
+      const extraNote =
+        nextAllCity && nextMainCohort
+          ? 'Main Cohort & All City Cold matched'
+          : 'Extra required mapping file(s) pending';
       onShowToast?.(
-        `Matched ${summary.matchedCount} call detail file(s); ${extraStatus}.`
+        `Dry-run ready: ${summary.matchedCount} call detail file(s) matched (${extraNote}). Click Process to start.`
+      );
+    } else if (nextAllCity && nextMainCohort) {
+      onShowToast?.(
+        'Dry-run ready: Main Cohort & All City Cold matched. Click Process to build customer_status table.'
       );
     }
   };
@@ -450,23 +474,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
+  // Processing / Parsing / Cross-Checking / Pipeline starts ONLY here when user clicks Process
   const handleProcess = async () => {
     setError(null);
-    if (!bothRequiredFilesLoaded || !customerSourceDataset) {
-      setError(
-        'Main Cohort and All City Cold mapping files were not found in the selected folder/files.'
-      );
-      return;
-    }
     if (rawFiles.length === 0) {
-      setError('Please select a folder or files first.');
+      setError('Please select Call Details & Required Data Folder or files first.');
       return;
     }
-    if (discoverySummary.rangeError) {
+    if (discoverySummary.rangeError && inRangeFiles.length > 0) {
       setError(discoverySummary.rangeError);
       return;
     }
-    if (inRangeFiles.length === 0) {
+    if (inRangeFiles.length === 0 && !hasBothExtraFiles) {
       return;
     }
 
@@ -476,60 +495,205 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       initialMap[f.id] = { percent: 0, status: 'pending' };
     }
     setFileProcessMap(initialMap);
+
+    let mcState: TsFileProcessStatus = { percent: 0, status: 'pending' };
+    let acState: TsFileProcessStatus = { percent: 0, status: 'pending' };
+    setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+
+    const totalSteps = 2 + inRangeFiles.length;
     setProcessProgress({
-      phase: 'Starting…',
+      phase: 'Preparing files…',
       fileIndex: 0,
-      totalFiles: inRangeFiles.length,
+      totalFiles: totalSteps,
       fileName: '',
-      percent: 0,
+      percent: 1,
       rowsLoaded: 0,
     });
 
     try {
-      const { sheets, fileRowCounts: exactCounts, diagnostics } = await processAndCombineTsWorkbooks(
-        inRangeFiles,
-        globalFormats,
-        setProcessProgress,
-        (fileId, st) => {
-          setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
-        },
-        customerStatusLookup
-      );
-      if (sheets.length === 0) {
-        setError('Matched files did not contain any readable sheets with data.');
+      // 1. Resolve exact Main Cohort.xlsx & All City Cold.csv from staged selection or rawFiles
+      let targetAllCity = selectedAllCityCold;
+      let targetMainCohort = selectedMainCohort;
+      if (!targetAllCity || !targetMainCohort) {
+        const fallbackDisc = discoverCustomerSourceFiles(rawFiles);
+        if (!targetAllCity && fallbackDisc.allCityCold) {
+          targetAllCity = fallbackDisc.allCityCold;
+          setSelectedAllCityCold(fallbackDisc.allCityCold);
+        }
+        if (!targetMainCohort && fallbackDisc.mainCohort) {
+          targetMainCohort = fallbackDisc.mainCohort;
+          setSelectedMainCohort(fallbackDisc.mainCohort);
+        }
+      }
+
+      if (!targetAllCity || !targetMainCohort) {
+        mcState = { percent: 0, status: targetMainCohort ? 'pending' : 'error' };
+        acState = { percent: 0, status: targetAllCity ? 'pending' : 'error' };
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        const missing: string[] = [];
+        if (!targetMainCohort) missing.push('Main Cohort.xlsx');
+        if (!targetAllCity) missing.push('All City Cold.csv');
+        setError(
+          `Missing required mapping file(s) in selected folder/files: ${missing.join(', ')}.`
+        );
         return;
       }
 
-      // Include deduplicated customer_source tab (All City Cold priority over Main Cohort)
-      const csRows: string[][] = customerSourceDataset.rows.map(([msisdn, source]) => [
+      // Continuous overall byte-weighted progress model across Main Cohort + All City Cold + Call Details + Merge
+      const wMain = Math.max(100_000, targetMainCohort.fileSize);
+      const wAllCity = Math.max(100_000, targetAllCity.fileSize);
+      const callWeightMap = new Map<string, number>();
+      let wCallsTotal = 0;
+      for (const f of inRangeFiles) {
+        const w = Math.max(100_000, f.size);
+        callWeightMap.set(f.id, w);
+        wCallsTotal += w;
+      }
+      const wMerge =
+        inRangeFiles.length > 0
+          ? Math.max(100_000, Math.round((wMain + wAllCity + wCallsTotal) * 0.06))
+          : Math.max(50_000, Math.round((wMain + wAllCity) * 0.04));
+      const totalWeight = Math.max(1, wMain + wAllCity + wCallsTotal + wMerge);
+
+      // Step 1: Parse Main Cohort.xlsx FIRST with live row & overall percentage
+      mcState = { percent: 2, status: 'processing' };
+      setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+      let mainCohortEntry: CustomerSourceFileEntry;
+      try {
+        mainCohortEntry = await parseCustomerSourceFile(
+          targetMainCohort.file,
+          'mainCohort',
+          ({ percent, rowsLoaded }) => {
+            const p = Math.max(2, Math.min(99, percent));
+            mcState = {
+              percent: p,
+              status: 'processing',
+              rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+            };
+            setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+            if (rowsLoaded > 0) {
+              setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: rowsLoaded }));
+            }
+            const overallPct = Math.max(
+              1,
+              Math.min(98, Math.round((((p / 100) * wMain) / totalWeight) * 100))
+            );
+            setProcessProgress({
+              phase: `Reading ${targetMainCohort!.fileName}…`,
+              fileIndex: 1,
+              totalFiles: totalSteps,
+              fileName: targetMainCohort!.fileName,
+              percent: overallPct,
+              rowsLoaded,
+            });
+          }
+        );
+        mcState = {
+          percent: 100,
+          status: 'done',
+          rows: mainCohortEntry.validRowCount,
+        };
+        setExtraFileRowCounts((prev) => ({
+          ...prev,
+          mainCohort: mainCohortEntry.validRowCount,
+        }));
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+      } catch (err) {
+        mcState = { ...mcState, status: 'error' };
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        throw err;
+      }
+
+      // Step 2: Parse All City Cold.csv SECOND (Lead_Source only) with live row & overall percentage
+      acState = { percent: 2, status: 'processing' };
+      setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+      let allCityEntry: CustomerSourceFileEntry;
+      try {
+        allCityEntry = await parseCustomerSourceFile(
+          targetAllCity.file,
+          'allCityCold',
+          ({ percent, rowsLoaded }) => {
+            const p = Math.max(2, Math.min(99, percent));
+            acState = {
+              percent: p,
+              status: 'processing',
+              rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+            };
+            setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+            if (rowsLoaded > 0) {
+              setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: rowsLoaded }));
+            }
+            const overallPct = Math.max(
+              1,
+              Math.min(98, Math.round(((wMain + (p / 100) * wAllCity) / totalWeight) * 100))
+            );
+            setProcessProgress({
+              phase: `Reading ${targetAllCity!.fileName}…`,
+              fileIndex: 2,
+              totalFiles: totalSteps,
+              fileName: targetAllCity!.fileName,
+              percent: overallPct,
+              rowsLoaded: mainCohortEntry.validRowCount + rowsLoaded,
+            });
+          }
+        );
+        acState = {
+          percent: 100,
+          status: 'done',
+          rows: allCityEntry.validRowCount,
+        };
+        setExtraFileRowCounts({
+          mainCohort: mainCohortEntry.validRowCount,
+          allCityCold: allCityEntry.validRowCount,
+        });
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+      } catch (err) {
+        acState = { ...acState, status: 'error' };
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        throw err;
+      }
+
+      const baseExtraRows = mainCohortEntry.validRowCount + allCityEntry.validRowCount;
+      setProcessProgress({
+        phase: 'Building merged customer_status table…',
+        fileIndex: 2,
+        totalFiles: totalSteps,
+        fileName: '',
+        percent: Math.min(99, Math.round(((wMain + wAllCity) / totalWeight) * 100)),
+        rowsLoaded: baseExtraRows,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      const csDataset = buildCustomerSourceDataset(allCityEntry.rows, mainCohortEntry.rows);
+      const csLookup = buildCustomerStatusLookup(csDataset);
+
+      // Unified customer_status table (All City Cold Lead_Source priority over Main Cohort Customer_Status_Details)
+      const csRows: string[][] = csDataset.rows.map(([msisdn, status]) => [
         String(msisdn),
-        source,
+        status,
       ]);
-      const customerSourceSheet: CombinedSheetData = {
-        name: 'customer_source',
-        normalizedKey: 'customersource',
-        headers: ['ms_isdn', 'customer_source'],
+      const customerStatusSheet: CombinedSheetData = {
+        name: 'customer_status',
+        normalizedKey: 'customerstatus',
+        headers: ['MSISDN', 'customer_status'],
         rows: csRows,
-        rawRowCount: customerSourceDataset.totalInputRows,
+        rawRowCount: csDataset.totalInputRows,
         skippedEmptyRows: 0,
         parsedRowCount: csRows.length,
         separatorRowCount: 0,
         sourceFileCount: 2,
-        sourceFileNames: [
-          allCityColdFile?.fileName ?? 'All City Cold.csv',
-          mainCohortFile?.fileName ?? 'Main Cohort.xlsx',
-        ],
+        sourceFileNames: [allCityEntry.fileName, mainCohortEntry.fileName],
         sourceFiles: [],
         columns: [
           {
-            name: 'ms_isdn',
+            name: 'MSISDN',
             normalizedKey: 'msisdn',
             inferredFormat: 'int',
             overrideFormat: null,
           },
           {
-            name: 'customer_source',
-            normalizedKey: 'customersource',
+            name: 'customer_status',
+            normalizedKey: 'customerstatus',
             inferredFormat: 'str',
             overrideFormat: null,
           },
@@ -539,9 +703,84 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           csRows.slice(0, 300).map((r) => r[1]),
         ],
       };
+
+      // If no Call Details files matched, output the merged customer_status table directly
+      if (inRangeFiles.length === 0) {
+        setProcessProgress({
+          phase: 'Complete',
+          fileIndex: totalSteps,
+          totalFiles: totalSteps,
+          fileName: '',
+          percent: 100,
+          rowsLoaded: csRows.length,
+        });
+        const onlySourceSheets = [customerStatusSheet];
+        const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
+          onlySourceSheets,
+          globalFormats
+        );
+        if (globalsChanged) {
+          setGlobalFormats(syncedGlobals);
+          saveGlobalColumnFormats(syncedGlobals);
+        }
+        setApplyGlobally(true);
+        setCombinedSheets(onlySourceSheets);
+        setCombineDiagnostics(null);
+        setSelectedSheetKey('customerstatus');
+        setColumnFilters({});
+        setOpenFilterColIdx(null);
+        setColumnSearch('');
+        setPage(1);
+        setSubTab('combine');
+        onShowToast?.(
+          `Built customer_status table: ${csRows.length.toLocaleString()} unique MSISDN rows (All City Cold: ${csDataset.allCityCount.toLocaleString()}, Main Cohort: ${csDataset.mainCohortCount.toLocaleString()}).`
+        );
+        return;
+      }
+
+      // Step 3..N: Process all matched Call Details workbooks with MSISDN cross-check
+      const liveCallStates: Record<string, TsFileProcessStatus> = { ...initialMap };
+      let maxOverallPct = Math.round(((wMain + wAllCity) / totalWeight) * 100);
+      const computeCallOverallPct = (progPercent: number): number => {
+        let callsDoneWeight = 0;
+        for (const f of inRangeFiles) {
+          const pct = liveCallStates[f.id]?.percent ?? 0;
+          callsDoneWeight += (pct / 100) * (callWeightMap.get(f.id) ?? 100_000);
+        }
+        const mergeFrac = progPercent > 90 ? Math.min(1, (progPercent - 90) / 10) : 0;
+        const raw = Math.round(
+          ((wMain + wAllCity + callsDoneWeight + mergeFrac * wMerge) / totalWeight) * 100
+        );
+        maxOverallPct = Math.max(maxOverallPct, Math.min(100, raw));
+        return maxOverallPct;
+      };
+
+      const { sheets, fileRowCounts: exactCounts, diagnostics } = await processAndCombineTsWorkbooks(
+        inRangeFiles,
+        globalFormats,
+        (prog) =>
+          setProcessProgress({
+            phase: prog.phase,
+            fileIndex: Math.min(totalSteps, 2 + prog.fileIndex),
+            totalFiles: totalSteps,
+            fileName: prog.fileName,
+            percent: computeCallOverallPct(prog.percent),
+            rowsLoaded: baseExtraRows + prog.rowsLoaded,
+          }),
+        (fileId, st) => {
+          liveCallStates[fileId] = st;
+          setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
+        },
+        csLookup
+      );
+      if (sheets.length === 0) {
+        setError('Matched files did not contain any readable sheets with data.');
+        return;
+      }
+
       const allSheetsWithSource = [
-        ...sheets.filter((s) => s.normalizedKey !== 'customersource'),
-        customerSourceSheet,
+        ...sheets.filter((s) => s.normalizedKey !== 'customerstatus' && s.normalizedKey !== 'customersource'),
+        customerStatusSheet,
       ];
 
       const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
@@ -565,10 +804,27 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name)) ?? sheets[0].name;
       const targetSheet = sheets.find((s) => s.name === targetName) ?? sheets[0];
       onShowToast?.(
-        `Processed ${inRangeFiles.length} file(s) across ${allSheetsWithSource.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows · customer_source: ${csRows.length.toLocaleString()} rows.`
+        `Processed ${inRangeFiles.length} file(s) across ${allSheetsWithSource.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows · customer_status: ${csRows.length.toLocaleString()} rows.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
+      setExtraFileStatus((prev) => ({
+        mainCohort:
+          prev.mainCohort?.status === 'processing'
+            ? { ...prev.mainCohort, status: 'error' }
+            : prev.mainCohort,
+        allCityCold:
+          prev.allCityCold?.status === 'processing'
+            ? { ...prev.allCityCold, status: 'error' }
+            : prev.allCityCold,
+      }));
+      setFileProcessMap((prev) => {
+        const next: Record<string, TsFileProcessStatus> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          next[k] = v.status === 'done' ? v : { ...v, status: 'error' };
+        }
+        return next;
+      });
     } finally {
       setIsProcessing(false);
     }
@@ -848,7 +1104,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) void handleFilesAdded(e.target.files, true);
+          if (e.target.files?.length) handleFilesAdded(e.target.files, true);
           e.target.value = '';
         }}
       />
@@ -859,7 +1115,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         accept=".xlsx,.xls,.csv"
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) void handleFilesAdded(e.target.files, false);
+          if (e.target.files?.length) handleFilesAdded(e.target.files, false);
           e.target.value = '';
         }}
       />
@@ -960,7 +1216,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             <div className="flex flex-nowrap items-center gap-2 min-w-0 overflow-x-auto">
               <button
                 type="button"
-                disabled={isProcessing || extraFilesLoading}
+                disabled={isProcessing}
                 onClick={() => filesInputRef.current?.click()}
                 title="Select individual files"
                 className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
@@ -971,15 +1227,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
               <button
                 type="button"
-                disabled={isProcessing || extraFilesLoading}
+                disabled={isProcessing}
                 onClick={() => folderInputRef.current?.click()}
                 className="h-8 px-3 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
-                {extraFilesLoading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-                ) : (
-                  <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                )}
+                <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
                 <span>Call Details &amp; Required Data Folder</span>
               </button>
 
@@ -1017,18 +1269,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
               <button
                 type="button"
-                disabled={
-                  isProcessing ||
-                  extraFilesLoading ||
-                  !bothRequiredFilesLoaded ||
-                  inRangeFiles.length === 0
-                }
-                onClick={handleProcess}
-                title={
-                  !bothRequiredFilesLoaded
-                    ? 'Load Main Cohort and All City Cold files via Call Details & Required Data Folder first'
-                    : undefined
-                }
+                disabled={isProcessing || !canProcess}
+                onClick={() => void handleProcess()}
                 className="ml-2 h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
               >
                 {isProcessing ? (
@@ -1069,7 +1311,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           </section>
 
           {/* 1. Dry-Run File Discovery Summary */}
-          {rawFiles.length > 0 && inRangeFiles.length === 0 ? (
+          {rawFiles.length > 0 && (callDetailsCandidateFiles.length > 0 || !hasBothExtraFiles) && inRangeFiles.length === 0 ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white px-4 py-3 text-xs space-y-1">
               <div className="flex flex-wrap items-center gap-2 text-[#0f172a]">
                 <span className="font-semibold">Dry-Run Summary:</span>
@@ -1081,7 +1323,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 {discoverySummary.rangeError || 'No match / No matching file'}
               </p>
             </div>
-          ) : rawFiles.length > 0 ? (
+          ) : rawFiles.length > 0 && (callDetailsCandidateFiles.length > 0 || !hasBothExtraFiles) ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#f8fafc] border-b border-[#e2e8f0] text-xs">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1156,14 +1398,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           ) : null}
 
           {/* 2. Extra Required Data Files (Strict Two Rows: Main Cohort + All City Cold) */}
-          {(rawFiles.length > 0 || mainCohortFile || allCityColdFile) && (
+          {(rawFiles.length > 0 || selectedMainCohort || selectedAllCityCold) && (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               <div className="flex items-center justify-between gap-4 px-4 py-2 border-b border-[#e2e8f0] bg-[#f8fafc]">
                 <span className="text-xs font-semibold text-[#0f172a]">
                   Extra Required Data Files
                 </span>
                 <span className="text-[11px] font-mono tabular-nums text-[#475569]">
-                  {(mainCohortFile ? 1 : 0) + (allCityColdFile ? 1 : 0)}/2 loaded
+                  {(selectedMainCohort ? 1 : 0) + (selectedAllCityCold ? 1 : 0)}/2 detected
                 </span>
               </div>
               <div className="overflow-x-auto">
@@ -1174,38 +1416,51 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       <th className="px-4 py-2 whitespace-nowrap">Type</th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Row Count</th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
-                      <th className="px-4 py-2 whitespace-nowrap min-w-[140px]">Processed</th>
+                      <th className="px-4 py-2 whitespace-nowrap min-w-[160px]">Processed</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
                     {[
-                      { fallbackLabel: 'Main Cohort', entry: mainCohortFile },
-                      { fallbackLabel: 'All City Cold', entry: allCityColdFile },
-                    ].map(({ fallbackLabel, entry }) => {
-                      const extLabel = entry?.fileName.includes('.')
-                        ? entry.fileName.split('.').pop()!.toUpperCase()
-                        : '—';
+                      {
+                        key: 'mainCohort' as const,
+                        fallbackLabel: 'Main Cohort',
+                        entry: selectedMainCohort,
+                        rowCount: extraFileRowCounts.mainCohort,
+                        st: extraFileStatus.mainCohort,
+                      },
+                      {
+                        key: 'allCityCold' as const,
+                        fallbackLabel: 'All City Cold',
+                        entry: selectedAllCityCold,
+                        rowCount: extraFileRowCounts.allCityCold,
+                        st: extraFileStatus.allCityCold,
+                      },
+                    ].map(({ key, fallbackLabel, entry, rowCount, st }) => {
+                      const displayRows =
+                        st?.status === 'done' && st.rows !== undefined
+                          ? st.rows
+                          : st?.status === 'processing' && st.rows !== undefined
+                            ? st.rows
+                            : rowCount;
                       return (
-                        <tr key={fallbackLabel} className="hover:bg-[#f0fdf4]/60">
+                        <tr key={key} className="hover:bg-[#f0fdf4]/60">
                           <td className="px-4 py-2 font-medium text-[#0f172a] whitespace-nowrap">
                             {entry ? entry.fileName : `${fallbackLabel} (Not found)`}
                           </td>
                           <td className="px-4 py-2 whitespace-nowrap">
                             {entry ? (
                               <span className="px-1.5 py-0.5 rounded border border-[#e2e8f0] bg-[#f8fafc] font-mono text-[10px] font-semibold uppercase text-[#475569]">
-                                {extLabel}
+                                {entry.ext.toUpperCase()}
                               </span>
                             ) : (
                               <span className="text-[#94a3b8]">—</span>
                             )}
                           </td>
                           <td className="px-4 py-2 font-mono tabular-nums text-right text-[#0f172a] whitespace-nowrap">
-                            {entry ? (
+                            {displayRows !== undefined && displayRows >= 0 ? (
                               <span className="font-semibold">
-                                {entry.validRowCount.toLocaleString()}
+                                {displayRows.toLocaleString()}
                               </span>
-                            ) : extraFilesLoading ? (
-                              <Loader2 className="h-3 w-3 animate-spin text-[#15803d] inline-block" />
                             ) : (
                               '—'
                             )}
@@ -1214,28 +1469,38 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             {entry ? formatBytes(entry.fileSize) : '—'}
                           </td>
                           <td className="px-4 py-2 whitespace-nowrap">
-                            {extraFilesLoading && !entry ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-[#64748b]">
-                                <Loader2 className="h-3 w-3 animate-spin text-[#15803d]" />
-                                <span>Loading…</span>
-                              </span>
-                            ) : !entry ? (
+                            {!entry ? (
                               <span className="text-[11px] font-semibold text-[#dc2626]">
                                 Missing
                               </span>
-                            ) : combineDiagnostics ? (
+                            ) : !st ? (
+                              <span className="text-[11px] text-[#94a3b8]">
+                                Ready
+                              </span>
+                            ) : st.status === 'done' ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
                                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                                 <span className="font-mono tabular-nums">100%</span>
                               </span>
-                            ) : isProcessing ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                                <span>Processing…</span>
+                            ) : st.status === 'error' ? (
+                              <span className="text-[11px] font-semibold text-[#dc2626]">
+                                Failed
                               </span>
+                            ) : st.status === 'processing' ? (
+                              <div className="flex items-center gap-2 min-w-[128px]">
+                                <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#15803d] transition-all duration-150"
+                                    style={{ width: `${Math.max(4, st.percent)}%` }}
+                                  />
+                                </div>
+                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-8 text-right">
+                                  {st.percent}%
+                                </span>
+                              </div>
                             ) : (
-                              <span className="text-[11px] text-[#15803d] font-semibold">
-                                Ready
+                              <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
+                                0%
                               </span>
                             )}
                           </td>

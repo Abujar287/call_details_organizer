@@ -1,4 +1,5 @@
 import { extractDateOnly, pad2, parseDatePartsSmart } from './dateOnly';
+import { resolveConsolidatedDisposition } from './defaultWrapupMapping';
 import {
   escapeCsvCell,
   normalizeHeaderKey,
@@ -6,6 +7,7 @@ import {
   parseDurationToSeconds,
 } from './formatters';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
+import { readSavedWrapupMapping } from './wrapupStorage';
 
 export { normalizeWhitespace };
 
@@ -1264,19 +1266,31 @@ async function countXlsxRowsFromDimension(file: File): Promise<number | null> {
 }
 
 /**
- * Quickly counts data rows strictly from `Customer Status Wise Details` (or
- * `Customer Status Details`, falling back to the primary sheet) for display in
- * the Matched Files table.
+ * Ultra-fast metadata/streaming-only row counter (CSV LF scan or XLSX ZIP `<dimension>`).
+ * Never runs a full SheetJS workbook parse so dry-run folder selection stays instant.
  */
-export async function countFileDataRows(item: DiscoveredTsFile): Promise<number> {
+export async function countFileDataRowsFastOnly(item: {
+  ext: string;
+  file: File;
+}): Promise<number | null> {
   if (item.ext === 'csv') {
     return countCsvDataRowsFast(item.file);
   }
-
   if (item.ext === 'xlsx') {
     const fastCount = await countXlsxRowsFromDimension(item.file);
     if (fastCount !== null && fastCount > 0) return fastCount;
   }
+  return null;
+}
+
+/**
+ * Quickly counts data rows strictly from `Customer Status Wise Details` (or
+ * `Customer Status Details`, falling back to the primary sheet) for display in
+ * the Matched Files table.
+ */
+export async function countFileDataRows(item: { ext: string; file: File }): Promise<number> {
+  const fastCount = await countFileDataRowsFastOnly(item);
+  if (fastCount !== null) return fastCount;
 
   const XLSXMod = await import('xlsx');
   const XLSX = (XLSXMod as unknown as { utils?: unknown }).utils
@@ -1980,7 +1994,57 @@ function findTalkAndMetaIndices(headers: string[]) {
     }
   }
   const agentNameIdx = agentNameIndices.length > 0 ? agentNameIndices[0] : -1;
-  return { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx, agentNameIndices };
+  const dispositionIndices: number[] = [];
+  for (let i = 0; i < headers.length; i++) {
+    if (isDispositionHeader(headers[i])) dispositionIndices.push(i);
+  }
+  return {
+    talkSecIdx,
+    talkTimeIdx,
+    callStatusIdx,
+    agentIdIdx,
+    agentNameIdx,
+    agentNameIndices,
+    dispositionIndices,
+  };
+}
+
+function isDispositionHeader(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  return (
+    k === 'disposition' ||
+    k === 'wrapup' ||
+    k === 'wrapupdesc' ||
+    k === 'wrapupdescription'
+  );
+}
+
+function consolidateDispositionColumns(
+  headers: string[],
+  rows: string[][],
+  customMap: ReturnType<typeof readSavedWrapupMapping>
+): boolean {
+  const dispIndices: number[] = [];
+  for (let i = 0; i < headers.length; i++) {
+    if (isDispositionHeader(headers[i])) dispIndices.push(i);
+  }
+  if (dispIndices.length === 0) return false;
+  let changed = false;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || isBlankRow(row)) continue;
+    for (let d = 0; d < dispIndices.length; d++) {
+      const idx = dispIndices[d];
+      const raw = row[idx] ?? '';
+      if (!raw) continue;
+      const consolidated = resolveConsolidatedDisposition(raw, customMap);
+      if (consolidated !== raw) {
+        row[idx] = consolidated;
+        changed = true;
+      }
+    }
+  }
+  return changed;
 }
 
 /**
@@ -2454,16 +2518,21 @@ export async function processAndCombineTsWorkbooks(
 
   for (let fi = 0; fi < eligibleFiles.length; fi++) {
     const { item, parsed: parsedFileDate } = eligibleFiles[fi];
-    onFileProgress?.(item.id, { percent: 10, status: 'processing' });
-    onProgress?.({
-      phase: `Reading ${item.fileName}…`,
-      fileIndex: fi + 1,
-      totalFiles: eligibleFiles.length,
-      fileName: item.fileName,
-      percent: Math.round((fi / eligibleFiles.length) * 90),
-      rowsLoaded: totalTargetRowsLoaded,
-    });
+    const fileStartOverall = Math.round((fi / eligibleFiles.length) * 90);
+    const fileSpanOverall = Math.max(1, Math.round(90 / eligibleFiles.length));
+    const emitSubProgress = (subPct: number, approxRows = 0) => {
+      onFileProgress?.(item.id, { percent: subPct, status: 'processing', rows: approxRows > 0 ? approxRows : undefined });
+      onProgress?.({
+        phase: `Reading ${item.fileName}…`,
+        fileIndex: fi + 1,
+        totalFiles: eligibleFiles.length,
+        fileName: item.fileName,
+        percent: Math.min(92, fileStartOverall + Math.round((subPct / 100) * fileSpanOverall)),
+        rowsLoaded: totalTargetRowsLoaded + approxRows,
+      });
+    };
 
+    emitSubProgress(5, 0);
     await new Promise((r) => setTimeout(r, 0));
 
     interface ParsedSheetEntry {
@@ -2480,14 +2549,18 @@ export async function processAndCombineTsWorkbooks(
     try {
       if (item.ext === 'csv' && Papa) {
         const text = await item.file.text();
+        emitSubProgress(20, 0);
+        await new Promise((r) => setTimeout(r, 0));
         const parsed = Papa.parse<string[]>(text, {
           header: false,
           skipEmptyLines: false,
           dynamicTyping: false,
         });
         const allRows = parsed.data ?? [];
+        emitSubProgress(40, 0);
         const rawDataRows = Math.max(0, allRows.length - 1);
         const grid: string[][] = [];
+        let lastYield = performance.now();
         for (let r = 0; r < allRows.length; r++) {
           const row = allRows[r];
           if (Array.isArray(row)) {
@@ -2495,6 +2568,12 @@ export async function processAndCombineTsWorkbooks(
             if (normalizedRow.some((c) => c !== '')) {
               grid.push(normalizedRow);
             }
+          }
+          if ((r & 4095) === 0 && performance.now() - lastYield >= 60) {
+            lastYield = performance.now();
+            const subPct = 40 + Math.round((r / Math.max(1, allRows.length)) * 45);
+            emitSubProgress(subPct, grid.length);
+            await new Promise((r) => setTimeout(r, 0));
           }
         }
         const parsedDataRows = Math.max(0, grid.length - 1);
@@ -2506,8 +2585,11 @@ export async function processAndCombineTsWorkbooks(
           skippedEmptyRows: skippedEmpty,
           grid,
         });
+        emitSubProgress(88, parsedDataRows);
       } else if (XLSX) {
         const buf = await item.file.arrayBuffer();
+        emitSubProgress(15, 0);
+        await new Promise((r) => setTimeout(r, 0));
         const wb = XLSX.read(buf, {
           type: 'array',
           cellDates: false,
@@ -2515,8 +2597,11 @@ export async function processAndCombineTsWorkbooks(
           cellNF: true,
           cellStyles: false,
         });
+        emitSubProgress(28, 0);
+        await new Promise((r) => setTimeout(r, 0));
         const totalSheets = wb.SheetNames.length;
         const seenKeysInFile = new Set<string>();
+        let lastRowYield = performance.now();
         for (let si = 0; si < totalSheets; si++) {
           const rawSheetName = wb.SheetNames[si];
           const ws = wb.Sheets[rawSheetName];
@@ -2592,6 +2677,13 @@ export async function processAndCombineTsWorkbooks(
             } else {
               skippedEmpty++;
             }
+            if ((r & 2047) === 0 && performance.now() - lastRowYield >= 60) {
+              lastRowYield = performance.now();
+              const sheetFrac = (si + (r - startR) / Math.max(1, rawDataRows)) / Math.max(1, totalSheets);
+              const subPct = Math.min(86, 28 + Math.round(sheetFrac * 58));
+              emitSubProgress(subPct, grid.length - 1);
+              await new Promise((r) => setTimeout(r, 0));
+            }
           }
 
           const { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
@@ -2615,8 +2707,9 @@ export async function processAndCombineTsWorkbooks(
             skippedEmptyRows: skippedEmpty,
             grid,
           });
-          const sheetPct = 20 + Math.round(((si + 1) / Math.max(1, totalSheets)) * 65);
-          onFileProgress?.(item.id, { percent: sheetPct, status: 'processing' });
+          const sheetPct = 28 + Math.round(((si + 1) / Math.max(1, totalSheets)) * 60);
+          emitSubProgress(sheetPct, Math.max(0, grid.length - 1));
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
     } catch (err) {
@@ -2981,6 +3074,11 @@ export async function processAndCombineTsWorkbooks(
       }
     }
 
+    // Consolidate Disposition / Wrap-Up variants into unified canonical labels before row deduplication
+    if (consolidateDispositionColumns(acc.headers, finalRows, readSavedWrapupMapping())) {
+      sampleValues = makeSampleValues(acc.headers, finalRows);
+    }
+
     // Automatically deduplicate rows across all combined tabs (preserving first unique occurrence)
     {
       const dedupWidth = acc.headers.length;
@@ -3310,8 +3408,9 @@ export async function exportCombinedSheetCsv(
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const stripGrandTotal = isSummarySheetName(sheet.name);
   const msisdnColIdx = sheet.headers.findIndex(isMsisdnHeader);
-  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices } =
+  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices, dispositionIndices } =
     findTalkAndMetaIndices(sheet.headers);
+  const activeWrapupMap = dispositionIndices.length > 0 ? readSavedWrapupMapping() : null;
   const BATCH = 5000;
   const YIELD_EVERY = 8000;
   let buf = '';
@@ -3323,7 +3422,10 @@ export async function exportCombinedSheetCsv(
     if (msisdnColIdx >= 0 && !isBlankRow(rawRow) && normalizeValidMsisdn(rawRow[msisdnColIdx] ?? '') === null) {
       continue;
     }
-    const row = callStatusIdx >= 0 || agentIdIdx >= 0 ? [...rawRow] : rawRow;
+    const row =
+      callStatusIdx >= 0 || agentIdIdx >= 0 || dispositionIndices.length > 0
+        ? [...rawRow]
+        : rawRow;
     if (callStatusIdx >= 0 && !isBlankRow(row)) {
       row[callStatusIdx] = computeCallStatusFromTalkTimeSeconds(
         resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
@@ -3331,6 +3433,12 @@ export async function exportCombinedSheetCsv(
     }
     if (agentIdIdx >= 0 && agentNameIndices.length > 0 && !isBlankRow(row)) {
       row[agentIdIdx] = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
+    }
+    if (dispositionIndices.length > 0 && !isBlankRow(row)) {
+      for (let d = 0; d < dispositionIndices.length; d++) {
+        const idx = dispositionIndices[d];
+        if (row[idx]) row[idx] = resolveConsolidatedDisposition(row[idx], activeWrapupMap);
+      }
     }
     let sig = '';
     const formatted = new Array<string>(colCount);
@@ -3452,8 +3560,9 @@ export async function exportCombinedSheetsXlsx(
 
     const sheetRowIndices = rowIndicesBySheetKey?.[sheet.normalizedKey] ?? null;
     const totalToProcess = sheetRowIndices ? sheetRowIndices.length : sheet.rows.length;
-    const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices } =
+    const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices, dispositionIndices } =
       findTalkAndMetaIndices(sheet.headers);
+    const activeWrapupMap = dispositionIndices.length > 0 ? readSavedWrapupMapping() : null;
 
     for (let i = 0; i < totalToProcess; i++) {
       processedRows++;
@@ -3475,7 +3584,10 @@ export async function exportCombinedSheetsXlsx(
         }
         if (msisdnInvalid) continue;
       }
-      const row = callStatusIdx >= 0 || agentIdIdx >= 0 ? [...rawRow] : rawRow;
+      const row =
+        callStatusIdx >= 0 || agentIdIdx >= 0 || dispositionIndices.length > 0
+          ? [...rawRow]
+          : rawRow;
       if (callStatusIdx >= 0 && !isBlankRow(row)) {
         row[callStatusIdx] = computeCallStatusFromTalkTimeSeconds(
           resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
@@ -3483,6 +3595,12 @@ export async function exportCombinedSheetsXlsx(
       }
       if (agentIdIdx >= 0 && agentNameIndices.length > 0 && !isBlankRow(row)) {
         row[agentIdIdx] = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
+      }
+      if (dispositionIndices.length > 0 && !isBlankRow(row)) {
+        for (let d = 0; d < dispositionIndices.length; d++) {
+          const idx = dispositionIndices[d];
+          if (row[idx]) row[idx] = resolveConsolidatedDisposition(row[idx], activeWrapupMap);
+        }
       }
 
       // Build canonical dedup signature over formatted values (preserves 1 blank separator row)
