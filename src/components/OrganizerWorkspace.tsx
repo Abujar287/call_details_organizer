@@ -34,7 +34,6 @@ import type {
 import type { LeadStatusMapping } from '../utils/leadStatusMapping';
 import {
   formatBytes,
-  formatProgressPct,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 import type { ExtraRequiredRole } from '../utils/customerMappingConstants';
@@ -74,7 +73,6 @@ import type {
 
 export type OrganizerSubTab =
   | 'filesFolders'
-  | 'errorsOnly'
   | 'filePreview'
   | 'mapping'
   | 'customerMapping'
@@ -273,7 +271,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   wrapupProgress,
   singleErrorRowCount,
   summarySingleErrorCount,
-  singleErrorScanPct,
+  singleErrorScanPct: _singleErrorScanPct,
   isScanningSingleErrors,
   hasScannedSingleErrors,
   isFixingSingleErrors = false,
@@ -286,7 +284,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onFileSelected,
   onLoadSample: _onLoadSample,
   onOpenSheetPicker,
-  onOpenErrorPreview,
+  onOpenErrorPreview: _onOpenErrorPreview,
   onOpenWrapupMappingModal,
   onLoadWrapups,
   onApplyWrapupMapping,
@@ -381,11 +379,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
 
   const handleOpenSubTab = (tab: OrganizerSubTab) => {
     onChangeSubTab(tab);
-    if (tab === 'errorsOnly' && !errorsOnly) {
-      onToggleErrorsOnly();
-    } else if (tab === 'filePreview' && errorsOnly) {
-      onToggleErrorsOnly();
-    }
     if (
       (tab === 'customerMapping' || tab === 'combinedSummary') &&
       hasSourceFile &&
@@ -430,162 +423,118 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
       onRequestColUniqueValues={onRequestColUniqueValues}
       onChangeColumnFilter={onChangeColumnFilter}
       onClearColumnFilters={onClearColumnFilters}
+      hideErrorsOnlyToggle
     />
   );
 
-  const renderFilesSubTab = (isFilePreview = false) => (
+  const canFixSingleErrors =
+    hasSingleErrors &&
+    !isFixingSingleErrors &&
+    !isScanningSingleErrors &&
+    !meta.isCountingRows;
+
+  const renderFilePreviewTab = () => (
     <div className="w-full h-full flex flex-col min-h-0">
-      <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 text-xs">
-          <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
-          <span className="font-semibold text-[#0f172a] truncate max-w-[300px]">
-            {meta.fileName}
-          </span>
-          {meta.sheetNames.length > 1 && (
-            <>
-              <span className="text-[#cbd5e1]">·</span>
-              <button
-                type="button"
-                onClick={onOpenSheetPicker}
-                className="text-[#15803d] hover:underline font-medium whitespace-nowrap cursor-pointer"
-              >
-                {meta.activeSheet}
-              </button>
-            </>
-          )}
-          <span className="text-[#cbd5e1]">·</span>
-          <span className="font-numeric tabular-nums text-[#475569] whitespace-nowrap">
-            {meta.rowCount.toLocaleString()} rows
-            {meta.isCountingRows ? ' (indexing…)' : ''}
-          </span>
-          <span className="text-[#cbd5e1]">·</span>
-          <span className="font-numeric tabular-nums text-[#475569] whitespace-nowrap">
-            {columns.length} cols
-          </span>
-          <span className="text-[#cbd5e1]">·</span>
-          <span className="font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
-            {formatBytes(meta.fileSize)}
-          </span>
-          <span className="text-[#cbd5e1]">·</span>
-          <span
-            className={`inline-flex items-center gap-1 font-numeric tabular-nums whitespace-nowrap font-medium ${
-              isScanningSingleErrors
-                ? 'text-[#64748b]'
-                : singleErrorRowCount > 0
-                  ? 'text-[#dc2626]'
-                  : hasScannedSingleErrors
-                    ? 'text-[#15803d]'
-                    : 'text-[#64748b]'
-            }`}
-          >
-            {singleErrorRowCount > 0 && !isScanningSingleErrors && (
-              <AlertTriangle className="h-3 w-3 shrink-0" />
-            )}
-            {isScanningSingleErrors
-              ? `${singleErrorRowCount.toLocaleString()} error rows (${formatProgressPct(singleErrorScanPct)})`
-              : hasScannedSingleErrors
-                ? `${singleErrorRowCount.toLocaleString()} error row${singleErrorRowCount === 1 ? '' : 's'}`
-                : meta.isCountingRows
-                  ? 'Indexing errors…'
-                  : 'Checking errors…'}
-          </span>
+      <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={onOpenErrorPreview}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-              singleErrorRowCount > 0
-                ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
-                : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+            aria-pressed={errorsOnly}
+            onClick={onToggleErrorsOnly}
+            title={
+              errorsOnly
+                ? 'Showing only rows with errors — click to show all rows'
+                : 'Filter table below to show only rows with errors'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+              errorsOnly
+                ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
+                : singleErrorRowCount > 0
+                  ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+                  : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
             }`}
           >
-            <Eye className="h-3 w-3" />
-            Error preview
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span>Error Preview</span>
           </button>
-          {(isFilePreview || activeSubTab === 'errorsOnly') && onFixAllSingleErrors && (
+
+          {onFixAllSingleErrors && (
             <button
               type="button"
-              disabled={
-                !hasSingleErrors ||
-                isFixingSingleErrors ||
-                isScanningSingleErrors ||
-                meta.isCountingRows
-              }
+              disabled={!canFixSingleErrors}
               onClick={onFixAllSingleErrors}
               title={
                 hasSingleErrors
                   ? 'Automatically fix all detected errors across rows using target column formats'
                   : 'No errors detected to fix'
               }
-              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors ${
-                hasSingleErrors && !isFixingSingleErrors && !isScanningSingleErrors && !meta.isCountingRows
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors ${
+                canFixSingleErrors
                   ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer'
                   : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed'
               }`}
             >
               {isFixingSingleErrors ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Wrench className="h-3 w-3" />
+                <Wrench className="h-3.5 w-3.5" />
               )}
               <span>{isFixingSingleErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
             </button>
           )}
-          {isFilePreview && (
-            <button
-              type="button"
-              onClick={() => setShowColumnFormatting((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                showColumnFormatting
-                  ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
-                  : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
-              }`}
-            >
-              <SlidersHorizontal className="h-3 w-3" />
-              Column formatting
-            </button>
-          )}
+
+          <button
+            type="button"
+            onClick={() => setShowColumnFormatting((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+              showColumnFormatting
+                ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
+                : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>Column Formatting</span>
+          </button>
         </div>
 
-        {isFilePreview && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={isExporting || singleErrorRowCount > 0}
-              title={
-                singleErrorRowCount > 0
-                  ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
-                  : undefined
-              }
-              onClick={onExportCsv}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isExporting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-              ) : (
-                <Download className="h-3.5 w-3.5 text-[#15803d]" />
-              )}
-              <span>Export CSV</span>
-            </button>
-            <button
-              type="button"
-              disabled={isExporting || singleErrorRowCount > 0}
-              title={
-                singleErrorRowCount > 0
-                  ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
-                  : undefined
-              }
-              onClick={onExportXlsx}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {isExporting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              <span>Export XLSX</span>
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={isExporting || singleErrorRowCount > 0}
+            title={
+              singleErrorRowCount > 0
+                ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
+                : undefined
+            }
+            onClick={onExportCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExporting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-[#15803d]" />
+            )}
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            disabled={isExporting || singleErrorRowCount > 0}
+            title={
+              singleErrorRowCount > 0
+                ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
+                : undefined
+            }
+            onClick={onExportXlsx}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExporting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            <span>Export Excel</span>
+          </button>
+        </div>
       </div>
 
       {exportError && (
@@ -623,7 +572,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         </div>
       )}
 
-      {isFilePreview && showColumnFormatting ? (
+      {showColumnFormatting ? (
         <main className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden">
           <Suspense fallback={OrganizerPanelFallback}>
             <SchemaPanel
@@ -721,7 +670,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           {(
             [
               { id: 'filesFolders' as OrganizerSubTab, label: 'Files & Folders', icon: FolderOpen },
-              { id: 'errorsOnly' as OrganizerSubTab, label: 'Errors Only', icon: AlertTriangle },
               { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               { id: 'mapping' as OrganizerSubTab, label: 'Mapping', icon: Tag },
               {
@@ -737,7 +685,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             ] as const
           ).map(({ id, label, icon: Icon }) => {
             const isActive = activeSubTab === id;
-            const isErrTab = id === 'errorsOnly';
             const disabled =
               (id === 'customerMapping' || id === 'combinedSummary') &&
               !hasSourceFile;
@@ -749,21 +696,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 onClick={() => handleOpenSubTab(id)}
                 className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
                   isActive
-                    ? isErrTab
-                      ? 'border-[#d97706] text-[#92400e]'
-                      : 'border-[#15803d] text-[#0f172a]'
+                    ? 'border-[#15803d] text-[#0f172a]'
                     : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
                 <Icon
                   className={`h-3.5 w-3.5 ${
-                    isActive
-                      ? isErrTab
-                        ? 'text-[#d97706]'
-                        : 'text-[#15803d]'
-                      : isErrTab && hasSingleErrors
-                        ? 'text-[#d97706]'
-                        : 'text-[#94a3b8]'
+                    isActive ? 'text-[#15803d]' : 'text-[#94a3b8]'
                   }`}
                 />
                 <span>{label}</span>
@@ -943,12 +882,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </div>
             </section>
           </div>
-        ) : activeSubTab === 'errorsOnly' ? (
-          /* ERRORS ONLY TAB — Filtered error view with Fix All Errors */
-          renderFilesSubTab(false)
         ) : activeSubTab === 'filePreview' ? (
-          /* FILE PREVIEW TAB — Mirrors full Files functionality & actions */
-          renderFilesSubTab(true)
+          /* FILE PREVIEW TAB — Consolidated preview, Error Preview, Fix All Errors, Column Formatting, and Export actions */
+          renderFilePreviewTab()
         ) : activeSubTab === 'mapping' ? (
           /* MAPPING TAB — Full-Width 2-Column Layout (Wrap Up Mapping | Lead Status Mapping) */
           <div className="w-full h-full bg-[#f8fafc] p-4 overflow-auto lg:overflow-hidden">

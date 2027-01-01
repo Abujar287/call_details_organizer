@@ -21,6 +21,21 @@ export interface PreviewRowItem {
   data: string[];
 }
 
+const MONO_NAME_RE = /\b(msisdn|phone|mobile|contact|id|code|ref|sku|cli|number)\b/i;
+const COUNT_NAME_RE = /\b(count|total|qty|amount|order|ratio)\b/i;
+
+function isRightAlignedColumn(col: ColumnConfig): boolean {
+  return (
+    col.type === 'integer' ||
+    col.type === 'decimal' ||
+    col.type === 'currency' ||
+    (col.type === 'duration' &&
+      (col.durationFormat === 'seconds' ||
+        col.durationFormat === 'minutes' ||
+        col.durationFormat === 'hours'))
+  );
+}
+
 interface PreviewTableProps {
   totalRows: number;
   totalFiltered: number;
@@ -61,6 +76,9 @@ interface PreviewTableProps {
   onRequestColUniqueValues?: (colId: string, colIdx: number) => void;
   onChangeColumnFilter?: (colId: string, values: string[]) => void;
   onClearColumnFilters?: () => void;
+  hideToolbar?: boolean;
+  hideErrorsOnlyToggle?: boolean;
+  disableColumnFilters?: boolean;
 }
 
 interface HoveredErrorTooltip {
@@ -102,6 +120,9 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
   onRequestColUniqueValues,
   onChangeColumnFilter,
   onClearColumnFilters,
+  hideToolbar = false,
+  hideErrorsOnlyToggle = false,
+  disableColumnFilters = false,
 }) => {
   const [tooltip, setTooltip] = useState<HoveredErrorTooltip | null>(null);
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
@@ -186,9 +207,24 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
     }
   }, [selectedColumnId]);
 
+  const showSelection = errorsOnly && !hideToolbar;
+
   useEffect(() => {
-    if (!errorsOnly) setSelectedRows(new Set());
-  }, [errorsOnly]);
+    if (!showSelection) setSelectedRows(new Set());
+  }, [showSelection]);
+
+  useEffect(() => {
+    if (disableColumnFilters && openFilter) setOpenFilter(null);
+  }, [disableColumnFilters, openFilter]);
+
+  const colMeta = useMemo(
+    () =>
+      columns.map((col) => ({
+        alignRight: isRightAlignedColumn(col),
+        isMono: MONO_NAME_RE.test(col.name) && !COUNT_NAME_RE.test(col.name),
+      })),
+    [columns]
+  );
 
   const keyCols = useMemo(() => {
     let dtColIdx = -1;
@@ -248,15 +284,6 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
   const startNum = totalFiltered === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const endNum = Math.min(safePage * pageSize, totalFiltered);
 
-  const isRightAligned = (col: ColumnConfig) =>
-    col.type === 'integer' ||
-    col.type === 'decimal' ||
-    col.type === 'currency' ||
-    (col.type === 'duration' &&
-      (col.durationFormat === 'seconds' ||
-        col.durationFormat === 'minutes' ||
-        col.durationFormat === 'hours'));
-
   const showTooltip = (
     el: HTMLElement,
     colName: string,
@@ -304,20 +331,23 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
   return (
     <section className="flex-1 min-w-0 flex flex-col bg-[#f6f8fa] min-h-0">
       {/* Compact Toolbar */}
+      {!hideToolbar && (
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#e2e8f0] bg-white shrink-0">
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleErrorsOnly}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              errorsOnly
-                ? 'border-[#d97706] bg-[#d97706] text-white'
-                : 'border-[#cbd5e1] bg-[#f8fafc] text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
-            }`}
-          >
-            <AlertTriangle className="h-3.5 w-3.5" />
-            Errors Only
-          </button>
+          {!hideErrorsOnlyToggle && (
+            <button
+              type="button"
+              onClick={onToggleErrorsOnly}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                errorsOnly
+                  ? 'border-[#d97706] bg-[#d97706] text-white'
+                  : 'border-[#cbd5e1] bg-[#f8fafc] text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Errors Only
+            </button>
+          )}
 
           <div className="relative">
             <Search className="pointer-events-none h-3.5 w-3.5 text-[#64748b] absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -421,6 +451,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
           </select>
         </div>
       </div>
+      )}
 
       {/* Scrollable Table */}
       <div className="flex-1 overflow-auto relative min-h-0 bg-white">
@@ -433,7 +464,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
             <p className="text-sm font-medium text-[#334155]">
               {errorsOnly ? 'No errors found' : 'No matching rows'}
             </p>
-            {(errorsOnly || searchQuery || activeColumnFilterCount > 0) && (
+            {!hideToolbar && (errorsOnly || searchQuery || activeColumnFilterCount > 0) && (
               <button
                 type="button"
                 onClick={() => {
@@ -451,7 +482,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
           <table className="w-max min-w-full border-collapse text-left">
             <thead className="sticky top-0 z-20 bg-[#f8fafc]">
               <tr>
-                {errorsOnly && (
+                {showSelection && (
                   <th className="sticky left-0 z-30 w-10 min-w-10 border-b border-r border-[#e2e8f0] bg-[#f8fafc] px-2 py-2 text-center">
                     <input
                       type="checkbox"
@@ -470,15 +501,15 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                 )}
                 <th
                   className={`sticky z-30 w-16 min-w-16 border-b border-r border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-right font-mono text-[11px] font-medium text-[#64748b] ${
-                    errorsOnly ? 'left-10' : 'left-0'
+                    showSelection ? 'left-10' : 'left-0'
                   }`}
                 >
                   #
                 </th>
                 {columns.map((col, colIdx) => {
                   const isSelected = selectedColumnId === col.id;
-                  const alignRight = isRightAligned(col);
-                  const activeCount = columnFilters[col.id]?.length ?? 0;
+                  const alignRight = colMeta[colIdx]?.alignRight ?? false;
+                  const activeCount = disableColumnFilters ? 0 : (columnFilters[col.id]?.length ?? 0);
                   const isFiltered = activeCount > 0;
 
                   return (
@@ -504,7 +535,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                         }`}
                       >
                         <span className="text-xs font-semibold truncate">{col.name}</span>
-                        {onRequestColUniqueValues && onChangeColumnFilter && (
+                        {!disableColumnFilters && onRequestColUniqueValues && onChangeColumnFilter && (
                           <button
                             type="button"
                             data-col-filter-trigger="true"
@@ -540,7 +571,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                     key={rowIndex}
                     className={rowChecked ? 'bg-[#f0fdf4]' : 'hover:bg-[#f8fafc]'}
                   >
-                    {errorsOnly && (
+                    {showSelection && (
                       <td className="sticky left-0 z-10 border-r border-[#e2e8f0] bg-inherit px-2 py-1.5 text-center">
                         <input
                           type="checkbox"
@@ -560,15 +591,17 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                     )}
                     <td
                       className={`sticky z-10 border-r border-[#e2e8f0] bg-[#f8fafc] px-3 py-1.5 text-right font-mono text-[11px] tabular-nums text-[#64748b] ${
-                        errorsOnly ? 'left-10' : 'left-0'
+                        showSelection ? 'left-10' : 'left-0'
                       }`}
                     >
                       {(rowIndex + 1).toLocaleString()}
                     </td>
                     {cells.map((cell, colIdx) => {
                       const col = columns[colIdx];
+                      const meta = colMeta[colIdx];
                       const isSelected = selectedColumnId === col.id;
-                      const alignRight = isRightAligned(col);
+                      const alignRight = meta?.alignRight ?? false;
+                      const isMono = meta?.isMono ?? false;
                       const isError = cell.status === 'error';
                       const isEmpty = cell.status === 'empty';
                       const isNullFallback = isError && cell.appliedStrategy === 'null';
@@ -628,9 +661,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                             if (isError) setTooltip(null);
                           }}
                           className={`max-w-[240px] border-r border-[#f1f5f9] px-2.5 py-1.5 text-[12px] leading-[1.45] whitespace-nowrap overflow-hidden text-ellipsis ${
-                            /\b(msisdn|phone|mobile|contact|id|code|ref|sku|cli|number)\b/i.test(
-                              col.name
-                            ) && !/\b(count|total|qty|amount|order|ratio)\b/i.test(col.name)
+                            isMono
                               ? 'font-mono'
                               : alignRight
                                 ? 'font-numeric tabular-nums'
@@ -694,7 +725,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
           {totalFiltered === 0
             ? '0 rows'
             : `${startNum.toLocaleString()}–${endNum.toLocaleString()} of ${totalFiltered.toLocaleString()}`}
-          {(errorsOnly || searchQuery || activeColumnFilterCount > 0) && totalFiltered !== totalRows && (
+          {!hideToolbar && (errorsOnly || searchQuery || activeColumnFilterCount > 0) && totalFiltered !== totalRows && (
             <span className="ml-2 text-[#64748b]">
               ({totalRows.toLocaleString()} total)
             </span>
@@ -813,7 +844,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
         </div>
       )}
       {/* Column Filter Popover (full-dataset unique values) */}
-      {openFilter && onChangeColumnFilter && (
+      {!disableColumnFilters && openFilter && onChangeColumnFilter && (
         <div
           ref={popoverRef}
           role="dialog"
