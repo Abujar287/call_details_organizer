@@ -139,7 +139,7 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   skillname: 'str',
   agentid: 'int',
   agentname: 'str',
-  msisdn: 'str',
+  msisdn: 'int',
   ringtime: 'duration',
   ringtimehis: 'duration',
   ringtimehms: 'duration',
@@ -461,9 +461,12 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       const normKey = normalizeHeaderKey(k);
       if (typeof v === 'string' && valid.has(v as TsColumnFormat)) {
-        // Auto-migrate stale boolean overrides on ratio/percentage columns to true percentage format
+        // Auto-migrate stale boolean overrides on ratio/percentage columns to true percentage format,
+        // and stale non-integer overrides on MSISDN / ms_isdn columns to integer format.
         if (v === 'boolean' && PERCENTAGE_HEADER_KEY_RE.test(normKey)) {
           base[normKey] = 'percentage';
+        } else if (normKey === 'msisdn' || normKey.includes('msisdn')) {
+          base[normKey] = 'int';
         } else {
           base[normKey] = v as TsColumnFormat;
         }
@@ -1231,7 +1234,7 @@ export async function countFileDataRows(item: DiscoveredTsFile): Promise<number>
 }
 
 const TEXT_HEADER_HINT_RE =
-  /\b(msisdn|phone|mobile|cell|tel|contact|campaign_?id|order_?id|customer_?id|zip|postal|nik|sku|serial|imei|status|wrap_?up|name|description|details|period|note|remark|comment|source|cohort|tag|city|area|zone|category|tier|level|shift|team|skill|disposition)\b/i;
+  /\b(phone|mobile|cell|tel|contact|campaign_?id|order_?id|customer_?id|zip|postal|nik|sku|serial|imei|status|wrap_?up|name|description|details|period|note|remark|comment|source|cohort|tag|city|area|zone|category|tier|level|shift|team|skill|disposition)\b/i;
 
 const CURRENCY_HEADER_HINT_RE =
   /\b(price|amount|amt|revenue|rev|cost|fee|charge|total_?bill|bill|sales|gmv|discount|balance|salary|paid|payment|arpu|commission|currency|value_?bdt|value_?usd)\b/i;
@@ -1269,6 +1272,9 @@ export function inferColumnFormat(
   globalFormats?: Record<string, TsColumnFormat>
 ): TsColumnFormat {
   const normKey = normalizeHeaderKey(header);
+  if (isMsisdnHeader(header)) {
+    return 'int';
+  }
   if (globalFormats && Object.prototype.hasOwnProperty.call(globalFormats, normKey)) {
     return globalFormats[normKey];
   }
@@ -1405,6 +1411,9 @@ export function getEffectiveColumnFormat(
   col: TsColumnFormatConfig,
   globalFormats?: Record<string, TsColumnFormat>
 ): TsColumnFormat {
+  if (col.normalizedKey === 'msisdn' || col.normalizedKey.includes('msisdn')) {
+    return 'int';
+  }
   if (col.overrideFormat !== null) return col.overrideFormat;
   if (globalFormats && Object.prototype.hasOwnProperty.call(globalFormats, col.normalizedKey)) {
     return globalFormats[col.normalizedKey];
@@ -1477,18 +1486,41 @@ export function parseBooleanValue(raw: string): boolean | null {
   return null;
 }
 
+const NULL_LIKE_TOKENS = new Set(['null', 'none', 'nan', 'n/a', 'na', 'nil', '-', '—', '–']);
+
 /**
- * Formats an MSISDN cleanly as digits without scientific notation or trailing ".0".
+ * Parses an MSISDN / ms_isdn value into a safe integer (strips non-digits,
+ * expands scientific notation and trailing ".0", skips empty/null cells).
+ */
+export function parseMsisdnInteger(raw: string): number | null {
+  const s = (raw ?? '').trim();
+  if (!s) return null;
+  if (NULL_LIKE_TOKENS.has(s.toLowerCase())) return null;
+
+  if (/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return null;
+    const rounded = Math.round(n);
+    return Number.isSafeInteger(rounded) && rounded >= 0 ? rounded : null;
+  }
+
+  const withoutZeroDecimal = s.replace(/\.0+$/, '');
+  const digits = withoutZeroDecimal.replace(/\D+/g, '');
+  if (!digits) return null;
+
+  const n = Number(digits);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  return n;
+}
+
+/**
+ * Formats an MSISDN / ms_isdn cleanly as an integer digit string
+ * (no non-digits, no scientific notation, no trailing ".0", blank for empty/null).
  */
 export function normalizeMsisdnText(raw: string): string {
-  const s = raw.trim();
-  if (!s) return '';
-  if (/^\d+\.0+$/.test(s)) return s.replace(/\.0+$/, '');
-  if (/^\d+(?:\.\d+)?[eE][+-]?\d+$/.test(s)) {
-    const n = Number(s);
-    if (Number.isFinite(n)) return Math.round(n).toString();
-  }
-  return s;
+  const parsed = parseMsisdnInteger(raw);
+  if (parsed !== null) return String(parsed);
+  return '';
 }
 
 export function formatDateTimeIso(raw: string): string | null {
@@ -1790,7 +1822,8 @@ export function formatCellForDisplay(
   if (!trimmed) return '';
 
   if (headerName && isMsisdnHeader(headerName)) {
-    return normalizeMsisdnText(trimmed);
+    const mInt = parseMsisdnInteger(trimmed);
+    return mInt === null ? '' : String(mInt);
   }
 
   switch (format) {
@@ -1847,7 +1880,8 @@ export function formatCellForCsv(
   if (!trimmed) return '';
 
   if (headerName && isMsisdnHeader(headerName)) {
-    return normalizeMsisdnText(trimmed);
+    const mInt = parseMsisdnInteger(trimmed);
+    return mInt === null ? '' : String(mInt);
   }
 
   switch (format) {
@@ -2212,8 +2246,14 @@ export async function processAndCombineTsWorkbooks(
                 } else {
                   strVal = cellObjectToRawString(val);
                 }
-              } else if (colIsMsisdn[c] && type === 'n' && typeof val === 'number') {
-                strVal = Math.round(val).toString();
+              } else if (colIsMsisdn[c]) {
+                if (type === 'n' && typeof val === 'number') {
+                  strVal = Number.isFinite(val) && Number.isSafeInteger(Math.round(val)) && Math.round(val) >= 0
+                    ? String(Math.round(val))
+                    : '';
+                } else {
+                  strVal = normalizeMsisdnText(rawStr !== '' ? rawStr : cellObjectToRawString(val));
+                }
               } else if (rawStr !== '') {
                 strVal = rawStr;
               } else {
@@ -2976,7 +3016,7 @@ export async function exportCombinedSheetCsv(
 
 /**
  * Exports one or more combined sheets to Excel (.xlsx) with automatic duplicate removal
- * and strict Excel column formatting (text-safe MSISDN without scientific notation,
+ * and strict Excel column formatting (integer MSISDN with number format '0',
  * int, date, datetime64, duration [h]:mm:ss, currency, boolean).
  */
 export async function exportCombinedSheetsXlsx(
@@ -3087,12 +3127,20 @@ export async function exportCombinedSheetsXlsx(
           continue;
         }
 
-        // MSISDN (sint): text '@' preserving leading zeros and preventing scientific notation
+        // MSISDN / ms_isdn: strictly numeric integer cell with number format '0'
         if (isMsisdnCol[c]) {
-          types[c] = 1;
-          strVals[c] = normalizeMsisdnText(trimmed);
-          numVals[c] = 0;
-          styles[c] = textStyle;
+          const mInt = parseMsisdnInteger(trimmed);
+          if (mInt !== null) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = mInt;
+            styles[c] = idIntStyle;
+          } else {
+            types[c] = 0;
+            strVals[c] = '';
+            numVals[c] = 0;
+            styles[c] = generalStyle;
+          }
           continue;
         }
 

@@ -13226,6 +13226,25 @@ function buildDndPivotColumns(allDndRows: Array<{ msisdn: string; status: string
   };
 }
 
+function parseDndMsisdnInt(raw: string): number | null {
+  const s = (raw ?? '').trim();
+  if (!s) return null;
+  const digits = s.replace(/\.0+$/, '').replace(/\D+/g, '');
+  if (!digits) return null;
+  const n = Number(digits);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function formatDndMsisdnXlsxCell(
+  col: number,
+  r: number,
+  raw: string,
+  intStyle: number
+): string {
+  const n = parseDndMsisdnInt(raw);
+  return n !== null ? FastXlsxWriter.cellNumber(col, r, n, intStyle) : '';
+}
+
 async function buildAllOutputDataWorkbook(): Promise<Blob> {
   const store = customerMappingCache;
   if (!store) throw new Error('Customer Mapping Data is not built yet.');
@@ -13241,7 +13260,7 @@ async function buildAllOutputDataWorkbook(): Promise<Blob> {
     const item = allDndRows[i];
     const r = writer.getNextRowNum();
     writer.appendRawRow(
-      FastXlsxWriter.cellString(0, r, item.msisdn, textStyle) +
+      formatDndMsisdnXlsxCell(0, r, item.msisdn, intStyle) +
       FastXlsxWriter.cellString(1, r, item.status, textStyle)
     );
   }
@@ -13277,11 +13296,11 @@ async function buildAllOutputDataWorkbook(): Promise<Blob> {
   for (let i = 0; i < dndPivot.maxLen; i++) {
     const r = writer.getNextRowNum();
     let rowXml = '';
-    if (c0[i]) rowXml += FastXlsxWriter.cellString(0, r, c0[i], textStyle);
-    if (c1[i]) rowXml += FastXlsxWriter.cellString(1, r, c1[i], textStyle);
-    if (c2[i]) rowXml += FastXlsxWriter.cellString(2, r, c2[i], textStyle);
-    if (c3[i]) rowXml += FastXlsxWriter.cellString(3, r, c3[i], textStyle);
-    if (c4[i]) rowXml += FastXlsxWriter.cellString(4, r, c4[i], textStyle);
+    if (c0[i]) rowXml += formatDndMsisdnXlsxCell(0, r, c0[i], intStyle);
+    if (c1[i]) rowXml += formatDndMsisdnXlsxCell(1, r, c1[i], intStyle);
+    if (c2[i]) rowXml += formatDndMsisdnXlsxCell(2, r, c2[i], intStyle);
+    if (c3[i]) rowXml += formatDndMsisdnXlsxCell(3, r, c3[i], intStyle);
+    if (c4[i]) rowXml += formatDndMsisdnXlsxCell(4, r, c4[i], intStyle);
     writer.appendRawRow(rowXml);
   }
   await writer.finishSheet();
@@ -13295,18 +13314,18 @@ async function buildDndWorkbook(): Promise<Blob> {
   const cached = getAllOutputCachedData(store);
   const dndPivot = buildDndPivotColumns(cached.allDnd);
   const writer = new FastXlsxWriter();
-  const textStyle = writer.registerStyle('@');
+  const intStyle = writer.registerStyle('0');
 
   writer.beginSheet('dnd', dndPivot.headers, [20, 20, 20, 20, 20]);
   const [c0, c1, c2, c3, c4] = dndPivot.columns;
   for (let i = 0; i < dndPivot.maxLen; i++) {
     const r = writer.getNextRowNum();
     let rowXml = '';
-    if (c0[i]) rowXml += FastXlsxWriter.cellString(0, r, c0[i], textStyle);
-    if (c1[i]) rowXml += FastXlsxWriter.cellString(1, r, c1[i], textStyle);
-    if (c2[i]) rowXml += FastXlsxWriter.cellString(2, r, c2[i], textStyle);
-    if (c3[i]) rowXml += FastXlsxWriter.cellString(3, r, c3[i], textStyle);
-    if (c4[i]) rowXml += FastXlsxWriter.cellString(4, r, c4[i], textStyle);
+    if (c0[i]) rowXml += formatDndMsisdnXlsxCell(0, r, c0[i], intStyle);
+    if (c1[i]) rowXml += formatDndMsisdnXlsxCell(1, r, c1[i], intStyle);
+    if (c2[i]) rowXml += formatDndMsisdnXlsxCell(2, r, c2[i], intStyle);
+    if (c3[i]) rowXml += formatDndMsisdnXlsxCell(3, r, c3[i], intStyle);
+    if (c4[i]) rowXml += formatDndMsisdnXlsxCell(4, r, c4[i], intStyle);
     writer.appendRawRow(rowXml);
   }
   await writer.finishSheet();
@@ -13586,11 +13605,12 @@ async function exportAllFilesItem(params: {
         for (let i = 0; i < rows.length; i++) {
           const item = rows[i];
           if (format === 'csv') {
-            writeCsvRow([item.msisdn, item.status]);
+            const mInt = parseDndMsisdnInt(item.msisdn);
+            writeCsvRow([mInt !== null ? String(mInt) : '', item.status]);
           } else {
             writeXlsxRow(
-              (r, textStyle) =>
-                FastXlsxWriter.cellString(0, r, item.msisdn, textStyle) +
+              (r, textStyle, intStyle) =>
+                formatDndMsisdnXlsxCell(0, r, item.msisdn, intStyle) +
                 FastXlsxWriter.cellString(1, r, item.status, textStyle)
             );
           }
@@ -13711,22 +13731,24 @@ async function exportAllFilesItem(params: {
           const left = outOfAreaRows[i];
           const right = neverCallRows[i];
           if (format === 'csv') {
+            const leftInt = left ? parseDndMsisdnInt(left[0]) : null;
+            const rightInt = right ? parseDndMsisdnInt(right[0]) : null;
             writeCsvRow([
-              left ? left[0] : '',
+              leftInt !== null ? String(leftInt) : '',
               left ? left[1] : '',
               '',
-              right ? right[0] : '',
+              rightInt !== null ? String(rightInt) : '',
               right ? right[1] : '',
             ]);
           } else {
-            writeXlsxRow((r, textStyle) => {
+            writeXlsxRow((r, textStyle, intStyle) => {
               let xml = '';
               if (left) {
-                xml += FastXlsxWriter.cellString(0, r, left[0], textStyle);
+                xml += formatDndMsisdnXlsxCell(0, r, left[0], intStyle);
                 xml += FastXlsxWriter.cellString(1, r, left[1], textStyle);
               }
               if (right) {
-                xml += FastXlsxWriter.cellString(3, r, right[0], textStyle);
+                xml += formatDndMsisdnXlsxCell(3, r, right[0], intStyle);
                 xml += FastXlsxWriter.cellString(4, r, right[1], textStyle);
               }
               return xml;
