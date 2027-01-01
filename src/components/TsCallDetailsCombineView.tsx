@@ -18,7 +18,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { formatBytes } from '../utils/formatters';
+import { formatBytes, getTodayYmd } from '../utils/formatters';
 import {
   computeTsExportDefaultNames,
   countFileDataRows,
@@ -56,6 +56,9 @@ const SKIP_REASON_LABELS: Record<string, string> = {
 interface TsCallDetailsCombineViewProps {
   resetSignal?: number;
   onShowToast?: (message: string) => void;
+  onExportProgress?: (
+    state: { phase: string; percent: number; done?: boolean } | null
+  ) => void;
 }
 
 type TsSubTab = 'files' | 'combine';
@@ -89,14 +92,15 @@ const PAGE_SIZE_OPTIONS = [50, 100, 200] as const;
 export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> = ({
   resetSignal = 0,
   onShowToast,
+  onExportProgress,
 }) => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
 
   const [subTab, setSubTab] = useState<TsSubTab>('files');
   const [folderPathLabel, setFolderPathLabel] = useState('');
-  const [startDate, setStartDate] = useState('2026-12-01');
-  const [endDate, setEndDate] = useState('2026-12-31');
+  const [startDate, setStartDate] = useState(() => getTodayYmd());
+  const [endDate, setEndDate] = useState(() => getTodayYmd());
   const [rawFiles, setRawFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -128,7 +132,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(200);
   const [isExporting, setIsExporting] = useState(false);
-  const [exportLabel, setExportLabel] = useState<string | null>(null);
   const [exportModalConfig, setExportModalConfig] = useState<TsExportModalConfig | null>(null);
 
   useEffect(() => {
@@ -147,8 +150,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   useEffect(() => {
     if (resetSignal !== prevResetRef.current) {
       prevResetRef.current = resetSignal;
+      const today = getTodayYmd();
       setSubTab('files');
       setFolderPathLabel('');
+      setStartDate(today);
+      setEndDate(today);
       setRawFiles([]);
       setFileRowCounts({});
       setCountingIds({});
@@ -678,19 +684,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
     const subset = exportAll ? null : filteredRowIndices;
-    setExportLabel(`Exporting ${activeSheet.name}.csv…`);
+    onExportProgress?.({ phase: 'Exporting', percent: 1 });
     try {
       const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
       const baseName = customBaseName?.trim() || `${activeSheet.name}_${suffix}`;
-      const res = await exportCombinedSheetCsv(activeSheet, baseName, globalFormats, subset);
-      onShowToast?.(
-        formatExportToast(`${activeSheet.name}.csv`, res.exportedRows, res.duplicatesRemoved)
-      );
+      await exportCombinedSheetCsv(activeSheet, baseName, globalFormats, subset, (percent) => {
+        onExportProgress?.({ phase: 'Exporting', percent });
+      });
+      onExportProgress?.({ phase: 'Process Done', percent: 100, done: true });
     } catch (err) {
+      onExportProgress?.(null);
       setError(err instanceof Error ? err.message : 'Failed to export CSV.');
     } finally {
       setIsExporting(false);
-      setExportLabel(null);
     }
   };
 
@@ -698,27 +704,27 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     if (!activeSheet || isExporting) return;
     setIsExporting(true);
     const subset = exportAll ? null : filteredRowIndices;
-    setExportLabel(`Exporting ${activeSheet.name}.xlsx…`);
+    onExportProgress?.({ phase: 'Exporting', percent: 1 });
     try {
       const suffix = subset ? `${buildDateRangeSuffix()}_filtered` : buildDateRangeSuffix();
       const baseName = customBaseName?.trim() || `${activeSheet.name}_${suffix}`;
       const rowMap = subset ? { [activeSheet.normalizedKey]: subset } : undefined;
-      const res = await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats, rowMap);
-      onShowToast?.(
-        formatExportToast(`${activeSheet.name}.xlsx`, res.exportedRows, res.duplicatesRemoved)
-      );
+      await exportCombinedSheetsXlsx([activeSheet], baseName, globalFormats, rowMap, (percent) => {
+        onExportProgress?.({ phase: 'Exporting', percent });
+      });
+      onExportProgress?.({ phase: 'Process Done', percent: 100, done: true });
     } catch (err) {
+      onExportProgress?.(null);
       setError(err instanceof Error ? err.message : 'Failed to export Excel.');
     } finally {
       setIsExporting(false);
-      setExportLabel(null);
     }
   };
 
   const handleExportAllSheetsXlsx = async (customBaseName?: string) => {
     if (combinedSheets.length === 0 || isExporting) return;
     setIsExporting(true);
-    setExportLabel('Exporting all combined sheets (.xlsx)…');
+    onExportProgress?.({ phase: 'Exporting', percent: 1 });
     try {
       const defaultNames = computeTsExportDefaultNames(
         activeSheet?.name ?? 'Combined',
@@ -727,19 +733,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         combineDiagnostics?.matchedFileDates
       );
       const baseName = customBaseName?.trim() || defaultNames.allSheetsExcel;
-      const res = await exportCombinedSheetsXlsx(combinedSheets, baseName, globalFormats);
-      onShowToast?.(
-        formatExportToast(
-          `all ${combinedSheets.length} sheets (.xlsx)`,
-          res.exportedRows,
-          res.duplicatesRemoved
-        )
-      );
+      await exportCombinedSheetsXlsx(combinedSheets, baseName, globalFormats, undefined, (percent) => {
+        onExportProgress?.({ phase: 'Exporting', percent });
+      });
+      onExportProgress?.({ phase: 'Process Done', percent: 100, done: true });
     } catch (err) {
+      onExportProgress?.(null);
       setError(err instanceof Error ? err.message : 'Failed to export combined workbook.');
     } finally {
       setIsExporting(false);
-      setExportLabel(null);
     }
   };
 
@@ -811,12 +813,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         </div>
 
         <div className="flex items-center gap-2">
-          {exportLabel && (
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#ecfdf5] border border-[#bbf7d0] text-[11px] font-semibold text-[#15803d]">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>{exportLabel}</span>
-            </div>
-          )}
           {combinedSheets.length > 0 && (
             <button
               type="button"
@@ -1366,16 +1362,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>Export Excel</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isExporting || combinedSheets.length === 0}
-                    onClick={() => openExportModal('xlsx_all')}
-                    title="Export all combined sheets as a single Excel workbook (.xlsx)"
-                    className="h-8 px-3 rounded-lg bg-[#4338ca] hover:bg-[#3730a3] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shadow-sm ring-1 ring-[#6366f1]/40 transition-colors"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    <span>Combined All Sheet Excel</span>
                   </button>
                 </div>
               </div>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronRight, Search, Tag, X } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Filter, Loader2, Search, Tag, X } from 'lucide-react';
 import {
   CellConversionResult,
   ColumnConfig,
@@ -48,6 +48,19 @@ interface PreviewTableProps {
   onChangeSearch: (q: string) => void;
   onToggleErrorsOnly: () => void;
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;
+  columnFilters?: Record<string, string[]>;
+  colUniqueValues?: Record<
+    string,
+    {
+      loading: boolean;
+      values: { value: string; count: number }[];
+      totalUnique: number;
+      truncated: boolean;
+    }
+  >;
+  onRequestColUniqueValues?: (colId: string, colIdx: number) => void;
+  onChangeColumnFilter?: (colId: string, values: string[]) => void;
+  onClearColumnFilters?: () => void;
 }
 
 interface HoveredErrorTooltip {
@@ -84,10 +97,84 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
   onChangeSearch,
   onToggleErrorsOnly,
   onChangeGlobalErrorHandling,
+  columnFilters = {},
+  colUniqueValues = {},
+  onRequestColUniqueValues,
+  onChangeColumnFilter,
+  onClearColumnFilters,
 }) => {
   const [tooltip, setTooltip] = useState<HoveredErrorTooltip | null>(null);
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set());
   const headerRefs = useRef<Record<string, HTMLTableCellElement | null>>({});
+  const [openFilter, setOpenFilter] = useState<{
+    colId: string;
+    colIdx: number;
+    colName: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [filterSearch, setFilterSearch] = useState('');
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const activeColumnFilterCount = useMemo(
+    () => Object.values(columnFilters).filter((arr) => arr && arr.length > 0).length,
+    [columnFilters]
+  );
+
+  useEffect(() => {
+    if (!openFilter) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenFilter(null);
+    };
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (popoverRef.current && target && popoverRef.current.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-col-filter-trigger="true"]')) return;
+      setOpenFilter(null);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onDown);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDown);
+    };
+  }, [openFilter]);
+
+  const openColFilterPopover = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    col: ColumnConfig,
+    colIdx: number
+  ) => {
+    e.stopPropagation();
+    if (openFilter && openFilter.colId === col.id) {
+      setOpenFilter(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const popWidth = 256;
+    const left = Math.min(
+      Math.max(8, window.innerWidth - popWidth - 8),
+      Math.max(8, rect.right - popWidth)
+    );
+    const maxTop = window.innerHeight - 360;
+    const top = Math.min(Math.max(8, maxTop), rect.bottom + 4);
+    setFilterSearch('');
+    setOpenFilter({ colId: col.id, colIdx, colName: col.name, left, top });
+    onRequestColUniqueValues?.(col.id, colIdx);
+  };
+
+  const activePopoverEntry = openFilter ? colUniqueValues[openFilter.colId] : undefined;
+  const activePopoverSelectedSet = useMemo(() => {
+    if (!openFilter) return new Set<string>();
+    return new Set(columnFilters[openFilter.colId] ?? []);
+  }, [openFilter, columnFilters]);
+
+  const visibleFilterItems = useMemo(() => {
+    if (!activePopoverEntry || !activePopoverEntry.values) return [];
+    const fq = filterSearch.trim().toLowerCase();
+    if (!fq) return activePopoverEntry.values;
+    return activePopoverEntry.values.filter((it) => it.value.toLowerCase().includes(fq));
+  }, [activePopoverEntry, filterSearch]);
 
   useEffect(() => {
     if (selectedColumnId && headerRefs.current[selectedColumnId]) {
@@ -254,6 +341,20 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
             )}
           </div>
 
+          {activeColumnFilterCount > 0 && onClearColumnFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpenFilter(null);
+                onClearColumnFilters();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border border-[#15803d] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+              <span>Clear Filters ({activeColumnFilterCount})</span>
+            </button>
+          )}
+
           {hasWrapupColumn && onOpenWrapupMapping && (
             <button
               type="button"
@@ -332,12 +433,13 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
             <p className="text-sm font-medium text-[#334155]">
               {errorsOnly ? 'No errors found' : 'No matching rows'}
             </p>
-            {(errorsOnly || searchQuery) && (
+            {(errorsOnly || searchQuery || activeColumnFilterCount > 0) && (
               <button
                 type="button"
                 onClick={() => {
                   if (errorsOnly) onToggleErrorsOnly();
                   if (searchQuery) onChangeSearch('');
+                  if (activeColumnFilterCount > 0) onClearColumnFilters?.();
                 }}
                 className="mt-3 px-3.5 py-1.5 text-xs font-medium rounded-md border border-[#cbd5e1] bg-white text-[#0f172a] hover:bg-[#f1f5f9] cursor-pointer"
               >
@@ -373,9 +475,11 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                 >
                   #
                 </th>
-                {columns.map((col) => {
+                {columns.map((col, colIdx) => {
                   const isSelected = selectedColumnId === col.id;
                   const alignRight = isRightAligned(col);
+                  const activeCount = columnFilters[col.id]?.length ?? 0;
+                  const isFiltered = activeCount > 0;
 
                   return (
                     <th
@@ -384,15 +488,43 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                         headerRefs.current[col.id] = el;
                       }}
                       onClick={() => onSelectColumn(col.id)}
-                      className={`max-w-[240px] border-b border-r border-[#e2e8f0] px-2.5 py-2 whitespace-nowrap transition-colors cursor-pointer select-none ${
+                      className={`max-w-[260px] border-b border-r border-[#e2e8f0] px-2.5 py-2 whitespace-nowrap transition-colors cursor-pointer select-none ${
                         alignRight ? 'text-right' : 'text-left'
                       } ${
                         isSelected
                           ? 'bg-[#ecfdf5] text-[#0f172a]'
-                          : 'hover:bg-[#f1f5f9] text-[#334155]'
+                          : isFiltered
+                            ? 'bg-[#f0fdf4] text-[#14532d]'
+                            : 'hover:bg-[#f1f5f9] text-[#334155]'
                       }`}
                     >
-                      <span className="text-xs font-semibold">{col.name}</span>
+                      <div
+                        className={`flex items-center gap-1.5 ${
+                          alignRight ? 'justify-end' : 'justify-between'
+                        }`}
+                      >
+                        <span className="text-xs font-semibold truncate">{col.name}</span>
+                        {onRequestColUniqueValues && onChangeColumnFilter && (
+                          <button
+                            type="button"
+                            data-col-filter-trigger="true"
+                            aria-label={`Filter ${col.name}`}
+                            title={
+                              isFiltered
+                                ? `Filtered (${activeCount} selected)`
+                                : `Filter ${col.name}`
+                            }
+                            onClick={(e) => openColFilterPopover(e, col, colIdx)}
+                            className={`inline-flex items-center justify-center rounded p-0.5 shrink-0 transition-colors cursor-pointer ${
+                              isFiltered
+                                ? 'bg-[#15803d] text-white'
+                                : 'text-[#94a3b8] hover:bg-[#e2e8f0] hover:text-[#334155]'
+                            }`}
+                          >
+                            <Filter className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </th>
                   );
                 })}
@@ -562,7 +694,7 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
           {totalFiltered === 0
             ? '0 rows'
             : `${startNum.toLocaleString()}–${endNum.toLocaleString()} of ${totalFiltered.toLocaleString()}`}
-          {(errorsOnly || searchQuery) && totalFiltered !== totalRows && (
+          {(errorsOnly || searchQuery || activeColumnFilterCount > 0) && totalFiltered !== totalRows && (
             <span className="ml-2 text-[#64748b]">
               ({totalRows.toLocaleString()} total)
             </span>
@@ -677,6 +809,155 @@ export const PreviewTable: React.FC<PreviewTableProps> = ({
                 {ERROR_HANDLING_LABELS[tooltip.appliedStrategy]}
               </span>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Column Filter Popover (full-dataset unique values) */}
+      {openFilter && onChangeColumnFilter && (
+        <div
+          ref={popoverRef}
+          role="dialog"
+          aria-label={`Filter ${openFilter.colName}`}
+          style={{ left: `${openFilter.left}px`, top: `${openFilter.top}px` }}
+          className="fixed z-50 w-64 rounded-lg border border-[#cbd5e1] bg-white shadow-xl flex flex-col text-xs"
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] rounded-t-lg">
+            <span className="font-semibold text-[#0f172a] truncate" title={openFilter.colName}>
+              Filter: {openFilter.colName}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpenFilter(null)}
+              aria-label="Close filter"
+              className="text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="p-2 border-b border-[#e2e8f0]">
+            <div className="relative">
+              <Search className="pointer-events-none h-3.5 w-3.5 text-[#94a3b8] absolute left-2 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                autoFocus
+                value={filterSearch}
+                onChange={(e) => setFilterSearch(e.target.value)}
+                placeholder="Search values…"
+                className="w-full rounded border border-[#cbd5e1] bg-[#f8fafc] pl-7 pr-6 py-1 text-xs text-[#0f172a] focus:bg-white focus:border-[#15803d] focus:outline-none"
+              />
+              {filterSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFilterSearch('')}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#94a3b8] hover:text-[#0f172a] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = new Set(activePopoverSelectedSet);
+                    for (const it of visibleFilterItems) next.add(it.value);
+                    onChangeColumnFilter(openFilter.colId, Array.from(next));
+                  }}
+                  className="font-medium text-[#15803d] hover:underline cursor-pointer"
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!filterSearch.trim()) {
+                      onChangeColumnFilter(openFilter.colId, []);
+                    } else {
+                      const vis = new Set(visibleFilterItems.map((it) => it.value));
+                      const next = Array.from(activePopoverSelectedSet).filter((v) => !vis.has(v));
+                      onChangeColumnFilter(openFilter.colId, next);
+                    }
+                  }}
+                  className="font-medium text-[#64748b] hover:underline cursor-pointer"
+                >
+                  Unselect
+                </button>
+              </div>
+              {activePopoverSelectedSet.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onChangeColumnFilter(openFilter.colId, [])}
+                  className="font-medium text-[#dc2626] hover:underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="max-h-56 overflow-y-auto p-1.5">
+            {!activePopoverEntry || activePopoverEntry.loading ? (
+              <div className="flex items-center justify-center gap-2 py-6 text-[#64748b]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+                <span>Scanning all rows…</span>
+              </div>
+            ) : visibleFilterItems.length === 0 ? (
+              <div className="py-5 text-center text-[#94a3b8]">No matching values</div>
+            ) : (
+              visibleFilterItems.map((it) => {
+                const checked = activePopoverSelectedSet.has(it.value);
+                return (
+                  <label
+                    key={it.value}
+                    className="flex items-center justify-between gap-2 rounded px-2 py-1 hover:bg-[#f1f5f9] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => {
+                          const next = new Set(activePopoverSelectedSet);
+                          if (checked) next.delete(it.value);
+                          else next.add(it.value);
+                          onChangeColumnFilter(openFilter.colId, Array.from(next));
+                        }}
+                        className="h-3.5 w-3.5 accent-[#15803d] shrink-0 cursor-pointer"
+                      />
+                      <span
+                        className={`truncate ${
+                          it.value === '(Blank)' ? 'italic text-[#94a3b8]' : 'text-[#0f172a]'
+                        }`}
+                        title={it.value}
+                      >
+                        {it.value}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#64748b] shrink-0">
+                      {it.count.toLocaleString()}
+                    </span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-[#e2e8f0] bg-[#f8fafc] rounded-b-lg">
+            <span className="text-[10px] text-[#64748b]">
+              {activePopoverEntry && !activePopoverEntry.loading
+                ? `${activePopoverEntry.totalUnique.toLocaleString()} unique${
+                    activePopoverEntry.truncated ? ' (first 2,000)' : ''
+                  }`
+                : 'All rows'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpenFilter(null)}
+              className="rounded bg-[#15803d] hover:bg-[#166534] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+            >
+              Done
+            </button>
           </div>
         </div>
       )}

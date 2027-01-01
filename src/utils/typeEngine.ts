@@ -1121,22 +1121,35 @@ export function evaluateRow(
       continue;
     }
 
+    const isHourCol =
+      timeCtx !== null &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer';
+    const isHourFromDt =
+      isHourCol &&
+      timeCtx !== null &&
+      timeCtx.dtColIndex !== null &&
+      col.index === timeCtx.dtColIndex;
+
     const isColOverridden = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
     const base: CellConversionResult =
-      timeCtx &&
-      col.index === timeCtx.hourColIndex &&
-      col.type === 'integer' &&
-      !isBlank(rawCell) &&
-      colHour !== null
+      isHourCol && !isBlank(rawCell) && colHour !== null
         ? {
             display: String(colHour),
             exportValue: colHour,
             status: 'ok',
             original: rawCell ?? '',
           }
-        : convertCell(rawCell, col, globalStrategy, isColOverridden);
+        : isHourFromDt
+          ? {
+              display: '',
+              exportValue: null,
+              status: 'empty',
+              original: rawCell ?? '',
+            }
+          : convertCell(rawCell, col, globalStrategy, isColOverridden);
 
-    if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
+    if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch && col.type === 'date') {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       const reason = `Date mismatch: Universal Date is ${dtDate}, Date column is ${colDate}`;
@@ -1151,7 +1164,7 @@ export function evaluateRow(
       continue;
     }
 
-    if (timeCtx && col.index === timeCtx.hourColIndex && hourMismatch) {
+    if (isHourCol && !isHourFromDt && hourMismatch) {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       const reason = `Hour mismatch: Universal Date hour is ${dtHour}, Hour column is ${colHour}`;
@@ -1413,7 +1426,11 @@ export function checkRowHasErrorFast(
         if (parseDurationSeconds(trimmed, true) === null) return true;
         break;
       case 'integer': {
-        if (timeCtx && col.index === timeCtx.hourColIndex && colHour !== null) {
+        if (
+          timeCtx &&
+          col.index === timeCtx.hourColIndex &&
+          (colHour !== null || (timeCtx.dtColIndex !== null && col.index === timeCtx.dtColIndex))
+        ) {
           break;
         }
         const parsed = parseLocalizedNumber(trimmed);
@@ -1644,7 +1661,17 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch) {
+    const isHourCol =
+      timeCtx !== null &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer';
+    const isHourFromDt =
+      isHourCol &&
+      timeCtx !== null &&
+      timeCtx.dtColIndex !== null &&
+      col.index === timeCtx.dtColIndex;
+
+    if (timeCtx && col.index === timeCtx.dateColIndex && dateMismatch && col.type === 'date') {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
@@ -1654,13 +1681,13 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    if (timeCtx && col.index === timeCtx.hourColIndex && hourMismatch) {
+    if (isHourCol && !isHourFromDt && hourMismatch) {
       const strategy: ErrorHandlingStrategy =
         col.errorHandling === 'global' ? globalStrategy : col.errorHandling;
       const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
       if (strategy === 'null') outDisplay[c] = '';
       else if (strategy === 'zero') outDisplay[c] = '0';
-      else if (col.type === 'integer' && !isBlank(rawCell) && colHour !== null) {
+      else if (!isBlank(rawCell) && colHour !== null) {
         outDisplay[c] = String(colHour);
       } else {
         outDisplay[c] = convertCellDisplayOnly(rawCell, col, globalStrategy, forceTypeFixStrategy, isColOv);
@@ -1668,15 +1695,15 @@ export function evaluateRowToDisplayArray(
       continue;
     }
 
-    if (
-      timeCtx &&
-      col.index === timeCtx.hourColIndex &&
-      col.type === 'integer' &&
-      !isBlank(rawCell) &&
-      colHour !== null
-    ) {
-      outDisplay[c] = String(colHour);
-      continue;
+    if (isHourCol) {
+      if (!isBlank(rawCell) && colHour !== null) {
+        outDisplay[c] = String(colHour);
+        continue;
+      }
+      if (isHourFromDt) {
+        outDisplay[c] = '';
+        continue;
+      }
     }
 
     const isColOv = overriddenRow !== undefined && overriddenRow[col.index] !== undefined;
@@ -2009,7 +2036,17 @@ export function evaluateRowToExcelCells(
       }
     }
 
-    if (timeCtx && col.index === timeCtx.hourColIndex && hourMismatch) {
+    const isHourCol =
+      timeCtx !== null &&
+      col.index === timeCtx.hourColIndex &&
+      col.type === 'integer';
+    const isHourFromDt =
+      isHourCol &&
+      timeCtx !== null &&
+      timeCtx.dtColIndex !== null &&
+      col.index === timeCtx.dtColIndex;
+
+    if (isHourCol && !isHourFromDt && hourMismatch) {
       if (meta.strategy === 'null') {
         outRow[c] = { t: 'z', v: '' };
         continue;
@@ -2020,15 +2057,15 @@ export function evaluateRowToExcelCells(
       }
     }
 
-    if (
-      timeCtx &&
-      col.index === timeCtx.hourColIndex &&
-      col.type === 'integer' &&
-      !isBlank(rawCell) &&
-      colHour !== null
-    ) {
-      outRow[c] = { t: 'n', v: colHour, z: meta.excelNumFmt };
-      continue;
+    if (isHourCol) {
+      if (!isBlank(rawCell) && colHour !== null) {
+        outRow[c] = { t: 'n', v: colHour, z: meta.excelNumFmt };
+        continue;
+      }
+      if (isHourFromDt) {
+        outRow[c] = { t: 'z', v: '' };
+        continue;
+      }
     }
 
     const original = rawCell ?? '';
@@ -2834,16 +2871,23 @@ export function buildMergedUnifiedColumns(
 }
 
 const DEFAULT_ORGANIZER_ALIASES: Record<string, string[]> = {
-  universaldatetime: ['universaldate', 'datetime', 'calldatetime'],
-  hour: ['hr', 'callhour'],
+  universaldatetime: ['universaldate', 'datetime', 'dateandtime', 'calldatetime'],
+  hour: ['hr', 'callhour', 'hourname'],
   date: ['calldate', 'recorddate'],
   msisdn: ['mobile', 'mobileno', 'phonenumber', 'phone', 'customer'],
-  campaignid: ['campaign'],
+  campaignid: ['campaign', 'skillname', 'skill'],
   agentid: ['agentcode'],
   talktimeinsec: ['talktimesec', 'talktimeseconds', 'talktime'],
   disposition: ['wrapupdescription', 'wrapupdesc', 'wrapup'],
   wrapupdescription: ['wrapupdesc', 'wrapup', 'disposition'],
   talktimehis: ['talktimehms', 'duration'],
+  leadstatus: [
+    'customerstatus',
+    'customerstatusdetails',
+    'leadstatusfinal',
+    'lateststatus',
+    'latestleadstatus',
+  ],
 };
 
 /**
@@ -2892,7 +2936,14 @@ export function createOrganizerDefaultColumns(
     : undefined;
 
   return STANDARD_ORGANIZED_SCHEMA.map((field, orderIdx) => {
-    const srcIdx = findSourceIndex(field.key);
+    // Apply default mappings first:
+    // - Hour / Hour Name <- extracted hour from "Date & Time" (when no dedicated Hour column exists)
+    // - Campaign ID <- "Skill Name" (via DEFAULT_ORGANIZER_ALIASES)
+    // - Lead Status <- "Customer Status" (via DEFAULT_ORGANIZER_ALIASES)
+    let srcIdx = findSourceIndex(field.key);
+    if (field.key === 'hour' && srcIdx === -1 && dtIdx >= 0) {
+      srcIdx = dtIdx;
+    }
     const preset = EXACT_COLUMN_PRESETS[field.key];
     let dateOrderHint: 'DMY' | 'MDY' = 'DMY';
 
@@ -3233,7 +3284,9 @@ export function validateFileAgainstStandardSchema(
   let matchedCount = 0;
 
   const columnChecks: FileFormatColumnCheck[] = STANDARD_ORGANIZED_SCHEMA.map((field) => {
-    const found = headerByKey.get(field.key);
+    const found =
+      headerByKey.get(field.key) ??
+      (field.key === 'hour' ? dtInfo : undefined);
     if (!found) {
       missingColumns.push(field.name);
       return {
@@ -3244,6 +3297,19 @@ export function validateFileAgainstStandardSchema(
         detectedTypeLabel: 'Missing',
         status: 'missing',
         detail: 'Column not found in file',
+      };
+    }
+
+    // When Hour is auto-derived from Date & Time, extract hours gracefully (ignoring missing/unparseable values)
+    if (field.key === 'hour' && dtInfo && found.index === dtInfo.index) {
+      matchedCount++;
+      return {
+        expectedName: field.name,
+        expectedKey: field.key,
+        expectedTypeLabel: field.expectedTypeLabel,
+        matchedHeader: found.header,
+        detectedTypeLabel: 'int',
+        status: 'match',
       };
     }
 

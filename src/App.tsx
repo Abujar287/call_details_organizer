@@ -4,7 +4,7 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CalendarRange, Check, Download, Eye, FileSpreadsheet, Layers, RotateCcw } from 'lucide-react';
+import { AlertTriangle, CalendarRange, Check, Download, Eye, FileSpreadsheet, Layers, Loader2, RotateCcw } from 'lucide-react';
 import type {
   CombineAllProgressState,
   CombineProgressState,
@@ -214,9 +214,29 @@ export default function App() {
   const [pageSize, setPageSize] = useState<number>(200);
   const [searchQuery, setSearchQuery] = useState('');
   const [errorsOnly, setErrorsOnly] = useState(false);
+  const [singleColFilters, setSingleColFilters] = useState<Record<string, string[]>>({});
+  const [singleColUniqueValues, setSingleColUniqueValues] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        values: { value: string; count: number }[];
+        totalUnique: number;
+        truncated: boolean;
+      }
+    >
+  >({});
+  const singleColUniqueReqIdRef = useRef(0);
+  const singleColUniqueReqMapRef = useRef<Map<number, string>>(new Map());
   const [openErrorsSignal, setOpenErrorsSignal] = useState(0);
   const [isLoadingPage, setIsLoadingPage] = useState(false);
   const [singleOverrides, setSingleOverrides] = useState<RowOverrideMap>({});
+  const [exportToastState, setExportToastState] = useState<{
+    phase: string;
+    percent: number;
+    done?: boolean;
+  } | null>(null);
+  const exportToastTimerRef = useRef<number | null>(null);
 
   const [isParsing, setIsParsing] = useState(false);
   const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
@@ -579,10 +599,40 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3200);
   }, []);
 
+  const showCompactExportToast = useCallback(
+    (next: { phase: string; percent: number; done?: boolean } | null) => {
+      if (exportToastTimerRef.current) {
+        window.clearTimeout(exportToastTimerRef.current);
+        exportToastTimerRef.current = null;
+      }
+      setExportToastState(next);
+      if (next?.done) {
+        exportToastTimerRef.current = window.setTimeout(() => {
+          setExportToastState(null);
+          exportToastTimerRef.current = null;
+        }, 1800);
+      }
+    },
+    []
+  );
+
+  const resolvedSingleColFilters = useMemo(() => {
+    const out: Array<{ colIdx: number; values: string[] }> = [];
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i];
+      const vals = singleColFilters[col.id];
+      if (vals && vals.length > 0) {
+        out.push({ colIdx: i, values: vals });
+      }
+    }
+    return out;
+  }, [columns, singleColFilters]);
+
   const activeTabRef = useRef(activeTab);
   const metaRef = useRef(meta);
   const errorsOnlyRef = useRef(errorsOnly);
   const searchQueryRef = useRef(searchQuery);
+  const resolvedSingleColFiltersRef = useRef(resolvedSingleColFilters);
   const combinerFilesRef = useRef(combinerFiles);
   const combinerApplyRulesRef = useRef(combinerApplyRules);
   const combinerOverridesRef = useRef(combinerOverrides);
@@ -595,6 +645,7 @@ export default function App() {
   metaRef.current = meta;
   errorsOnlyRef.current = errorsOnly;
   searchQueryRef.current = searchQuery;
+  resolvedSingleColFiltersRef.current = resolvedSingleColFilters;
   combinerFilesRef.current = combinerFiles;
   combinerApplyRulesRef.current = combinerApplyRules;
   combinerOverridesRef.current = combinerOverrides;
@@ -720,6 +771,9 @@ export default function App() {
             setPage(1);
             setSearchQuery('');
             setErrorsOnly(false);
+            setSingleColFilters({});
+            setSingleColUniqueValues({});
+            singleColUniqueReqMapRef.current.clear();
             setPageRows(msg.initialPage ?? []);
             setTotalFiltered(nextMeta.rowCount);
             setIsLoadingPage(false);
@@ -727,10 +781,6 @@ export default function App() {
             setIsParsing(false);
             setParseProgress(null);
             setParseError(null);
-
-            if (msg.needsSheetPicker) {
-              setShowSheetPicker(true);
-            }
           };
 
           if (typeEngineModuleCache) {
@@ -744,7 +794,11 @@ export default function App() {
           setMeta((prev) =>
             prev ? { ...prev, rowCount: msg.rowCount, isCountingRows: true } : prev
           );
-          if (!errorsOnlyRef.current && !searchQueryRef.current.trim()) {
+          if (
+            !errorsOnlyRef.current &&
+            !searchQueryRef.current.trim() &&
+            resolvedSingleColFiltersRef.current.length === 0
+          ) {
             setTotalFiltered(msg.rowCount);
           }
           break;
@@ -753,7 +807,11 @@ export default function App() {
           setMeta((prev) =>
             prev ? { ...prev, rowCount: msg.rowCount, isCountingRows: false } : prev
           );
-          if (!errorsOnlyRef.current && !searchQueryRef.current.trim()) {
+          if (
+            !errorsOnlyRef.current &&
+            !searchQueryRef.current.trim() &&
+            resolvedSingleColFiltersRef.current.length === 0
+          ) {
             setTotalFiltered(msg.rowCount);
             if (
               pageRef.current === 1 &&
@@ -772,6 +830,7 @@ export default function App() {
                 globalStrategy: globalErrorRef.current,
                 overrides: singleOverridesRef.current,
                 wrapupMap: singleWrapupMapRef.current,
+                columnFilters: resolvedSingleColFiltersRef.current,
               });
             }
           }
@@ -782,6 +841,23 @@ export default function App() {
             setPageRows(msg.rows);
             setTotalFiltered(msg.totalFiltered);
             setIsLoadingPage(false);
+          }
+          break;
+        }
+        case 'SINGLE_COL_UNIQUE_VALUES_READY': {
+          const reqId = msg.requestId as number;
+          const colId = singleColUniqueReqMapRef.current.get(reqId);
+          singleColUniqueReqMapRef.current.delete(reqId);
+          if (colId) {
+            setSingleColUniqueValues((prev) => ({
+              ...prev,
+              [colId]: {
+                loading: false,
+                values: Array.isArray(msg.values) ? msg.values : [],
+                totalUnique: Number(msg.totalUnique ?? 0),
+                truncated: Boolean(msg.truncated),
+              },
+            }));
           }
           break;
         }
@@ -872,6 +948,7 @@ export default function App() {
                 globalStrategy: globalErrorRef.current,
                 overrides: singleOverridesRef.current,
                 wrapupMap: singleWrapupMapRef.current,
+                columnFilters: resolvedSingleColFiltersRef.current,
               });
             }
 
@@ -899,6 +976,7 @@ export default function App() {
               format: msg.fileName.toLowerCase().endsWith('.xlsx') ? 'xlsx' : 'csv',
             });
           }
+          showCompactExportToast({ phase: 'Done', percent: 100, done: true });
           const dupRemoved = Number(msg.duplicatesRemoved ?? 0);
           const dupSuffix =
             dupRemoved > 0 ? ` (${dupRemoved.toLocaleString()} duplicates removed)` : '';
@@ -1163,6 +1241,7 @@ export default function App() {
           setIsCombining(false);
           setCombineProgress(null);
           setCombineError(null);
+          showCompactExportToast({ phase: 'Done', percent: 100, done: true });
           showToast(
             msg.streamedToDisk
               ? `Saved ${msg.rowsCombined.toLocaleString()} rows to ${msg.fileName}${dupSuffix}${timeSuffix}`
@@ -1255,6 +1334,7 @@ export default function App() {
           }
           setIsExportingCustomerMapping(false);
           setCustomerMappingExportProgress(null);
+          showCompactExportToast({ phase: 'Done', percent: 100, done: true });
           showToast(
             msg.streamedToDisk
               ? `Saved ${msg.totalRows.toLocaleString()} customers to ${msg.fileName}`
@@ -1299,6 +1379,7 @@ export default function App() {
           setActiveAllExportKey(null);
           setAllExportProgress(null);
           setAllExportError(null);
+          showCompactExportToast({ phase: 'Done', percent: 100, done: true });
           showToast(
             msg.splitSheets > 1
               ? `Downloaded ${msg.fileName} (${msg.splitSheets} sheets)`
@@ -1886,7 +1967,7 @@ export default function App() {
     const reqId = ++pageReqIdRef.current;
     const start = (page - 1) * pageSize;
 
-    if (errorsOnly || searchQuery.trim()) {
+    if (errorsOnly || searchQuery.trim() || resolvedSingleColFilters.length > 0) {
       setIsLoadingPage(true);
     }
 
@@ -1901,12 +1982,19 @@ export default function App() {
       globalStrategy: globalErrorRef.current,
       overrides: singleOverridesRef.current,
       wrapupMap: singleWrapupMapRef.current,
+      columnFilters: resolvedSingleColFilters,
     });
-  }, [meta, page, pageSize, searchQuery, errorsOnly]);
+  }, [meta, page, pageSize, searchQuery, errorsOnly, resolvedSingleColFilters]);
 
-  // Re-filter in worker only when Errors Only is actively enabled and schema/strategy/wrapupMap changes
+  // Invalidate cached column filter unique values when schema, strategy, overrides, or wrap-up mapping change
   useEffect(() => {
-    if (!meta || !workerRef.current || !errorsOnly) return;
+    setSingleColUniqueValues({});
+    singleColUniqueReqMapRef.current.clear();
+  }, [columns, globalErrorHandling, singleOverrides, singleWrapupMap]);
+
+  // Re-filter in worker when Errors Only or column filters are actively enabled and schema/strategy/wrapupMap changes
+  useEffect(() => {
+    if (!meta || !workerRef.current || (!errorsOnly && resolvedSingleColFilters.length === 0)) return;
     const reqId = ++pageReqIdRef.current;
     setIsLoadingPage(true);
     workerRef.current.postMessage({
@@ -1915,11 +2003,12 @@ export default function App() {
       start: (page - 1) * pageSize,
       count: pageSize,
       search: searchQuery,
-      errorsOnly: true,
+      errorsOnly,
       columns,
       globalStrategy: globalErrorHandling,
       overrides: singleOverrides,
       wrapupMap: singleWrapupMap,
+      columnFilters: resolvedSingleColFilters,
     });
   }, [columns, globalErrorHandling, singleWrapupMap]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -2047,6 +2136,9 @@ export default function App() {
     setSingleErrorPreviewRows([]);
     setErrorsOnly(false);
     setSearchQuery('');
+    setSingleColFilters({});
+    setSingleColUniqueValues({});
+    singleColUniqueReqMapRef.current.clear();
     setStagedCombinerFiles([]);
     showToast('File removed');
   }, [showToast]);
@@ -2231,7 +2323,12 @@ export default function App() {
             opts.includeBom,
             singleOverrides,
             singleWrapupMap,
-            globalErrorHandling
+            globalErrorHandling,
+            {
+              search: searchQueryRef.current,
+              errorsOnly: errorsOnlyRef.current,
+              columnFilters: resolvedSingleColFiltersRef.current,
+            }
           );
           triggerDownloadLazy(instantResult.blob, finalFileName);
           lastExportOptsRef.current = null;
@@ -2241,6 +2338,7 @@ export default function App() {
             format: opts.format,
           });
           setOrganizerSubTab((prev) => (prev === 'filePreview' ? 'filePreview' : 'filesFolders'));
+          showCompactExportToast({ phase: 'Done', percent: 100, done: true });
           showToast(
             instantResult.duplicatesRemoved > 0
               ? `Downloaded ${finalFileName} (${instantResult.duplicatesRemoved.toLocaleString()} duplicates removed)`
@@ -2278,6 +2376,9 @@ export default function App() {
           overrides: singleOverrides,
           fileHandle: undefined,
           wrapupMap: singleWrapupMap,
+          search: searchQueryRef.current,
+          errorsOnly: errorsOnlyRef.current,
+          columnFilters: resolvedSingleColFiltersRef.current,
         });
       } catch (err) {
         const message =
@@ -2289,8 +2390,51 @@ export default function App() {
         showToast(message);
       }
     },
-    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, singleErrorRowCount, showToast, ensureWorker]
+    [meta, columns, globalErrorHandling, singleOverrides, singleWrapupMap, singleErrorRowCount, showToast, showCompactExportToast, ensureWorker]
   );
+
+  const handleRequestSingleColUniqueValues = useCallback(
+    (colId: string, colIdx: number) => {
+      const worker = workerRef.current;
+      if (!worker || !metaRef.current) return;
+      const existing = singleColUniqueValues[colId];
+      if (existing && (existing.loading || existing.values.length > 0)) return;
+      const reqId = ++singleColUniqueReqIdRef.current;
+      singleColUniqueReqMapRef.current.set(reqId, colId);
+      setSingleColUniqueValues((prev) => ({
+        ...prev,
+        [colId]: { loading: true, values: [], totalUnique: 0, truncated: false },
+      }));
+      worker.postMessage({
+        type: 'GET_SINGLE_COL_UNIQUE_VALUES',
+        requestId: reqId,
+        colIdx,
+        columns: columnsRef.current,
+        globalStrategy: globalErrorRef.current,
+        overrides: singleOverridesRef.current,
+        wrapupMap: singleWrapupMapRef.current,
+      });
+    },
+    [singleColUniqueValues]
+  );
+
+  const handleChangeSingleColFilter = useCallback((colId: string, values: string[]) => {
+    setSingleColFilters((prev) => {
+      if (!values || values.length === 0) {
+        if (!(colId in prev)) return prev;
+        const next = { ...prev };
+        delete next[colId];
+        return next;
+      }
+      return { ...prev, [colId]: values };
+    });
+    setPage(1);
+  }, []);
+
+  const handleClearSingleColFilters = useCallback(() => {
+    setSingleColFilters({});
+    setPage(1);
+  }, []);
 
   const handleLoadReferenceFile = useCallback(
     (role: ReferenceFileRole, file: File) => {
@@ -2882,10 +3026,15 @@ export default function App() {
       let addedCount = 0;
       let skippedDupes = 0;
       setStagedCombinerFiles((prev) => {
+        const hasMainIncoming = toStage.some((entry) => entry.role === 'main');
+        const base =
+          activeTabRef.current === 'organizer' && hasMainIncoming
+            ? prev.filter((it) => it.role !== 'main')
+            : prev;
         const seen = new Set(
-          prev.map((it) => `${it.relativePath}|${it.file.size}|${it.file.lastModified}`)
+          base.map((it) => `${it.relativePath}|${it.file.size}|${it.file.lastModified}`)
         );
-        const next = [...prev];
+        const next = [...base];
         for (const entry of toStage) {
           const sig = `${entry.relativePath}|${entry.file.size}|${entry.file.lastModified}`;
           if (seen.has(sig)) {
@@ -4931,88 +5080,62 @@ export default function App() {
         </div>
       </header>
 
-      {/* Persistent Non-Blocking Top Header Export/Combine Progress Strip (visible across all tabs) */}
-      {((isExporting && exportProgress) ||
-        (isCombining && combineProgress) ||
-        (isExportingCustomerMapping && customerMappingExportProgress) ||
-        Boolean(activeAllExportKey && allExportProgress)) && (() => {
+      {/* Compact Top-Right Export/Combine Progress Toast (non-blocking, no backdrop) */}
+      {(() => {
         const isAllExp = Boolean(activeAllExportKey && allExportProgress);
         const isCmExp = Boolean(isExportingCustomerMapping && customerMappingExportProgress);
         const isComb = Boolean(isCombining && combineProgress);
+        const isSingleExp = Boolean(isExporting && exportProgress);
+        const hasActiveJob = isAllExp || isCmExp || isComb || isSingleExp;
 
-        const phaseLabel = isComb
-          ? combineProgress!.phase || 'Combining files…'
-          : isCmExp
-            ? customerMappingExportProgress!.phase || 'Exporting Customer Mapping…'
-            : isAllExp
-              ? allExportProgress!.phase || 'Preparing export…'
-              : exportProgress!.phase || 'Exporting file…';
+        if (!hasActiveJob && !exportToastState) return null;
 
-        const pctVal = isComb
-          ? combineProgress!.percent ?? 0
-          : isCmExp
-            ? customerMappingExportProgress!.percent ?? 0
-            : isAllExp
-              ? allExportProgress!.percent ?? 0
-              : exportProgress!.percent ?? 0;
+        const isDone = !hasActiveJob && Boolean(exportToastState?.done);
+        const pctVal = hasActiveJob
+          ? isComb
+            ? combineProgress!.percent ?? 0
+            : isCmExp
+              ? customerMappingExportProgress!.percent ?? 0
+              : isAllExp
+                ? allExportProgress!.percent ?? 0
+                : exportProgress!.percent ?? 0
+          : exportToastState!.percent;
 
-        const rowsText = isComb
-          ? `${combineProgress!.rowsCombined.toLocaleString()} rows · ${combineProgress!.fileIndex}/${combineProgress!.totalFiles} files`
-          : isCmExp
-            ? customerMappingExportProgress!.totalRows !== undefined
-              ? `${(customerMappingExportProgress!.rowsDone ?? 0).toLocaleString()} / ${customerMappingExportProgress!.totalRows.toLocaleString()} rows`
-              : `${(customerMappingExportProgress!.rowsDone ?? 0).toLocaleString()} rows`
-            : isAllExp
-              ? allExportProgress!.totalRows !== undefined
-                ? `${(allExportProgress!.rowsDone ?? 0).toLocaleString()} / ${allExportProgress!.totalRows.toLocaleString()} rows`
-                : allExportProgress!.rowsDone !== undefined
-                  ? `${allExportProgress!.rowsDone.toLocaleString()} rows`
-                  : ''
-              : `${(exportProgress!.rowsLoaded ?? 0).toLocaleString()} / ${(meta?.rowCount ?? 0).toLocaleString()} rows`;
+        const labelText = isDone
+          ? exportToastState!.phase || 'Done'
+          : isComb
+            ? `Combining ${formatProgressPct(pctVal)}`
+            : exportToastState && !hasActiveJob
+              ? `${exportToastState.phase === 'Process Done' ? 'Process Done' : `${exportToastState.phase} ${formatProgressPct(pctVal)}`}`
+              : `Exporting ${formatProgressPct(pctVal)}`;
 
         return (
           <div
             role="status"
             aria-live="polite"
-            className="w-full shrink-0 border-b border-[#bbf7d0] bg-[#f0fdf4]"
+            className="fixed top-4 right-4 z-50 max-w-[240px] pointer-events-none rounded-lg border border-[#cbd5e1] bg-white/95 backdrop-blur-xs shadow-lg overflow-hidden"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-1.5 text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="relative flex h-2 w-2 shrink-0">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#15803d] opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-[#15803d]" />
-                </span>
-                <span className="font-semibold text-[#0f172a] truncate">{phaseLabel}</span>
-                {isAllExp && queuedAllExportKeys.length > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#dcfce7] border border-[#bbf7d0] text-[10px] font-semibold text-[#166534] whitespace-nowrap shrink-0">
-                    +{queuedAllExportKeys.length} queued
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-3 shrink-0">
-                {rowsText && (
-                  <span className="font-mono text-[11px] tabular-nums text-[#334155]">
-                    {rowsText}
-                  </span>
-                )}
-                <span className="font-mono text-xs font-bold tabular-nums text-[#15803d]">
-                  {formatProgressPct(pctVal)}
-                </span>
-                {isAllExp && (
-                  <button
-                    type="button"
-                    onClick={handleCancelAllExport}
-                    className="px-2 py-0.5 rounded border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[11px] font-semibold text-[#b91c1c] transition-colors cursor-pointer shrink-0"
-                  >
-                    Cancel{queuedAllExportKeys.length > 0 ? ' All' : ''}
-                  </button>
-                )}
-              </div>
+            <div className="flex items-center gap-2 px-3 py-1.5 text-xs font-semibold text-[#0f172a]">
+              {isDone ? (
+                <Check className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+              ) : (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
+              )}
+              <span className="truncate whitespace-nowrap tabular-nums">{labelText}</span>
+              {isAllExp && (
+                <button
+                  type="button"
+                  onClick={handleCancelAllExport}
+                  className="pointer-events-auto ml-1 text-[10px] font-semibold text-[#dc2626] hover:underline cursor-pointer shrink-0"
+                >
+                  Cancel
+                </button>
+              )}
             </div>
-            <div className="w-full h-1 bg-[#dcfce7] overflow-hidden">
+            <div className="w-full h-[2px] bg-[#e2e8f0]">
               <div
                 className="h-full bg-[#15803d] transition-all duration-150 ease-out"
-                style={{ width: `${Math.min(100, Math.max(1.5, pctVal))}%` }}
+                style={{ width: `${Math.min(100, Math.max(isDone ? 100 : 2, pctVal))}%` }}
               />
             </div>
           </div>
@@ -5030,6 +5153,7 @@ export default function App() {
           <TsCallDetailsCombineView
             resetSignal={tsCombineResetSignal}
             onShowToast={showToast}
+            onExportProgress={showCompactExportToast}
           />
         </Suspense>
       ) : activeTab === 'combiner' ? (
@@ -5263,6 +5387,11 @@ export default function App() {
               setPage(1);
             }}
             onChangeGlobalErrorHandling={setGlobalErrorHandling}
+            columnFilters={singleColFilters}
+            colUniqueValues={singleColUniqueValues}
+            onRequestColUniqueValues={handleRequestSingleColUniqueValues}
+            onChangeColumnFilter={handleChangeSingleColFilter}
+            onClearColumnFilters={handleClearSingleColFilters}
             onExportCsv={() => setExportModalFormat('csv')}
             onExportXlsx={() => setExportModalFormat('xlsx')}
             exportError={exportError?.message ?? null}

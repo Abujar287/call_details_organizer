@@ -2821,7 +2821,8 @@ export async function exportCombinedSheetCsv(
   sheet: CombinedSheetData,
   fileBaseName: string,
   globalFormats?: Record<string, TsColumnFormat>,
-  rowIndices?: number[] | null
+  rowIndices?: number[] | null,
+  onProgress?: (percent: number, phase?: string) => void
 ): Promise<TsExportResult> {
   const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
   const colCount = sheet.headers.length;
@@ -2835,7 +2836,9 @@ export async function exportCombinedSheetCsv(
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const stripGrandTotal = isSummarySheetName(sheet.name);
   const BATCH = 5000;
+  const YIELD_EVERY = 8000;
   let buf = '';
+  onProgress?.(2, 'Exporting');
   for (let i = 0; i < totalToProcess; i++) {
     const row = sheet.rows[rowIndices ? rowIndices[i] : i];
     if (!row) continue;
@@ -2850,27 +2853,34 @@ export async function exportCombinedSheetCsv(
     }
     if (seen.has(sig)) {
       duplicatesRemoved++;
-      continue;
-    }
-    seen.add(sig);
+    } else {
+      seen.add(sig);
 
-    let line = '';
-    for (let c = 0; c < colCount; c++) {
-      if (c > 0) line += ',';
-      line += escapeCsvCell(formatted[c]);
+      let line = '';
+      for (let c = 0; c < colCount; c++) {
+        if (c > 0) line += ',';
+        line += escapeCsvCell(formatted[c]);
+      }
+      buf += line + '\r\n';
+      exportedRows++;
+      if (exportedRows % BATCH === 0) {
+        chunks.push(buf);
+        buf = '';
+      }
     }
-    buf += line + '\r\n';
-    exportedRows++;
-    if (exportedRows % BATCH === 0) {
-      chunks.push(buf);
-      buf = '';
+    if (totalToProcess > 0 && (i + 1) % YIELD_EVERY === 0) {
+      const pct = Math.min(95, Math.max(2, Math.round(((i + 1) / totalToProcess) * 95)));
+      onProgress?.(pct, 'Exporting');
+      await new Promise<void>((r) => setTimeout(r, 0));
     }
   }
   if (buf) chunks.push(buf);
 
+  onProgress?.(98, 'Exporting');
   const blob = new Blob(chunks, { type: 'text/csv;charset=utf-8;' });
   const { triggerBlobDownload } = await import('./saveFile');
   triggerBlobDownload(blob, `${sanitizeTsExportBaseName(fileBaseName)}.csv`);
+  onProgress?.(100, 'Process Done');
   return { exportedRows, duplicatesRemoved };
 }
 
@@ -2883,8 +2893,10 @@ export async function exportCombinedSheetsXlsx(
   sheets: CombinedSheetData[],
   fileBaseName: string,
   globalFormats?: Record<string, TsColumnFormat>,
-  rowIndicesBySheetKey?: Record<string, number[] | null>
+  rowIndicesBySheetKey?: Record<string, number[] | null>,
+  onProgress?: (percent: number, phase?: string) => void
 ): Promise<TsExportResult> {
+  onProgress?.(2, 'Exporting');
   const [{ FastXlsxWriter, estimateHeaderColWidth }, { triggerBlobDownload }] = await Promise.all([
     import('./fastXlsx'),
     import('./saveFile'),
@@ -2896,9 +2908,17 @@ export async function exportCombinedSheetsXlsx(
 
   let totalExported = 0;
   let totalDuplicatesRemoved = 0;
+  const activeSheets = sheets.filter(
+    (s) => !isRedundantPreviousCallDetailsSheet(s.normalizedKey || s.name)
+  );
+  const grandTotalRows = activeSheets.reduce((sum, s) => {
+    const sub = rowIndicesBySheetKey?.[s.normalizedKey] ?? null;
+    return sum + (sub ? sub.length : s.rows.length);
+  }, 0);
+  let processedRows = 0;
+  const YIELD_EVERY = 8000;
 
-  for (const sheet of sheets) {
-    if (isRedundantPreviousCallDetailsSheet(sheet.normalizedKey || sheet.name)) continue;
+  for (const sheet of activeSheets) {
     const stripGrandTotal = isSummarySheetName(sheet.name);
     const colCount = sheet.headers.length;
     const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
@@ -2924,6 +2944,12 @@ export async function exportCombinedSheetsXlsx(
     const totalToProcess = sheetRowIndices ? sheetRowIndices.length : sheet.rows.length;
 
     for (let i = 0; i < totalToProcess; i++) {
+      processedRows++;
+      if (grandTotalRows > 0 && processedRows % YIELD_EVERY === 0) {
+        const pct = Math.min(95, Math.max(2, Math.round((processedRows / grandTotalRows) * 95)));
+        onProgress?.(pct, 'Exporting');
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
       const row = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
       if (!row) continue;
       if (stripGrandTotal && isGrandTotalRow(row)) continue;

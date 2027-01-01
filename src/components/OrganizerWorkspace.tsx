@@ -2,7 +2,6 @@ import React, { lazy, Suspense, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
-  Check,
   Download,
   Eye,
   FileSpreadsheet,
@@ -150,6 +149,19 @@ export interface OrganizerWorkspaceProps {
   onChangeSearch: (q: string) => void;
   onToggleErrorsOnly: () => void;
   onChangeGlobalErrorHandling: (strategy: ErrorHandlingStrategy) => void;
+  columnFilters?: Record<string, string[]>;
+  colUniqueValues?: Record<
+    string,
+    {
+      loading: boolean;
+      values: { value: string; count: number }[];
+      totalUnique: number;
+      truncated: boolean;
+    }
+  >;
+  onRequestColUniqueValues?: (colId: string, colIdx: number) => void;
+  onChangeColumnFilter?: (colId: string, values: string[]) => void;
+  onClearColumnFilters?: () => void;
   onExportCsv: () => void;
   onExportXlsx: () => void;
   exportError?: string | null;
@@ -284,6 +296,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onChangeSearch,
   onToggleErrorsOnly,
   onChangeGlobalErrorHandling,
+  columnFilters,
+  colUniqueValues,
+  onRequestColUniqueValues,
+  onChangeColumnFilter,
+  onClearColumnFilters,
   onExportCsv,
   onExportXlsx,
   exportError = null,
@@ -387,6 +404,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
       onChangeSearch={onChangeSearch}
       onToggleErrorsOnly={onToggleErrorsOnly}
       onChangeGlobalErrorHandling={onChangeGlobalErrorHandling}
+      columnFilters={columnFilters}
+      colUniqueValues={colUniqueValues}
+      onRequestColUniqueValues={onRequestColUniqueValues}
+      onChangeColumnFilter={onChangeColumnFilter}
+      onClearColumnFilters={onClearColumnFilters}
     />
   );
 
@@ -580,20 +602,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         </div>
       )}
 
-      {lastExportInfo && (
-        <div className="w-full flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#bbf7d0] bg-[#ecfdf5] text-xs text-[#065f46] shrink-0">
-          <div className="flex items-center gap-2 font-medium">
-            <Check className="h-4 w-4 text-[#15803d] shrink-0" />
-            <span>
-              Exported{' '}
-              <strong className="font-mono text-[#064e3b]">{lastExportInfo.fileName}</strong> (
-              {lastExportInfo.rowCount.toLocaleString()} rows) — showing exact formatted and mapped
-              data layout below.
-            </span>
-          </div>
-        </div>
-      )}
-
       {isFilePreview && showColumnFormatting ? (
         <main className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden">
           <Suspense fallback={OrganizerPanelFallback}>
@@ -757,23 +765,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    isDirectoryPickerSupported
-                      ? refFolderInputRef.current?.click()
-                      : refMultiFileFallbackRef.current?.click()
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  Extra Required Files
-                </button>
-                <button
-                  type="button"
                   onClick={() => replaceFileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                  Choose Different Files
+                  Choose file
                 </button>
                 <button
                   type="button"
@@ -790,6 +786,18 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   <span>
                     {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
                   </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    isDirectoryPickerSupported
+                      ? refFolderInputRef.current?.click()
+                      : refMultiFileFallbackRef.current?.click()
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Extra Required Files
                 </button>
                 {stagedFiles.length > 0 && onClearStagedFiles && (
                   <button

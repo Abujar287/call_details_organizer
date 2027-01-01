@@ -1198,6 +1198,46 @@ function applyRowOverride(
   return copy;
 }
 
+interface RawColumnFilterSpec {
+  colIdx: number;
+  values: string[];
+}
+
+interface ResolvedColumnFilter {
+  colIdx: number;
+  allowed: Set<string>;
+}
+
+function buildResolvedFilterSets(
+  columnFilters: RawColumnFilterSpec[] | undefined,
+  colCount: number
+): ResolvedColumnFilter[] {
+  if (!columnFilters || columnFilters.length === 0) return [];
+  const out: ResolvedColumnFilter[] = [];
+  for (let i = 0; i < columnFilters.length; i++) {
+    const f = columnFilters[i];
+    if (!f || f.colIdx < 0 || f.colIdx >= colCount || !Array.isArray(f.values) || f.values.length === 0) {
+      continue;
+    }
+    const allowed = new Set<string>();
+    for (let j = 0; j < f.values.length; j++) {
+      allowed.add(String(f.values[j]).trim().toLowerCase());
+    }
+    out.push({ colIdx: f.colIdx, allowed });
+  }
+  return out;
+}
+
+function matchesColumnFilters(displayRow: string[], filters: ResolvedColumnFilter[]): boolean {
+  for (let i = 0; i < filters.length; i++) {
+    const f = filters[i];
+    const rawVal = (displayRow[f.colIdx] ?? '').trim().toLowerCase();
+    const key = rawVal === '' ? '(blank)' : rawVal;
+    if (!f.allowed.has(key)) return false;
+  }
+  return true;
+}
+
 async function filterCsvPage(
   requestId: number,
   start: number,
@@ -1207,12 +1247,16 @@ async function filterCsvPage(
   columns: ColumnConfig[],
   globalStrategy: ErrorHandlingStrategy,
   overrides?: RowOverrideMap,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  columnFilters?: RawColumnFilterSpec[]
 ) {
   if (!csvFile) return;
   const q = search.trim().toLowerCase();
   const decoder = new TextDecoder('utf-8');
   const colCount = currentHeaders.length;
+  const outColCount = columns.length;
+  const resolvedFilters = buildResolvedFilterSets(columnFilters, outColCount);
+  const hasColFilters = resolvedFilters.length > 0;
   const pageRows: { rowIndex: number; data: string[] }[] = [];
   let matched = 0;
   let rowIndex = 0;
@@ -1222,6 +1266,7 @@ async function filterCsvPage(
   const timeCtx = buildTimeRuleContext(columns);
   const checkMsisdn = csvMsisdnColIndex >= 0;
   const scratch = new Array<string>(colCount);
+  const outDisplay = hasColFilters ? new Array<string>(outColCount) : [];
 
   const processLineRange = (text: string, lineStart: number, lineEnd: number) => {
     let trimmedEnd = lineEnd;
@@ -1230,8 +1275,8 @@ async function filterCsvPage(
 
     const ov = overrides ? overrides[String(rowIndex)] : undefined;
 
-    // Fast raw-string search rejection before splitting columns (when no override on row)
-    if (q && !ov) {
+    // Fast raw-string search rejection before splitting columns (when no override on row and no computed col filters)
+    if (q && !ov && !hasColFilters) {
       const sliceStr = text.slice(lineStart, trimmedEnd);
       if (!sliceStr.toLowerCase().includes(q)) {
         rowIndex++;
@@ -1247,7 +1292,31 @@ async function filterCsvPage(
       return;
     }
 
-    if (q && ov) {
+    if (errorsOnly) {
+      if (!checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
+        rowIndex++;
+        return;
+      }
+    }
+
+    if (hasColFilters) {
+      evaluateRowToDisplayArray(
+        row,
+        columns,
+        globalStrategy,
+        timeCtx,
+        outDisplay,
+        wrapupMap,
+        undefined,
+        ov
+      );
+      if (!matchesColumnFilters(outDisplay, resolvedFilters)) {
+        rowIndex++;
+        return;
+      }
+    }
+
+    if (q && (ov || hasColFilters)) {
       let hit = false;
       for (let c = 0; c < row.length; c++) {
         if ((row[c] ?? '').toLowerCase().includes(q)) {
@@ -1255,14 +1324,15 @@ async function filterCsvPage(
           break;
         }
       }
-      if (!hit) {
-        rowIndex++;
-        return;
+      if (!hit && hasColFilters) {
+        for (let c = 0; c < outColCount; c++) {
+          if ((outDisplay[c] ?? '').toLowerCase().includes(q)) {
+            hit = true;
+            break;
+          }
+        }
       }
-    }
-
-    if (errorsOnly) {
-      if (!checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
+      if (!hit) {
         rowIndex++;
         return;
       }
@@ -1593,13 +1663,20 @@ function formatCellsToXmlRow(
   return xml;
 }
 
+interface ExportFilterOptions {
+  search?: string;
+  errorsOnly?: boolean;
+  columnFilters?: RawColumnFilterSpec[];
+}
+
 async function buildExportBlob(
   columns: ColumnConfig[],
   globalStrategy: ErrorHandlingStrategy,
   format: ExportFormat,
   includeBom: boolean,
   overrides?: RowOverrideMap,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  filterOpts?: ExportFilterOptions
 ): Promise<{
   blob: Blob;
   splitSheets: number;
@@ -1612,6 +1689,10 @@ async function buildExportBlob(
   const colCount = columns.length;
   const outDisplay = new Array<string>(colCount);
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+  const q = (filterOpts?.search ?? '').trim().toLowerCase();
+  const errorsOnly = Boolean(filterOpts?.errorsOnly);
+  const resolvedFilters = buildResolvedFilterSets(filterOpts?.columnFilters, colCount);
+  const hasColFilters = resolvedFilters.length > 0;
   const useHashDedup = totalExpectedRows > 250_000;
   const seenKeys = useHashDedup ? null : new Set<string>();
   const seenHashes = useHashDedup ? new Set<bigint>() : null;
@@ -1650,6 +1731,9 @@ async function buildExportBlob(
     await forEachSourceRow(
       (srcRow, rowIndex) => {
         const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
+        if (errorsOnly && !checkRowHasErrorFast(srcRow, columns, timeCtx, undefined, ov)) {
+          return;
+        }
         evaluateRowToDisplayArray(
           srcRow,
           columns,
@@ -1660,6 +1744,27 @@ async function buildExportBlob(
           undefined,
           ov
         );
+        if (hasColFilters && !matchesColumnFilters(outDisplay, resolvedFilters)) {
+          return;
+        }
+        if (q) {
+          let hit = false;
+          for (let c = 0; c < srcRow.length; c++) {
+            if ((srcRow[c] ?? '').toLowerCase().includes(q)) {
+              hit = true;
+              break;
+            }
+          }
+          if (!hit) {
+            for (let c = 0; c < colCount; c++) {
+              if ((outDisplay[c] ?? '').toLowerCase().includes(q)) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (!hit) return;
+        }
         if (isDuplicateRowCells(outDisplay)) {
           duplicatesRemoved++;
           return;
@@ -1707,6 +1812,42 @@ async function buildExportBlob(
   await forEachSourceRow(
     (srcRow, rowIndex) => {
       const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
+      if (errorsOnly && !checkRowHasErrorFast(srcRow, columns, timeCtx, undefined, ov)) {
+        return;
+      }
+      if (hasColFilters || q) {
+        evaluateRowToDisplayArray(
+          srcRow,
+          columns,
+          globalStrategy,
+          timeCtx,
+          outDisplay,
+          wrapupMap,
+          undefined,
+          ov
+        );
+        if (hasColFilters && !matchesColumnFilters(outDisplay, resolvedFilters)) {
+          return;
+        }
+        if (q) {
+          let hit = false;
+          for (let c = 0; c < srcRow.length; c++) {
+            if ((srcRow[c] ?? '').toLowerCase().includes(q)) {
+              hit = true;
+              break;
+            }
+          }
+          if (!hit) {
+            for (let c = 0; c < colCount; c++) {
+              if ((outDisplay[c] ?? '').toLowerCase().includes(q)) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (!hit) return;
+        }
+      }
       const rowCells = evaluateRowToExcelCells(
         srcRow,
         preparedExcelCols,
@@ -1751,7 +1892,8 @@ async function exportDataset(
   includeBom: boolean,
   overrides?: RowOverrideMap,
   fileHandle?: FileSystemFileHandle,
-  wrapupMap?: WrapupMapping
+  wrapupMap?: WrapupMapping,
+  filterOpts?: ExportFilterOptions
 ) {
   const finalName = fileName.toLowerCase().endsWith(`.${format}`)
     ? fileName
@@ -1763,7 +1905,8 @@ async function exportDataset(
     format,
     includeBom,
     overrides,
-    wrapupMap
+    wrapupMap,
+    filterOpts
   );
 
   if (fileHandle) {
@@ -14203,11 +14346,14 @@ self.onmessage = async (e: MessageEvent) => {
           errorsOnly,
           overrides,
           wrapupMap,
+          columnFilters,
         } = msg;
         activePageRequestId = requestId;
         const q = (search ?? '').trim().toLowerCase();
+        const resolvedFilters = buildResolvedFilterSets(columnFilters, columns.length);
+        const hasColFilters = resolvedFilters.length > 0;
 
-        if (!q && !errorsOnly) {
+        if (!q && !errorsOnly && !hasColFilters) {
           if (sourceMode === 'csv') {
             const rows = await readCsvPageRows(start, count);
             if (requestId !== activePageRequestId) return;
@@ -14264,7 +14410,8 @@ self.onmessage = async (e: MessageEvent) => {
             columns,
             globalStrategy,
             overrides,
-            wrapupMap
+            wrapupMap,
+            columnFilters
           );
           break;
         }
@@ -14275,6 +14422,8 @@ self.onmessage = async (e: MessageEvent) => {
         const msisdnIdx = isExcel ? excelMsisdnColIndex : findMsisdnColIndex(currentHeaders);
         const pageRows: { rowIndex: number; data: string[] }[] = [];
         const timeCtx = buildTimeRuleContext(columns);
+        const outColCount = columns.length;
+        const outDisplay = hasColFilters ? new Array<string>(outColCount) : [];
         let matched = 0;
 
         for (let r = 0; r < total; r++) {
@@ -14283,6 +14432,22 @@ self.onmessage = async (e: MessageEvent) => {
           const ov = overrides ? overrides[String(physIdx)] : undefined;
           const row = ov ? applyRowOverride(raw, ov) : raw;
           if (ov && msisdnIdx >= 0 && !isValidMsisdn(row[msisdnIdx])) continue;
+          if (errorsOnly && !checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
+            continue;
+          }
+          if (hasColFilters) {
+            evaluateRowToDisplayArray(
+              row,
+              columns,
+              globalStrategy,
+              timeCtx,
+              outDisplay,
+              wrapupMap,
+              undefined,
+              ov
+            );
+            if (!matchesColumnFilters(outDisplay, resolvedFilters)) continue;
+          }
           if (q) {
             let hit = false;
             for (let c = 0; c < row.length; c++) {
@@ -14291,10 +14456,15 @@ self.onmessage = async (e: MessageEvent) => {
                 break;
               }
             }
+            if (!hit && hasColFilters) {
+              for (let c = 0; c < outColCount; c++) {
+                if ((outDisplay[c] ?? '').toLowerCase().includes(q)) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
             if (!hit) continue;
-          }
-          if (errorsOnly && !checkRowHasErrorFast(row, columns, timeCtx, undefined, ov)) {
-            continue;
           }
           if (matched >= start && pageRows.length < count) {
             pageRows.push({ rowIndex: physIdx, data: row });
@@ -14307,6 +14477,72 @@ self.onmessage = async (e: MessageEvent) => {
           requestId,
           totalFiltered: matched,
           rows: pageRows,
+        });
+        break;
+      }
+
+      case 'GET_SINGLE_COL_UNIQUE_VALUES': {
+        const {
+          requestId,
+          colIdx,
+          columns,
+          globalStrategy,
+          overrides,
+          wrapupMap,
+        } = msg as {
+          requestId: number;
+          colIdx: number;
+          columns: ColumnConfig[];
+          globalStrategy: ErrorHandlingStrategy;
+          overrides?: RowOverrideMap;
+          wrapupMap?: WrapupMapping;
+        };
+        const counts = new Map<string, number>();
+        const timeCtx = buildTimeRuleContext(columns);
+        const outDisplay = new Array<string>(columns.length);
+        const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+        await forEachSourceRow(
+          (srcRow, rowIndex) => {
+            const ov = hasOverrides ? overrides![String(rowIndex)] : undefined;
+            evaluateRowToDisplayArray(
+              srcRow,
+              columns,
+              globalStrategy,
+              timeCtx,
+              outDisplay,
+              wrapupMap,
+              undefined,
+              ov
+            );
+            const rawVal = (outDisplay[colIdx] ?? '').trim();
+            const label = rawVal === '' ? '(Blank)' : rawVal;
+            counts.set(label, (counts.get(label) ?? 0) + 1);
+          },
+          'Loading column filter values…',
+          overrides,
+          async () => {
+            await new Promise((r) => setTimeout(r, 0));
+          },
+          undefined,
+          false
+        );
+        const sorted = Array.from(counts.entries())
+          .map(([value, count]) => ({ value, count }))
+          .sort((a, b) => {
+            if (a.value === '(Blank)') return 1;
+            if (b.value === '(Blank)') return -1;
+            return a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' });
+          });
+        const totalUnique = sorted.length;
+        const MAX_UNIQUE = 2000;
+        const truncated = totalUnique > MAX_UNIQUE;
+        self.postMessage({
+          type: 'SINGLE_COL_UNIQUE_VALUES_READY',
+          requestId,
+          colIdx,
+          values: truncated ? sorted.slice(0, MAX_UNIQUE) : sorted,
+          totalUnique,
+          truncated,
         });
         break;
       }
@@ -14485,7 +14721,12 @@ self.onmessage = async (e: MessageEvent) => {
             msg.includeBom,
             msg.overrides,
             msg.fileHandle,
-            msg.wrapupMap
+            msg.wrapupMap,
+            {
+              search: msg.search,
+              errorsOnly: msg.errorsOnly,
+              columnFilters: msg.columnFilters,
+            }
           );
         } catch (err: unknown) {
           const errMessage = err instanceof Error ? err.message : String(err);
