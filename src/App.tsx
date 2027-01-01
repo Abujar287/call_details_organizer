@@ -4899,7 +4899,7 @@ export default function App() {
                     setPage(1);
                   }
                 }}
-                title="Errors found — click to open Error Data tab"
+                title="Errors found — click to open Error Preview inside File Preview"
                 className="inline-flex items-center gap-1.5 rounded-full bg-[#7f1d1d] hover:bg-[#991b1b] text-white px-3 py-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer shadow-sm animate-pulse transition-colors"
               >
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />

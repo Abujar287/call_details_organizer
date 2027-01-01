@@ -773,7 +773,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     | 'customerMapping'
     | 'allExportFiles'
     | 'combinedSummary'
-    | 'errors'
   >('files');
   const filePreviewCacheRef = useRef<Map<string, CombinerPreviewState>>(new Map());
   const combinedPreviewCacheRef = useRef<Map<string, CombinerPreviewState>>(new Map());
@@ -819,6 +818,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const [fileName, setFileName] = useState('combined_organized.csv');
   const [includeBom, setIncludeBom] = useState(true);
 
+  const [showErrorPreview, setShowErrorPreview] = useState(false);
   const [issueFilter, setIssueFilter] = useState<'all' | 'date' | 'hour' | 'type'>('all');
   const [selectedErrorFileId, setSelectedErrorFileId] = useState<string | 'all'>('all');
 
@@ -992,7 +992,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   useEffect(() => {
     if (openErrorsSignal <= 0) return;
-    setSubTab('errors');
+    setSelectedErrorFileId('all');
+    setShowErrorPreview(true);
+    setSubTab('filePreview');
     if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
       onScanErrors();
     }
@@ -1528,6 +1530,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const handleOpenFilePreview = (id: string) => {
     setSelectedFileId(id);
+    setShowErrorPreview(false);
     setPreviewPage(1);
     setPreviewSearch('');
     setDebouncedSearch('');
@@ -1536,6 +1539,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
   const handleOpenReferencePreview = (role: ReferenceFileRole) => {
     setSelectedFileId(`__ref__:${role}`);
+    setShowErrorPreview(false);
     setPreviewPage(1);
     setPreviewSearch('');
     setDebouncedSearch('');
@@ -1629,11 +1633,21 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   };
 
   const handleOpenErrorsTab = (filterFileId?: string) => {
+    setSelectedErrorFileId(filterFileId || 'all');
     if (filterFileId) {
-      setSelectedErrorFileId(filterFileId);
+      setSelectedFileId(filterFileId);
     }
-    setSubTab('errors');
+    setShowErrorPreview(true);
+    setSubTab('filePreview');
     if (files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
+      onScanErrors();
+    }
+  };
+
+  const handleToggleErrorPreview = () => {
+    const next = !showErrorPreview;
+    setShowErrorPreview(next);
+    if (next && files.length > 0 && !hasScannedErrors && !isScanningErrors && !isInspecting) {
       onScanErrors();
     }
   };
@@ -1936,23 +1950,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               className={`h-3.5 w-3.5 ${subTab === 'files' ? 'text-[#15803d]' : 'text-[#94a3b8]'}`}
             />
             <span>Files &amp; Folders</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenErrorsTab()}
-            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
-              subTab === 'errors'
-                ? 'border-[#d97706] text-[#92400e]'
-                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
-            }`}
-          >
-            <AlertTriangle
-              className={`h-3.5 w-3.5 ${
-                subTab === 'errors' ? 'text-[#d97706]' : hasScannedErrors && totalErrors > 0 ? 'text-[#d97706]' : 'text-[#94a3b8]'
-              }`}
-            />
-            <span>Error Data</span>
           </button>
 
           <button
@@ -2747,114 +2744,174 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               <div className="flex flex-wrap items-center gap-3">
                 {subTab === 'filePreview' && (activePreviewFile || activeRefRolePreview) ? (
                   <>
-                    <select
-                      aria-label="Select file to preview"
-                      value={
-                        activeRefRolePreview
-                          ? `__ref__:${activeRefRolePreview}`
-                          : activePreviewFile?.id ?? ''
+                    <button
+                      type="button"
+                      aria-pressed={showErrorPreview}
+                      onClick={handleToggleErrorPreview}
+                      title={
+                        showErrorPreview
+                          ? 'Showing error preview — click to return to full file preview'
+                          : 'Inspect validation errors directly inside File Preview'
                       }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val.startsWith('__ref__:')) {
-                          handleOpenReferencePreview(val.slice(8) as ReferenceFileRole);
-                        } else {
-                          handleOpenFilePreview(val);
-                        }
-                      }}
-                      className="max-w-[320px] rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 text-xs font-semibold text-[#0f172a] focus:border-[#15803d] focus:bg-white focus:outline-none cursor-pointer"
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        showErrorPreview
+                          ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
+                          : hasScannedErrors && totalErrors > 0
+                            ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+                            : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+                      }`}
                     >
-                      {files.length > 0 && (
-                        <optgroup label="Call Details">
-                          {files.map((f, i) => (
-                            <option key={f.id} value={f.id}>
-                              #{i + 1} · {f.file.name} ({(f.rowCount ?? 0).toLocaleString()} rows)
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      {hasAnyExtraPreviewFile && (
-                        <optgroup label="Required Data Folder">
-                          {EXTRA_REQUIRED_FILE_SLOTS.map(({ role, title }) => {
-                            const refMeta = effectiveRefs[role];
-                            if (!refMeta) return null;
-                            return (
-                              <option key={role} value={`__ref__:${role}`}>
-                                {title} · {refMeta.fileName} ({refMeta.totalRows.toLocaleString()} rows)
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                      )}
-                    </select>
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>Error Preview</span>
+                    </button>
 
-                    {activeRefRolePreview && effectiveRefs[activeRefRolePreview] ? (
-                      <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-1.5 font-mono text-[11px] text-[#14532d] tabular-nums">
-                        <span className="font-sans font-semibold text-[#15803d]">
-                          {activeRefRolePreview === 'ordered'
-                            ? 'Ordered Customer'
-                            : EXTRA_REQUIRED_ROLE_LABELS[activeRefRolePreview]}
-                        </span>
-                        <span className="text-[#86efac]">·</span>
-                        <span>
-                          {effectiveRefs[activeRefRolePreview]!.totalRows.toLocaleString()} rows
-                        </span>
-                        <span className="text-[#86efac]">·</span>
-                        <span>
-                          {effectiveRefs[activeRefRolePreview]!.uniqueMsisdns.toLocaleString()} MSISDNs
-                        </span>
-                      </div>
-                    ) : (
+                    {onFixAllErrors && (() => {
+                      const canFixErrors =
+                        files.length > 0 &&
+                        hasScannedErrors &&
+                        totalErrors > 0 &&
+                        !isScanningErrors &&
+                        !isFixingErrors &&
+                        !isInspecting &&
+                        !isCombining;
+                      return (
+                        <button
+                          type="button"
+                          disabled={!canFixErrors}
+                          onClick={onFixAllErrors}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                            canFixErrors
+                              ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer shadow-xs'
+                              : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed shadow-none'
+                          }`}
+                          title={
+                            hasScannedErrors && totalErrors === 0
+                              ? 'No errors detected to fix'
+                              : 'Automatically fix all detected errors across all affected columns and rows using target column formats'
+                          }
+                        >
+                          {isFixingErrors ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wrench className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isFixingErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
+                        </button>
+                      );
+                    })()}
+
+                    {!showErrorPreview && (
                       <>
-                        {(activePreviewFile?.minDate ||
-                          activePreviewFile?.maxDate ||
-                          activePreviewData.minDate ||
-                          activePreviewData.maxDate) && (
-                          <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
-                            <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                            <span>
-                              Min Date:{' '}
-                              <strong className="text-[#0f172a]">
-                                {formatDateOnlyLabel(
-                                  activePreviewFile?.minDate ?? activePreviewData.minDate
-                                ) ?? '—'}
-                              </strong>
+                        <select
+                          aria-label="Select file to preview"
+                          value={
+                            activeRefRolePreview
+                              ? `__ref__:${activeRefRolePreview}`
+                              : activePreviewFile?.id ?? ''
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val.startsWith('__ref__:')) {
+                              handleOpenReferencePreview(val.slice(8) as ReferenceFileRole);
+                            } else {
+                              handleOpenFilePreview(val);
+                            }
+                          }}
+                          className="max-w-[320px] rounded-lg border border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 text-xs font-semibold text-[#0f172a] focus:border-[#15803d] focus:bg-white focus:outline-none cursor-pointer"
+                        >
+                          {files.length > 0 && (
+                            <optgroup label="Call Details">
+                              {files.map((f, i) => (
+                                <option key={f.id} value={f.id}>
+                                  #{i + 1} · {f.file.name} ({(f.rowCount ?? 0).toLocaleString()} rows)
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {hasAnyExtraPreviewFile && (
+                            <optgroup label="Required Data Folder">
+                              {EXTRA_REQUIRED_FILE_SLOTS.map(({ role, title }) => {
+                                const refMeta = effectiveRefs[role];
+                                if (!refMeta) return null;
+                                return (
+                                  <option key={role} value={`__ref__:${role}`}>
+                                    {title} · {refMeta.fileName} ({refMeta.totalRows.toLocaleString()} rows)
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          )}
+                        </select>
+
+                        {activeRefRolePreview && effectiveRefs[activeRefRolePreview] ? (
+                          <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-1.5 font-mono text-[11px] text-[#14532d] tabular-nums">
+                            <span className="font-sans font-semibold text-[#15803d]">
+                              {activeRefRolePreview === 'ordered'
+                                ? 'Ordered Customer'
+                                : EXTRA_REQUIRED_ROLE_LABELS[activeRefRolePreview]}
                             </span>
-                            <span className="text-[#cbd5e1]">·</span>
+                            <span className="text-[#86efac]">·</span>
                             <span>
-                              Max Date:{' '}
-                              <strong className="text-[#0f172a]">
-                                {formatDateOnlyLabel(
-                                  activePreviewFile?.maxDate ?? activePreviewData.maxDate
-                                ) ?? '—'}
-                              </strong>
+                              {effectiveRefs[activeRefRolePreview]!.totalRows.toLocaleString()} rows
+                            </span>
+                            <span className="text-[#86efac]">·</span>
+                            <span>
+                              {effectiveRefs[activeRefRolePreview]!.uniqueMsisdns.toLocaleString()} MSISDNs
                             </span>
                           </div>
+                        ) : (
+                          <>
+                            {(activePreviewFile?.minDate ||
+                              activePreviewFile?.maxDate ||
+                              activePreviewData.minDate ||
+                              activePreviewData.maxDate) && (
+                              <div className="inline-flex items-center gap-2 rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2.5 py-1 font-mono text-[11px] text-[#334155] tabular-nums">
+                                <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                                <span>
+                                  Min Date:{' '}
+                                  <strong className="text-[#0f172a]">
+                                    {formatDateOnlyLabel(
+                                      activePreviewFile?.minDate ?? activePreviewData.minDate
+                                    ) ?? '—'}
+                                  </strong>
+                                </span>
+                                <span className="text-[#cbd5e1]">·</span>
+                                <span>
+                                  Max Date:{' '}
+                                  <strong className="text-[#0f172a]">
+                                    {formatDateOnlyLabel(
+                                      activePreviewFile?.maxDate ?? activePreviewData.maxDate
+                                    ) ?? '—'}
+                                  </strong>
+                                </span>
+                              </div>
+                            )}
+                            {activePreviewFile?.error ? (
+                              <span
+                                title={activePreviewFile.error}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                <span className="max-w-[260px] truncate">{activePreviewFile.error}</span>
+                              </span>
+                            ) : activePreviewFile?.formatReport ? (
+                              activePreviewFile.formatReport.isMatch ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-xs font-semibold text-[#15803d]">
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  <span>OK</span>
+                                </span>
+                              ) : (
+                                <span
+                                  title={summarizeFormatMismatch(activePreviewFile)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
+                                >
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                  <span>{summarizeFormatMismatch(activePreviewFile)}</span>
+                                </span>
+                              )
+                            ) : null}
+                          </>
                         )}
-                        {activePreviewFile?.error ? (
-                          <span
-                            title={activePreviewFile.error}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
-                          >
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                            <span className="max-w-[260px] truncate">{activePreviewFile.error}</span>
-                          </span>
-                        ) : activePreviewFile?.formatReport ? (
-                          activePreviewFile.formatReport.isMatch ? (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-[#bbf7d0] bg-[#ecfdf5] px-2.5 py-1 text-xs font-semibold text-[#15803d]">
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                              <span>OK</span>
-                            </span>
-                          ) : (
-                            <span
-                              title={summarizeFormatMismatch(activePreviewFile)}
-                              className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c]"
-                            >
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                              <span>{summarizeFormatMismatch(activePreviewFile)}</span>
-                            </span>
-                          )
-                        ) : null}
                       </>
                     )}
                   </>
@@ -2932,6 +2989,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
 
                 {/* Search Box */}
+                {!(subTab === 'filePreview' && showErrorPreview) && (
                 <div className="relative">
                   <Search className="h-3.5 w-3.5 text-[#94a3b8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -2958,6 +3016,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </button>
                   )}
                 </div>
+                )}
 
                 {/* Combined Preview Filter Toggle & Clear Filter Buttons */}
                 {subTab === 'combinedPreview' && (
@@ -3001,7 +3060,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
               </div>
 
-              {/* Pagination Controls */}
+              {/* Pagination Controls (hidden while Error Preview is active) */}
+              {!(subTab === 'filePreview' && showErrorPreview) && (
               <div className="flex flex-wrap items-center gap-2.5 text-xs">
                 {isLoadingPreview && (
                   <span className="inline-flex items-center gap-1 text-[#15803d] font-medium">
@@ -3098,8 +3158,371 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </button>
                 </div>
               </div>
+              )}
             </div>
 
+            {subTab === 'filePreview' && showErrorPreview ? (
+              <div className="flex-1 w-full flex flex-col min-h-0 overflow-hidden">
+                <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={files.length === 0 || isScanningErrors || isFixingErrors || isInspecting}
+                      onClick={() => onScanErrors()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isScanningErrors ? 'animate-spin' : ''}`} />
+                      {isScanningErrors ? 'Scanning…' : 'Scan Errors'}
+                    </button>
+
+                    <div className="flex items-center gap-1 rounded-lg border border-[#e2e8f0] bg-white p-0.5 text-xs">
+                      {(['all', 'date', 'hour', 'type'] as const).map((fKey) => (
+                        <button
+                          key={fKey}
+                          type="button"
+                          onClick={() => setIssueFilter(fKey)}
+                          className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                            issueFilter === fKey
+                              ? 'bg-[#fef3c7] text-[#92400e]'
+                              : 'text-[#64748b] hover:text-[#0f172a]'
+                          }`}
+                        >
+                          {fKey === 'all'
+                            ? 'All'
+                            : fKey === 'date'
+                              ? 'Date Mismatch'
+                              : fKey === 'hour'
+                                ? 'Hour Mismatch'
+                                : 'Format'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 text-xs">
+                    {overrideCount > 0 && (
+                      <>
+                        <span className="font-mono tabular-nums text-[#15803d] font-semibold">
+                          {overrideCount.toLocaleString()} row{overrideCount === 1 ? '' : 's'} fixed
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onClearOverrides}
+                          className="text-[#64748b] hover:text-[#dc2626] underline cursor-pointer"
+                        >
+                          Reset edits
+                        </button>
+                      </>
+                    )}
+                    {hasScannedErrors && (
+                      <span className="font-mono tabular-nums text-[#64748b]">
+                        {totalRowsScanned.toLocaleString()} scanned
+                      </span>
+                    )}
+                    {hasScannedErrors && errorScanDurationMs !== null && !isScanningErrors && !isFixingErrors && (
+                      <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[#475569]">
+                        <Clock className="h-3 w-3 text-[#64748b]" />
+                        {formatDuration(errorScanDurationMs)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {(isScanningErrors || isFixingErrors) && errorScanProgress && (
+                  <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+                      <div className="flex items-center gap-2 font-semibold text-[#0f172a]">
+                        <Loader2 className={`h-3.5 w-3.5 ${isFixingErrors ? 'text-[#15803d]' : 'text-[#d97706]'} animate-spin shrink-0`} />
+                        <span>{errorScanProgress.phase}</span>
+                      </div>
+                      <div className="flex items-center gap-3 font-mono tabular-nums">
+                        {errorScanProgress.totalFiles !== undefined && (
+                          <span className="text-[#64748b]">
+                            Files: {errorScanProgress.filesDone ?? 0}/
+                            {errorScanProgress.totalFiles}
+                          </span>
+                        )}
+                        <span className="text-[#475569]">
+                          {errorScanProgress.rowsScanned.toLocaleString()} rows ·{' '}
+                          {errorScanProgress.errorsFound.toLocaleString()} {isFixingErrors ? 'fixed' : 'errors'}
+                        </span>
+                        <ElapsedTimer
+                          showIcon
+                          startedAt={errorScanProgress.startedAt}
+                          className="font-mono tabular-nums text-[#334155]"
+                        />
+                        <span className={`font-bold ${isFixingErrors ? 'text-[#15803d]' : 'text-[#b45309]'}`}>
+                          {formatProgressPct(errorScanProgress.percent)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-150 ${isFixingErrors ? 'bg-[#15803d]' : 'bg-[#d97706]'}`}
+                        style={{ width: `${Math.max(3, errorScanProgress.percent)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {lastFixSummary && !isScanningErrors && !isFixingErrors && (
+                  <div className="px-6 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0 flex flex-wrap items-center justify-between gap-2 text-xs text-[#14532d]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 text-[#15803d] shrink-0" />
+                      <span className="font-semibold">
+                        Fixed {lastFixSummary.fixedCellsCount.toLocaleString()} cell
+                        {lastFixSummary.fixedCellsCount === 1 ? '' : 's'} across{' '}
+                        {lastFixSummary.fixedRowsCount.toLocaleString()} row
+                        {lastFixSummary.fixedRowsCount === 1 ? '' : 's'}.
+                      </span>
+                      {lastFixSummary.columnFixCounts.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {lastFixSummary.columnFixCounts.map((col) => (
+                            <span
+                              key={col.colIndex}
+                              className="rounded border border-[#bbf7d0] bg-white px-2 py-0.5 font-mono text-[11px] text-[#15803d]"
+                            >
+                              {col.colName} ({col.targetFormatLabel}): {col.fixedCount.toLocaleString()}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <span className="font-mono text-[11px] font-semibold tabular-nums">
+                      {lastFixSummary.remainingErrors === 0
+                        ? '0 remaining errors'
+                        : `${lastFixSummary.remainingErrors.toLocaleString()} remaining`}
+                    </span>
+                  </div>
+                )}
+
+                {erroredUploadFiles.length > 0 && (
+                  <div className="px-6 py-2 border-b border-[#fecaca] bg-[#fef2f2] text-xs text-[#991b1b] shrink-0 flex flex-wrap items-center gap-2">
+                    <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
+                    <span className="font-semibold">File read errors:</span>
+                    {erroredUploadFiles.map((f) => (
+                      <span
+                        key={f.id}
+                        className="rounded border border-[#fecaca] bg-white px-2 py-0.5 font-mono text-[11px] text-[#991b1b]"
+                        title={f.error}
+                      >
+                        {f.file.name} ({f.error || 'Read failed'})
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {hasScannedErrors && errorColumnSummaries.length > 0 && (
+                  <div className="px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0 flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748b] mr-1">
+                      Affected Columns:
+                    </span>
+                    {errorColumnSummaries.map((col) => (
+                      <span
+                        key={col.colIndex}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[#fecaca] bg-[#fef2f2] text-[11px] font-mono text-[#991b1b]"
+                        title={`Target format: ${col.targetFormatLabel}`}
+                      >
+                        <span className="font-semibold">{col.colName}</span>
+                        <span className="text-[#64748b] text-[10px]">[{col.targetFormatLabel}]</span>
+                        <span className="tabular-nums font-bold">({col.errorCount.toLocaleString()})</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {hasScannedErrors && filesWithErrorsList.length > 0 && (
+                  <div className="px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748b] mr-1">
+                      Files with Errors:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedErrorFileId('all')}
+                      className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                        selectedErrorFileId === 'all'
+                          ? 'bg-[#0f172a] border-[#0f172a] text-white'
+                          : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f1f5f9]'
+                      }`}
+                    >
+                      All Files ({totalErrors.toLocaleString()})
+                    </button>
+                    {filesWithErrorsList.map((summary) => {
+                      const active = selectedErrorFileId === summary.fileId;
+                      return (
+                        <button
+                          key={summary.fileId}
+                          type="button"
+                          onClick={() =>
+                            setSelectedErrorFileId(active ? 'all' : summary.fileId)
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer whitespace-nowrap transition-colors ${
+                            active
+                              ? 'bg-[#d97706] border-[#d97706] text-white font-semibold'
+                              : 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
+                          }`}
+                        >
+                          <span>
+                            #{summary.fileOrder} {summary.fileName}
+                          </span>
+                          <span className="tabular-nums font-bold">
+                            ({summary.errorCount.toLocaleString()})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {errorsCapped && (
+                  <div className="px-6 py-2 border-b border-[#fcd34d] bg-[#fffbeb] text-xs text-[#92400e] shrink-0">
+                    Showing first {errorRows.length.toLocaleString()} of {totalErrors.toLocaleString()} error rows for fast editing.
+                  </div>
+                )}
+
+                <div className="flex-1 w-full overflow-auto bg-white">
+                  {files.length === 0 ? (
+                    <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
+                      Import files in Files &amp; Folders first to validate dates and formats.
+                    </div>
+                  ) : !hasScannedErrors && !isScanningErrors && !isFixingErrors ? (
+                    <div className="h-full flex flex-col items-center justify-center p-12 gap-3 text-center">
+                      <p className="text-sm text-[#475569]">
+                        Click Scan Errors to validate date, hour, and format consistency across all queued files.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onScanErrors()}
+                        className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
+                      >
+                        Scan Errors
+                      </button>
+                    </div>
+                  ) : filteredErrors.length === 0 && !isScanningErrors && !isFixingErrors ? (
+                    <div className="h-full flex flex-col items-center justify-center p-12 gap-2 text-[#15803d] text-center">
+                      {selectedErrorFileId !== 'all' &&
+                      errorsCapped &&
+                      (errorFileSummaryMap.get(selectedErrorFileId)?.errorCount ?? 0) > 0 ? (
+                        <>
+                          <AlertTriangle className="h-8 w-8 text-[#d97706]" />
+                          <p className="text-sm font-semibold text-[#92400e]">
+                            {errorFileSummaryMap
+                              .get(selectedErrorFileId)!
+                              .errorCount.toLocaleString()}{' '}
+                            errors in {errorFileSummaryMap.get(selectedErrorFileId)!.fileName}
+                          </p>
+                          <p className="text-xs text-[#64748b] max-w-md">
+                            These error rows occur after the first {errorRows.length.toLocaleString()} capped rows.
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="h-8 w-8" />
+                          <p className="text-sm font-semibold">No validation errors found</p>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <table className="w-max min-w-full border-collapse text-left text-xs">
+                      <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
+                        <tr>
+                          <th className="sticky left-0 z-30 w-56 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold">
+                            Source File / Row
+                          </th>
+                          <th className="w-36 border-r border-[#e2e8f0] px-3 py-2.5 font-semibold">
+                            Issue
+                          </th>
+                          {errorHeaders.map((h, colIdx) => (
+                            <th
+                              key={`${h}-${colIdx}`}
+                              className="min-w-[140px] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap"
+                            >
+                              {h}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#f1f5f9]">
+                        {filteredErrors.map((row) => {
+                          const rowOv = overrides[row.key];
+                          const currentOrder = fileOrderMap.get(row.fileId) ?? row.fileOrder;
+
+                          return (
+                            <tr
+                              key={row.key}
+                              className="hover:bg-[#f8fafc]"
+                            >
+                              <td className="sticky left-0 z-10 border-r border-[#e2e8f0] bg-white px-3 py-1.5">
+                                <div className="flex items-center gap-1.5 min-w-0 max-w-[210px]">
+                                  <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
+                                    #{currentOrder}
+                                  </span>
+                                  <span className="truncate font-medium text-[#0f172a]" title={row.fileName}>
+                                    {row.fileName}
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[10px] tabular-nums text-[#64748b] mt-0.5">
+                                  Row {(row.rowIndex + 1).toLocaleString()}
+                                </div>
+                              </td>
+                              <td className="border-r border-[#e2e8f0] px-3 py-1.5">
+                                <span
+                                  title={row.reasons.join(' | ')}
+                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#b45309] whitespace-nowrap"
+                                >
+                                  <AlertTriangle className="h-3 w-3 shrink-0 text-[#d97706]" />
+                                  {row.mismatchType === 'both'
+                                    ? 'Date + Hour'
+                                    : row.mismatchType === 'date'
+                                      ? 'Date mismatch'
+                                      : row.mismatchType === 'hour'
+                                        ? 'Hour mismatch'
+                                        : 'Format error'}
+                                </span>
+                              </td>
+                              {errorHeaders.map((_, colIdx) => {
+                                const val = getEffectiveValue(row, colIdx);
+                                const isErrCol = row.errorCols.includes(colIdx);
+                                const isEdited = rowOv && rowOv[colIdx] !== undefined;
+
+                                return (
+                                  <td
+                                    key={colIdx}
+                                    className={`border-r border-[#f1f5f9] p-0 ${
+                                      isEdited
+                                        ? 'bg-[#dcfce7]'
+                                        : isErrCol
+                                          ? 'bg-[#fef3c7]'
+                                          : ''
+                                    }`}
+                                  >
+                                    <input
+                                      type="text"
+                                      value={val}
+                                      onChange={(e) =>
+                                        onUpdateCellOverride(row.key, colIdx, e.target.value)
+                                      }
+                                      className={`w-full bg-transparent px-2.5 py-1.5 font-mono text-[12px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-inset ${
+                                        isEdited
+                                          ? 'text-[#14532d] font-medium focus:ring-[#15803d]'
+                                          : isErrCol
+                                            ? 'text-[#92400e] font-semibold focus:ring-[#d97706]'
+                                            : 'text-[#0f172a] focus:ring-[#15803d]'
+                                      }`}
+                                    />
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            ) : (
+            <>
             {subTab === 'combinedPreview' && isLoadingPreview && combinePreviewProgress && (
               <div className="w-full px-6 py-2.5 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0">
                 <div className="flex items-center justify-between gap-2 text-xs mb-1">
@@ -3616,6 +4039,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
               </div>
             </div>
+            </>
+            )}
           </div>
         ) : subTab === 'customerMapping' ? (
           /* CUSTOMER MAPPING DATA VIEW (Minimal Summary + Category Counts + Mapped Data Table) */
@@ -4152,403 +4577,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               customLeadStatusMap={customLeadStatusMap}
             />
           </Suspense>
-        ) : (
-          /* ERRORS ONLY VIEW */
-          <div className="w-full h-full flex flex-col min-h-0">
-            <div className="w-full flex flex-wrap items-center justify-between gap-3 px-6 py-2.5 border-b border-[#e2e8f0] bg-white shrink-0">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={files.length === 0 || isScanningErrors || isFixingErrors || isInspecting}
-                  onClick={() => onScanErrors()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${isScanningErrors ? 'animate-spin' : ''}`} />
-                  {isScanningErrors ? 'Scanning…' : 'Scan Errors'}
-                </button>
-
-                {onFixAllErrors && (() => {
-                  const canFixErrors =
-                    files.length > 0 &&
-                    hasScannedErrors &&
-                    totalErrors > 0 &&
-                    !isScanningErrors &&
-                    !isFixingErrors &&
-                    !isInspecting &&
-                    !isCombining;
-                  return (
-                    <button
-                      type="button"
-                      disabled={!canFixErrors}
-                      onClick={onFixAllErrors}
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors ${
-                        canFixErrors
-                          ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer shadow-xs'
-                          : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed shadow-none'
-                      }`}
-                      title={
-                        hasScannedErrors && totalErrors === 0
-                          ? 'No errors detected to fix'
-                          : 'Automatically fix all detected errors across all affected columns and rows using target column formats'
-                      }
-                    >
-                      {isFixingErrors ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Wrench className="h-3.5 w-3.5" />
-                      )}
-                      <span>{isFixingErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
-                    </button>
-                  );
-                })()}
-
-                <div className="flex items-center gap-1 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-0.5 text-xs">
-                  {(['all', 'date', 'hour', 'type'] as const).map((fKey) => (
-                    <button
-                      key={fKey}
-                      type="button"
-                      onClick={() => setIssueFilter(fKey)}
-                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
-                        issueFilter === fKey
-                          ? 'bg-white text-[#92400e] shadow-xs'
-                          : 'text-[#64748b] hover:text-[#0f172a]'
-                      }`}
-                    >
-                      {fKey === 'all'
-                        ? 'All'
-                        : fKey === 'date'
-                          ? 'Date Mismatch'
-                          : fKey === 'hour'
-                            ? 'Hour Mismatch'
-                            : 'Format'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3 text-xs">
-                {overrideCount > 0 && (
-                  <>
-                    <span className="font-mono tabular-nums text-[#15803d] font-semibold">
-                      {overrideCount.toLocaleString()} row{overrideCount === 1 ? '' : 's'} fixed
-                    </span>
-                    <button
-                      type="button"
-                      onClick={onClearOverrides}
-                      className="text-[#64748b] hover:text-[#dc2626] underline cursor-pointer"
-                    >
-                      Reset edits
-                    </button>
-                  </>
-                )}
-                {hasScannedErrors && (
-                  <span className="font-mono tabular-nums text-[#64748b]">
-                    {totalRowsScanned.toLocaleString()} scanned
-                  </span>
-                )}
-                {hasScannedErrors && errorScanDurationMs !== null && !isScanningErrors && !isFixingErrors && (
-                  <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[#475569]">
-                    <Clock className="h-3 w-3 text-[#64748b]" />
-                    {formatDuration(errorScanDurationMs)}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {(isScanningErrors || isFixingErrors) && errorScanProgress && (
-              <div className="w-full px-6 py-3 border-b border-[#e2e8f0] bg-white shrink-0">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-                  <div className="flex items-center gap-2 font-semibold text-[#0f172a]">
-                    <Loader2 className={`h-3.5 w-3.5 ${isFixingErrors ? 'text-[#15803d]' : 'text-[#d97706]'} animate-spin shrink-0`} />
-                    <span>{errorScanProgress.phase}</span>
-                  </div>
-                  <div className="flex items-center gap-3 font-mono tabular-nums">
-                    {errorScanProgress.totalFiles !== undefined && (
-                      <span className="text-[#64748b]">
-                        Files: {errorScanProgress.filesDone ?? 0}/
-                        {errorScanProgress.totalFiles}
-                      </span>
-                    )}
-                    <span className="text-[#475569]">
-                      {errorScanProgress.rowsScanned.toLocaleString()} rows ·{' '}
-                      {errorScanProgress.errorsFound.toLocaleString()} {isFixingErrors ? 'fixed' : 'errors'}
-                    </span>
-                    <ElapsedTimer
-                      showIcon
-                      startedAt={errorScanProgress.startedAt}
-                      className="font-mono tabular-nums text-[#334155]"
-                    />
-                    <span className={`font-bold ${isFixingErrors ? 'text-[#15803d]' : 'text-[#b45309]'}`}>
-                      {formatProgressPct(errorScanProgress.percent)}
-                    </span>
-                  </div>
-                </div>
-                <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-150 ${isFixingErrors ? 'bg-[#15803d]' : 'bg-[#d97706]'}`}
-                    style={{ width: `${Math.max(3, errorScanProgress.percent)}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {lastFixSummary && !isScanningErrors && !isFixingErrors && (
-              <div className="px-6 py-2 border-b border-[#bbf7d0] bg-[#f0fdf4] shrink-0 flex flex-wrap items-center justify-between gap-2 text-xs text-[#14532d]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <CheckCircle2 className="h-4 w-4 text-[#15803d] shrink-0" />
-                  <span className="font-semibold">
-                    Fixed {lastFixSummary.fixedCellsCount.toLocaleString()} cell
-                    {lastFixSummary.fixedCellsCount === 1 ? '' : 's'} across{' '}
-                    {lastFixSummary.fixedRowsCount.toLocaleString()} row
-                    {lastFixSummary.fixedRowsCount === 1 ? '' : 's'}.
-                  </span>
-                  {lastFixSummary.columnFixCounts.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {lastFixSummary.columnFixCounts.map((col) => (
-                        <span
-                          key={col.colIndex}
-                          className="rounded border border-[#bbf7d0] bg-white px-2 py-0.5 font-mono text-[11px] text-[#15803d]"
-                        >
-                          {col.colName} ({col.targetFormatLabel}): {col.fixedCount.toLocaleString()}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <span className="font-mono text-[11px] font-semibold tabular-nums">
-                  {lastFixSummary.remainingErrors === 0
-                    ? '0 remaining errors'
-                    : `${lastFixSummary.remainingErrors.toLocaleString()} remaining`}
-                </span>
-              </div>
-            )}
-
-            {erroredUploadFiles.length > 0 && (
-              <div className="px-6 py-2 border-b border-[#fecaca] bg-[#fef2f2] text-xs text-[#991b1b] shrink-0 flex flex-wrap items-center gap-2">
-                <AlertTriangle className="h-3.5 w-3.5 text-[#dc2626] shrink-0" />
-                <span className="font-semibold">File read errors:</span>
-                {erroredUploadFiles.map((f) => (
-                  <span
-                    key={f.id}
-                    className="rounded border border-[#fecaca] bg-white px-2 py-0.5 font-mono text-[11px] text-[#991b1b]"
-                    title={f.error}
-                  >
-                    {f.file.name} ({f.error || 'Read failed'})
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {hasScannedErrors && errorColumnSummaries.length > 0 && (
-              <div className="px-6 py-2 border-b border-[#e2e8f0] bg-white shrink-0 flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748b] mr-1">
-                  Affected Columns:
-                </span>
-                {errorColumnSummaries.map((col) => (
-                  <span
-                    key={col.colIndex}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border border-[#fecaca] bg-[#fef2f2] text-[11px] font-mono text-[#991b1b]"
-                    title={`Target format: ${col.targetFormatLabel}`}
-                  >
-                    <span className="font-semibold">{col.colName}</span>
-                    <span className="text-[#64748b] text-[10px]">[{col.targetFormatLabel}]</span>
-                    <span className="tabular-nums font-bold">({col.errorCount.toLocaleString()})</span>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {hasScannedErrors && filesWithErrorsList.length > 0 && (
-              <div className="px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748b] mr-1">
-                  Files with Errors:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedErrorFileId('all')}
-                  className={`px-2.5 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
-                    selectedErrorFileId === 'all'
-                      ? 'bg-[#0f172a] border-[#0f172a] text-white'
-                      : 'border-[#cbd5e1] bg-white text-[#334155] hover:bg-[#f1f5f9]'
-                  }`}
-                >
-                  All Files ({totalErrors.toLocaleString()})
-                </button>
-                {filesWithErrorsList.map((summary) => {
-                  const active = selectedErrorFileId === summary.fileId;
-                  return (
-                    <button
-                      key={summary.fileId}
-                      type="button"
-                      onClick={() =>
-                        setSelectedErrorFileId(active ? 'all' : summary.fileId)
-                      }
-                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer whitespace-nowrap transition-colors ${
-                        active
-                          ? 'bg-[#d97706] border-[#d97706] text-white font-semibold'
-                          : 'border-[#fcd34d] bg-[#fffbeb] text-[#92400e] hover:bg-[#fef3c7]'
-                      }`}
-                    >
-                      <span>
-                        #{summary.fileOrder} {summary.fileName}
-                      </span>
-                      <span className="tabular-nums font-bold">
-                        ({summary.errorCount.toLocaleString()})
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {errorsCapped && (
-              <div className="px-6 py-2 border-b border-[#fcd34d] bg-[#fffbeb] text-xs text-[#92400e] shrink-0">
-                Showing first {errorRows.length.toLocaleString()} of {totalErrors.toLocaleString()} error rows for fast editing.
-              </div>
-            )}
-
-            <div className="flex-1 w-full overflow-auto bg-white">
-              {files.length === 0 ? (
-                <div className="h-full flex items-center justify-center p-12 text-sm text-[#64748b]">
-                  Import files in Files &amp; Folder first to validate dates and formats.
-                </div>
-              ) : !hasScannedErrors && !isScanningErrors && !isFixingErrors ? (
-                <div className="h-full flex flex-col items-center justify-center p-12 gap-3 text-center">
-                  <p className="text-sm text-[#475569]">
-                    Click Scan Errors to validate date, hour, and format consistency across all queued files.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => onScanErrors()}
-                    className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer"
-                  >
-                    Scan Errors
-                  </button>
-                </div>
-              ) : filteredErrors.length === 0 && !isScanningErrors && !isFixingErrors ? (
-                <div className="h-full flex flex-col items-center justify-center p-12 gap-2 text-[#15803d] text-center">
-                  {selectedErrorFileId !== 'all' &&
-                  errorsCapped &&
-                  (errorFileSummaryMap.get(selectedErrorFileId)?.errorCount ?? 0) > 0 ? (
-                    <>
-                      <AlertTriangle className="h-8 w-8 text-[#d97706]" />
-                      <p className="text-sm font-semibold text-[#92400e]">
-                        {errorFileSummaryMap
-                          .get(selectedErrorFileId)!
-                          .errorCount.toLocaleString()}{' '}
-                        errors in {errorFileSummaryMap.get(selectedErrorFileId)!.fileName}
-                      </p>
-                      <p className="text-xs text-[#64748b] max-w-md">
-                        These error rows occur after the first {errorRows.length.toLocaleString()} capped rows.
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="h-8 w-8" />
-                      <p className="text-sm font-semibold">No validation errors found</p>
-                    </>
-                  )}
-                </div>
-              ) : (
-                <table className="w-max min-w-full border-collapse text-left text-xs">
-                  <thead className="sticky top-0 z-20 bg-[#f8fafc] border-b border-[#e2e8f0] text-[#475569]">
-                    <tr>
-                      <th className="sticky left-0 z-30 w-56 bg-[#f8fafc] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold">
-                        Source File / Row
-                      </th>
-                      <th className="w-36 border-r border-[#e2e8f0] px-3 py-2.5 font-semibold">
-                        Issue
-                      </th>
-                      {errorHeaders.map((h, colIdx) => (
-                        <th
-                          key={`${h}-${colIdx}`}
-                          className="min-w-[140px] border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap"
-                        >
-                          {h}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#f1f5f9]">
-                    {filteredErrors.map((row) => {
-                      const rowOv = overrides[row.key];
-                      const currentOrder = fileOrderMap.get(row.fileId) ?? row.fileOrder;
-
-                      return (
-                        <tr
-                          key={row.key}
-                          className="hover:bg-[#f8fafc]"
-                        >
-                          <td className="sticky left-0 z-10 border-r border-[#e2e8f0] bg-white px-3 py-1.5">
-                            <div className="flex items-center gap-1.5 min-w-0 max-w-[210px]">
-                              <span className="font-mono text-[11px] font-semibold text-[#64748b] tabular-nums shrink-0">
-                                #{currentOrder}
-                              </span>
-                              <span className="truncate font-medium text-[#0f172a]" title={row.fileName}>
-                                {row.fileName}
-                              </span>
-                            </div>
-                            <div className="font-mono text-[10px] tabular-nums text-[#64748b] mt-0.5">
-                              Row {(row.rowIndex + 1).toLocaleString()}
-                            </div>
-                          </td>
-                          <td className="border-r border-[#e2e8f0] px-3 py-1.5">
-                            <span
-                              title={row.reasons.join(' | ')}
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#b45309] whitespace-nowrap"
-                            >
-                              <AlertTriangle className="h-3 w-3 shrink-0 text-[#d97706]" />
-                              {row.mismatchType === 'both'
-                                ? 'Date + Hour'
-                                : row.mismatchType === 'date'
-                                  ? 'Date mismatch'
-                                  : row.mismatchType === 'hour'
-                                    ? 'Hour mismatch'
-                                    : 'Format error'}
-                            </span>
-                          </td>
-                          {errorHeaders.map((_, colIdx) => {
-                            const val = getEffectiveValue(row, colIdx);
-                            const isErrCol = row.errorCols.includes(colIdx);
-                            const isEdited = rowOv && rowOv[colIdx] !== undefined;
-
-                            return (
-                              <td
-                                key={colIdx}
-                                className={`border-r border-[#f1f5f9] p-0 ${
-                                  isEdited
-                                    ? 'bg-[#dcfce7]'
-                                    : isErrCol
-                                      ? 'bg-[#fef3c7]'
-                                      : ''
-                                }`}
-                              >
-                                <input
-                                  type="text"
-                                  value={val}
-                                  onChange={(e) =>
-                                    onUpdateCellOverride(row.key, colIdx, e.target.value)
-                                  }
-                                  className={`w-full bg-transparent px-2.5 py-1.5 font-mono text-[12px] focus:bg-white focus:outline-none focus:ring-2 focus:ring-inset ${
-                                    isEdited
-                                      ? 'text-[#14532d] font-medium focus:ring-[#15803d]'
-                                      : isErrCol
-                                        ? 'text-[#92400e] font-semibold focus:ring-[#d97706]'
-                                        : 'text-[#0f172a] focus:ring-[#15803d]'
-                                  }`}
-                                />
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        )}
+        ) : null}
       </div>
 
       {/* Bottom Edge-to-Edge Export Bar */}
