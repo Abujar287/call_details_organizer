@@ -2,6 +2,69 @@ export function normalizeHeaderKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+const MULTI_WS_RE = /\s+/g;
+const INVISIBLE_WS_RE = /[\u200B-\u200D\uFEFF]/g;
+const NBSP_RE = /\u00A0/g;
+
+/**
+ * Strips invisible zero-width characters, normalizes NBSP to space,
+ * trims leading/trailing whitespace, and collapses repeated internal whitespace
+ * into a single space while preserving legitimate single spaces.
+ */
+export function normalizeWhitespace(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined) return '';
+  const s = typeof raw === 'string' ? raw : String(raw);
+  const len = s.length;
+  if (len === 0) return '';
+
+  // Fast path: check if any trim, double space, tab/newline, NBSP, or zero-width char exists.
+  let needsWork = false;
+  const first = s.charCodeAt(0);
+  const last = s.charCodeAt(len - 1);
+  if (
+    first <= 32 ||
+    first === 160 ||
+    first === 0xfeff ||
+    (first >= 0x200b && first <= 0x200d) ||
+    last <= 32 ||
+    last === 160 ||
+    last === 0xfeff ||
+    (last >= 0x200b && last <= 0x200d)
+  ) {
+    needsWork = true;
+  } else {
+    let prevSpace = false;
+    for (let i = 0; i < len; i++) {
+      const ch = s.charCodeAt(i);
+      if (ch === 32) {
+        if (prevSpace) {
+          needsWork = true;
+          break;
+        }
+        prevSpace = true;
+      } else if (
+        ch <= 31 ||
+        ch === 160 ||
+        ch === 0xfeff ||
+        (ch >= 0x200b && ch <= 0x200d) ||
+        ch >= 127 && /\s/.test(s[i])
+      ) {
+        needsWork = true;
+        break;
+      } else {
+        prevSpace = false;
+      }
+    }
+  }
+
+  if (!needsWork) return s;
+  return s
+    .replace(INVISIBLE_WS_RE, '')
+    .replace(NBSP_RE, ' ')
+    .replace(MULTI_WS_RE, ' ')
+    .trim();
+}
+
 /** Returns true if a normalized header key represents the Wrap-Up / Disposition column. */
 export function isWrapupOrDispositionKey(key: string): boolean {
   return (

@@ -2,9 +2,12 @@ import { extractDateOnly, pad2, parseDatePartsSmart } from './dateOnly';
 import {
   escapeCsvCell,
   normalizeHeaderKey,
+  normalizeWhitespace,
   parseDurationToSeconds,
 } from './formatters';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
+
+export { normalizeWhitespace };
 
 export type TsColumnFormat =
   | 'str'
@@ -141,11 +144,11 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   agentid: 'int',
   agentname: 'str',
   msisdn: 'int',
-  ringtime: 'duration',
-  ringtimehis: 'duration',
-  ringtimehms: 'duration',
-  talktimehis: 'duration',
-  talktimehms: 'duration',
+  ringtime: 'int',
+  ringtimehis: 'int',
+  ringtimehms: 'int',
+  talktimehis: 'int',
+  talktimehms: 'int',
   talktimemapping: 'str',
   timeperiod: 'str',
   status: 'str',
@@ -376,6 +379,68 @@ export function computeFinalCustomerStatusCategory(rawStatus: string | null | un
   return OLD_CUSTOMER_STATUS_SET.has(cleaned) ? 'Old Customer' : 'AQN';
 }
 
+function findCustomerStatusColIndex(headers: string[]): number {
+  for (let c = 0; c < headers.length; c++) {
+    const norm = normalizeHeaderKey(headers[c]);
+    const lower = headers[c].trim().toLowerCase();
+    if (
+      norm === 'customerstatus' ||
+      norm === 'finalcustomerstatus' ||
+      lower === 'customer_status' ||
+      lower === 'final_customer_status' ||
+      lower === 'customer status' ||
+      lower === 'final customer status'
+    ) {
+      return c;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Cross-checks every row's MSISDN against the combined Customer Mapping lookup
+ * (All City Cold/Code priority over Main Cohort/Code) and populates the
+ * `Final Customer Status` / `Customer_Status` column.
+ * Unmatched MSISDNs receive fallback `'Created=0'`.
+ */
+export function applyCustomerStatusCrossCheck(
+  headers: string[],
+  rows: string[][],
+  sampleValues: string[][],
+  lookup: Map<number, string>,
+  fallback = 'Created=0',
+  createIfMissing = false
+): number {
+  const msisdnColIdx = headers.findIndex(isMsisdnHeader);
+  if (msisdnColIdx < 0) return -1;
+
+  let statusColIdx = findCustomerStatusColIndex(headers);
+  if (statusColIdx < 0) {
+    if (!createIfMissing) return -1;
+    statusColIdx = headers.length;
+    headers.push('Customer_Status');
+    sampleValues.push([]);
+    for (let r = 0; r < rows.length; r++) {
+      rows[r].push('');
+    }
+  }
+
+  const samples: string[] = [];
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || isBlankRow(row)) continue;
+    const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
+    const mapped = mInt !== null ? lookup.get(mInt) : undefined;
+    const nextStatus = mapped && normalizeWhitespace(mapped) ? normalizeWhitespace(mapped) : fallback;
+    row[statusColIdx] = nextStatus;
+    if (samples.length < 300) samples.push(nextStatus);
+  }
+  if (samples.length > 0) {
+    sampleValues[statusColIdx] = samples;
+  }
+  return statusColIdx;
+}
+
 export function ensureFinalColumnFirstInCustomerStatusDetails(
   headers: string[],
   rows: string[][],
@@ -467,6 +532,8 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
         if (v === 'boolean' && PERCENTAGE_HEADER_KEY_RE.test(normKey)) {
           base[normKey] = 'percentage';
         } else if (normKey === 'msisdn' || normKey.includes('msisdn')) {
+          base[normKey] = 'int';
+        } else if (v === 'duration' && isTalkOrRingTimeHeader(normKey)) {
           base[normKey] = 'int';
         } else {
           base[normKey] = v as TsColumnFormat;
@@ -1267,6 +1334,22 @@ export function isMsisdnHeader(header: string): boolean {
   return k === 'msisdn' || k.includes('msisdn');
 }
 
+export function isTalkOrRingTimeHeader(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  return (
+    k === 'ringtime' ||
+    k === 'ringtimehis' ||
+    k === 'ringtimehms' ||
+    k === 'talktime' ||
+    k === 'talktimehis' ||
+    k === 'talktimehms' ||
+    k === 'talktimetosec' ||
+    k === 'talktimeinsec' ||
+    k === 'talktimesec' ||
+    k === 'talktimeseconds'
+  );
+}
+
 export function inferColumnFormat(
   header: string,
   samples: string[],
@@ -1277,10 +1360,16 @@ export function inferColumnFormat(
     return 'int';
   }
   if (globalFormats && Object.prototype.hasOwnProperty.call(globalFormats, normKey)) {
+    if (globalFormats[normKey] === 'duration' && isTalkOrRingTimeHeader(normKey)) {
+      return 'int';
+    }
     return globalFormats[normKey];
   }
   if (Object.prototype.hasOwnProperty.call(DEFAULT_GLOBAL_COLUMN_FORMATS, normKey)) {
     return DEFAULT_GLOBAL_COLUMN_FORMATS[normKey];
+  }
+  if (isTalkOrRingTimeHeader(header)) {
+    return 'int';
   }
 
   const nonEmpty: string[] = [];
@@ -1623,9 +1712,39 @@ function isZeroOrEmptyDuration(raw: string): boolean {
 }
 
 /**
+ * Parses a duration string (HH:MM:SS, MM:SS, Excel fraction, epoch datetime)
+ * or numeric seconds value and returns rounded integer seconds (or null if invalid/empty).
+ */
+export function parseDurationOrSecondsInt(raw: string | null | undefined): number | null {
+  const s = normalizeWhitespace(raw);
+  if (!s) return null;
+  const lower = s.toLowerCase();
+  if (
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'nan' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    s === '-' ||
+    s === '—'
+  ) {
+    return null;
+  }
+  const dur = formatDurationHms(s);
+  if (dur !== null && Number.isFinite(dur.seconds)) {
+    return Math.round(dur.seconds);
+  }
+  const n = parseNumericValue(s);
+  if (n !== null && Number.isFinite(n) && n >= 0) {
+    return Math.round(n);
+  }
+  return null;
+}
+
+/**
  * Buckets Call Status strictly from Talk Time in seconds:
  * - empty, null, NaN, or <= 0 -> ""
- * - 1..30 -> "< 30 S"
+ * - 1..30 -> "30S"
  * - 31..45 -> "30+ S"
  * - 46..80 -> "45+ S"
  * - > 80 -> "80+ S"
@@ -1638,39 +1757,165 @@ export function computeCallStatusFromTalkTimeSeconds(
   }
   const s = Math.round(seconds);
   if (s <= 0) return '';
-  if (s <= 30) return '< 30 S';
+  if (s <= 30) return '30S';
   if (s <= 45) return '30+ S';
   if (s <= 80) return '45+ S';
   return '80+ S';
 }
 
 /**
- * Extracts numeric digits from Agent Name as a safe integer (e.g. "zannatul21353" -> 21353).
+ * Converts Unicode/Bengali/Arabic-Indic/Devanagari/Fullwidth digits to ASCII 0-9
+ * and removes invisible zero-width characters / NBSP.
+ */
+export function normalizeUnicodeDigits(raw: string | null | undefined): string {
+  const cleaned = String(raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+  if (!cleaned) return '';
+  let out = '';
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    // Bengali ০-৯ (U+09E6..U+09EF)
+    if (code >= 0x09e6 && code <= 0x09ef) {
+      out += String(code - 0x09e6);
+    } else if (code >= 0x0660 && code <= 0x0669) {
+      // Arabic-Indic ٠-٩
+      out += String(code - 0x0660);
+    } else if (code >= 0x06f0 && code <= 0x06f9) {
+      // Extended Arabic-Indic ۰-۹
+      out += String(code - 0x06f0);
+    } else if (code >= 0x0966 && code <= 0x096f) {
+      // Devanagari ०-९
+      out += String(code - 0x0966);
+    } else if (code >= 0xff10 && code <= 0xff19) {
+      // Fullwidth ０-９
+      out += String(code - 0xff10);
+    } else {
+      out += cleaned[i];
+    }
+  }
+  return out;
+}
+
+export function isAgentIdHeader(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  if (!k || k.includes('name')) return false;
+  return (
+    k === 'agentid' ||
+    k === 'agentcode' ||
+    k === 'agentno' ||
+    k === 'agentnumber' ||
+    k === 'agentempid' ||
+    k === 'employeeid' ||
+    k === 'empid' ||
+    k === 'userid' ||
+    (k.includes('agent') && (k.endsWith('id') || k.endsWith('code')))
+  );
+}
+
+export function isAgentNameHeader(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  if (!k) return false;
+  return (
+    k === 'agentname' ||
+    k === 'agent' ||
+    k === 'agentfullname' ||
+    k === 'agentusername' ||
+    (k.includes('agent') && k.includes('name'))
+  );
+}
+
+/**
+ * Extracts numeric digits from Agent Name as a safe integer (supports Bengali/Unicode digits).
+ * Prefers trailing digits `/(\d+)\s*$/`, falls back to first `/\d+/`.
+ * Examples:
+ *  - "জান্নাতুল 21353" -> 21353
+ *  - "জান্নাতুল ২১৩৫৩" -> 21353
+ *  - "zannatul21353" -> 21353
  * Returns null if no digits exist.
  */
 export function extractAgentIdFromName(agentName: string | null | undefined): number | null {
-  const s = String(agentName ?? '').trim();
+  const s = normalizeUnicodeDigits(agentName).trim();
   if (!s) return null;
-  const match = s.match(/\d+/);
+  const trailing = s.match(/(\d+)\s*$/);
+  const match = trailing ?? s.match(/(\d+)/);
   if (!match) return null;
-  const n = parseInt(match[0], 10);
+  const n = parseInt(match[1], 10);
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-function isEmptyOrNullAgentId(raw: string | null | undefined): boolean {
-  const s = String(raw ?? '').trim().toLowerCase();
-  return (
-    s === '' ||
-    s === 'null' ||
-    s === 'none' ||
-    s === 'nan' ||
-    s === 'n/a' ||
-    s === 'na' ||
-    s === 'nil' ||
-    s === '-' ||
-    s === '—' ||
-    s === '–'
-  );
+/**
+ * Parses an existing Agent ID value as a positive integer (> 0).
+ * Returns null for blank, null, undefined, 0, "0.0", negative, or non-numeric values
+ * so those rows trigger extraction from Agent Name.
+ */
+function parseExistingPositiveAgentId(raw: string | null | undefined): number | null {
+  const s = normalizeUnicodeDigits(raw).trim();
+  if (!s) return null;
+  const lower = s.toLowerCase();
+  if (
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'nan' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === 'nil' ||
+    lower === '-' ||
+    lower === '—' ||
+    lower === '–'
+  ) {
+    return null;
+  }
+  const normalized = s.replace(/,/g, '').replace(/\.0+$/, '').trim();
+  if (!/^\d+$/.test(normalized)) return null;
+  const n = parseInt(normalized, 10);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n;
+}
+
+/**
+ * Resolves the final Agent ID integer string for a row.
+ * Keeps existing valid positive integer Agent IDs; otherwise extracts from Agent Name column(s).
+ */
+export function resolveAgentIdForRow(
+  row: string[],
+  agentIdIdx: number,
+  agentNameIndices: number[]
+): string {
+  const existing = agentIdIdx >= 0 ? parseExistingPositiveAgentId(row[agentIdIdx]) : null;
+  if (existing !== null) return String(existing);
+
+  for (let i = 0; i < agentNameIndices.length; i++) {
+    const idx = agentNameIndices[i];
+    if (idx < 0 || idx >= row.length) continue;
+    const extracted = extractAgentIdFromName(row[idx]);
+    if (extracted !== null) return String(extracted);
+  }
+  return '';
+}
+
+function populateAgentIdsFromNames(
+  headers: string[],
+  rows: string[][],
+  sampleValues?: string[][]
+): void {
+  const agentIdIdx = headers.findIndex(isAgentIdHeader);
+  if (agentIdIdx < 0) return;
+  const agentNameIndices: number[] = [];
+  for (let i = 0; i < headers.length; i++) {
+    if (isAgentNameHeader(headers[i])) agentNameIndices.push(i);
+  }
+  if (agentNameIndices.length === 0) return;
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || isBlankRow(row)) continue;
+    const resolved = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
+    if (row[agentIdIdx] !== resolved) {
+      row[agentIdIdx] = resolved;
+      if (resolved && sampleValues && sampleValues[agentIdIdx] && sampleValues[agentIdIdx].length < 300) {
+        sampleValues[agentIdIdx].push(resolved);
+      }
+    }
+  }
 }
 
 function resolveTalkTimeSecondsForBucket(
@@ -1702,13 +1947,14 @@ function findTalkAndMetaIndices(headers: string[]) {
   let talkTimeIdx = -1;
   let callStatusIdx = -1;
   let agentIdIdx = -1;
-  let agentNameIdx = -1;
+  const agentNameIndices: number[] = [];
 
   for (let i = 0; i < headers.length; i++) {
-    const k = normalizeHeaderKey(headers[i]);
+    const h = headers[i];
+    const k = normalizeHeaderKey(h);
     if (callStatusIdx === -1 && k === 'callstatus') callStatusIdx = i;
-    if (agentIdIdx === -1 && k === 'agentid') agentIdIdx = i;
-    if (agentNameIdx === -1 && (k === 'agentname' || k === 'agent')) agentNameIdx = i;
+    if (agentIdIdx === -1 && isAgentIdHeader(h)) agentIdIdx = i;
+    if (isAgentNameHeader(h)) agentNameIndices.push(i);
     if (talkTimeIdx === -1 && (k === 'talktimehis' || k === 'talktimehms')) talkTimeIdx = i;
     if (
       talkSecIdx === -1 &&
@@ -1733,7 +1979,8 @@ function findTalkAndMetaIndices(headers: string[]) {
       }
     }
   }
-  return { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx };
+  const agentNameIdx = agentNameIndices.length > 0 ? agentNameIndices[0] : -1;
+  return { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx, agentNameIndices };
 }
 
 /**
@@ -1747,7 +1994,7 @@ function populateTalkTimeFromSeconds(
   rows: string[][],
   sampleValues: string[][]
 ): void {
-  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices } =
     findTalkAndMetaIndices(headers);
   let ringTimeIdx = -1;
   const statusColIndices: number[] = [];
@@ -1787,24 +2034,27 @@ function populateTalkTimeFromSeconds(
     }
 
     if (ringTimeIdx >= 0) {
-      const curRing = (row[ringTimeIdx] ?? '').trim();
+      const curRing = normalizeWhitespace(row[ringTimeIdx] ?? '');
       if (isZeroOrEmptyDuration(curRing)) {
         row[ringTimeIdx] = '';
       } else {
-        const parsedRing = formatDurationHms(curRing);
-        if (parsedRing && parsedRing.formatted !== curRing) {
-          row[ringTimeIdx] = parsedRing.formatted;
+        const ringSec = parseDurationOrSecondsInt(curRing);
+        if (ringSec !== null && ringSec > 0) {
+          const ringStr = String(ringSec);
+          row[ringTimeIdx] = ringStr;
           if (sampleValues[ringTimeIdx] && sampleValues[ringTimeIdx].length < 300) {
-            sampleValues[ringTimeIdx].push(parsedRing.formatted);
+            sampleValues[ringTimeIdx].push(ringStr);
           }
+        } else if (ringSec === 0) {
+          row[ringTimeIdx] = '';
         }
       }
     }
 
     if (talkTimeIdx >= 0 && talkSecIdx >= 0 && talkSecIdx !== talkTimeIdx) {
-      const rawSec = (row[talkSecIdx] ?? '').trim();
+      const rawSec = normalizeWhitespace(row[talkSecIdx] ?? '');
       const n = rawSec ? parseNumericValue(rawSec) : null;
-      const curTalk = (row[talkTimeIdx] ?? '').trim();
+      const curTalk = normalizeWhitespace(row[talkTimeIdx] ?? '');
       const curLower = curTalk.toLowerCase();
       const isEmptyOrNull =
         curTalk === '' ||
@@ -1817,33 +2067,29 @@ function populateTalkTimeFromSeconds(
         curTalk === '—';
 
       if (n !== null && Number.isFinite(n) && n >= 0) {
-        const parsedCur = curTalk && !isEmptyOrNull ? formatDurationHms(curTalk) : null;
-        if (
-          isEmptyOrNull ||
-          !parsedCur ||
-          (parsedCur.seconds === 0 && n > 0) ||
-          /^\d+(?:\.\d+)?$/.test(curTalk)
-        ) {
-          const hms = formatSecondsToElapsedHms(n);
-          row[talkTimeIdx] = hms;
+        const parsedCur = curTalk && !isEmptyOrNull ? parseDurationOrSecondsInt(curTalk) : null;
+        if (isEmptyOrNull || parsedCur === null || (parsedCur === 0 && n > 0)) {
+          const intStr = String(Math.round(n));
+          row[talkTimeIdx] = intStr;
           if (sampleValues[talkTimeIdx] && sampleValues[talkTimeIdx].length < 300) {
-            sampleValues[talkTimeIdx].push(hms);
+            sampleValues[talkTimeIdx].push(intStr);
           }
-        } else if (parsedCur.formatted !== curTalk) {
-          row[talkTimeIdx] = parsedCur.formatted;
+        } else {
+          row[talkTimeIdx] = String(parsedCur);
         }
+        row[talkSecIdx] = String(Math.round(n));
       } else if (curTalk && !isEmptyOrNull) {
-        const parsedTalk = formatDurationHms(curTalk);
-        if (parsedTalk && parsedTalk.formatted !== curTalk) {
-          row[talkTimeIdx] = parsedTalk.formatted;
+        const parsedTalk = parseDurationOrSecondsInt(curTalk);
+        if (parsedTalk !== null) {
+          row[talkTimeIdx] = String(parsedTalk);
         }
       }
     } else if (talkTimeIdx >= 0) {
-      const curTalk = (row[talkTimeIdx] ?? '').trim();
+      const curTalk = normalizeWhitespace(row[talkTimeIdx] ?? '');
       if (curTalk) {
-        const parsedTalk = formatDurationHms(curTalk);
-        if (parsedTalk && parsedTalk.formatted !== curTalk) {
-          row[talkTimeIdx] = parsedTalk.formatted;
+        const parsedTalk = parseDurationOrSecondsInt(curTalk);
+        if (parsedTalk !== null) {
+          row[talkTimeIdx] = String(parsedTalk);
         }
       }
     }
@@ -1851,7 +2097,7 @@ function populateTalkTimeFromSeconds(
     // Apply Answered vs non-Answered normalization for empty/zero Talk Time & Talktime seconds
     if (hasStatusCols) {
       if (talkTimeIdx >= 0 && isZeroOrEmptyDuration(row[talkTimeIdx] ?? '')) {
-        row[talkTimeIdx] = isAnswered ? '00:00:00' : '';
+        row[talkTimeIdx] = isAnswered ? '0' : '';
       }
       if (talkSecIdx >= 0 && isZeroOrEmptyDuration(row[talkSecIdx] ?? '')) {
         row[talkSecIdx] = isAnswered ? '0' : '';
@@ -1868,17 +2114,14 @@ function populateTalkTimeFromSeconds(
       }
     }
 
-    // Auto-extract integer Agent Id from Agent Name when Agent Id is empty/null/missing
-    if (agentIdIdx >= 0 && agentNameIdx >= 0 && isEmptyOrNullAgentId(row[agentIdIdx])) {
-      const extracted = extractAgentIdFromName(row[agentNameIdx]);
-      if (extracted !== null) {
-        const idStr = String(extracted);
-        row[agentIdIdx] = idStr;
-        if (sampleValues[agentIdIdx] && sampleValues[agentIdIdx].length < 300) {
-          sampleValues[agentIdIdx].push(idStr);
+    // Auto-extract integer Agent Id from Agent Name when Agent Id is empty/null/0/non-numeric
+    if (agentIdIdx >= 0 && agentNameIndices.length > 0 && !isBlankRow(row)) {
+      const resolved = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
+      if (row[agentIdIdx] !== resolved) {
+        row[agentIdIdx] = resolved;
+        if (resolved && sampleValues[agentIdIdx] && sampleValues[agentIdIdx].length < 300) {
+          sampleValues[agentIdIdx].push(resolved);
         }
-      } else {
-        row[agentIdIdx] = '';
       }
     }
   }
@@ -1889,8 +2132,7 @@ export function formatCellForDisplay(
   format: TsColumnFormat,
   headerName?: string
 ): string {
-  const s = raw ?? '';
-  const trimmed = s.trim();
+  const trimmed = normalizeWhitespace(raw);
   if (!trimmed) return '';
 
   if (headerName && isMsisdnHeader(headerName)) {
@@ -1898,47 +2140,52 @@ export function formatCellForDisplay(
     return mInt === null ? '' : String(mInt);
   }
 
+  if (headerName && isTalkOrRingTimeHeader(headerName) && format === 'int') {
+    const secs = parseDurationOrSecondsInt(trimmed);
+    return secs === null ? '' : String(secs);
+  }
+
   switch (format) {
     case 'int': {
       const n = parseNumericValue(trimmed);
-      if (n === null) return s;
+      if (n === null) return trimmed;
       return String(Math.round(n));
     }
     case 'number': {
       const n = parseNumericValue(trimmed);
-      if (n === null) return s;
+      if (n === null) return trimmed;
       return Number.isInteger(n)
         ? n.toLocaleString('en-US')
         : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
     case 'currency': {
       const n = parseNumericValue(trimmed);
-      if (n === null) return s;
+      if (n === null) return trimmed;
       return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
     case 'percentage': {
       const p = parsePercentageValue(trimmed);
-      return p === null ? s : `${(p * 100).toFixed(2)}%`;
+      return p === null ? trimmed : `${(p * 100).toFixed(2)}%`;
     }
     case 'date': {
       const iso = extractDateOnly(trimmed, 'DMY');
-      return iso ?? s;
+      return iso ?? trimmed;
     }
     case 'datetime64': {
       const dt = formatDateTimeIso(trimmed);
-      return dt ?? s;
+      return dt ?? trimmed;
     }
     case 'duration': {
       const d = formatDurationHms(trimmed);
-      return d ? d.formatted : s;
+      return d ? d.formatted : trimmed;
     }
     case 'boolean': {
       const b = parseBooleanValue(trimmed);
-      return b === null ? s : b ? 'TRUE' : 'FALSE';
+      return b === null ? trimmed : b ? 'TRUE' : 'FALSE';
     }
     case 'str':
     default:
-      return s;
+      return trimmed;
   }
 }
 
@@ -1947,8 +2194,7 @@ export function formatCellForCsv(
   format: TsColumnFormat,
   headerName?: string
 ): string {
-  const s = raw ?? '';
-  const trimmed = s.trim();
+  const trimmed = normalizeWhitespace(raw);
   if (!trimmed) return '';
 
   if (headerName && isMsisdnHeader(headerName)) {
@@ -1956,40 +2202,45 @@ export function formatCellForCsv(
     return mInt === null ? '' : String(mInt);
   }
 
+  if (headerName && isTalkOrRingTimeHeader(headerName) && format === 'int') {
+    const secs = parseDurationOrSecondsInt(trimmed);
+    return secs === null ? '' : String(secs);
+  }
+
   switch (format) {
     case 'int': {
       const n = parseNumericValue(trimmed);
-      return n === null ? s : String(Math.round(n));
+      return n === null ? trimmed : String(Math.round(n));
     }
     case 'number': {
       const n = parseNumericValue(trimmed);
-      return n === null ? s : String(n);
+      return n === null ? trimmed : String(n);
     }
     case 'currency': {
       const n = parseNumericValue(trimmed);
-      return n === null ? s : n.toFixed(2);
+      return n === null ? trimmed : n.toFixed(2);
     }
     case 'percentage': {
       const p = parsePercentageValue(trimmed);
-      return p === null ? s : `${(p * 100).toFixed(2)}%`;
+      return p === null ? trimmed : `${(p * 100).toFixed(2)}%`;
     }
     case 'date': {
-      return extractDateOnly(trimmed, 'DMY') ?? s;
+      return extractDateOnly(trimmed, 'DMY') ?? trimmed;
     }
     case 'datetime64': {
-      return formatDateTimeIso(trimmed) ?? s;
+      return formatDateTimeIso(trimmed) ?? trimmed;
     }
     case 'duration': {
       const d = formatDurationHms(trimmed);
-      return d ? d.formatted : s;
+      return d ? d.formatted : trimmed;
     }
     case 'boolean': {
       const b = parseBooleanValue(trimmed);
-      return b === null ? s : b ? 'TRUE' : 'FALSE';
+      return b === null ? trimmed : b ? 'TRUE' : 'FALSE';
     }
     case 'str':
     default:
-      return s;
+      return trimmed;
   }
 }
 
@@ -2084,7 +2335,8 @@ export async function processAndCombineTsWorkbooks(
   files: DiscoveredTsFile[],
   globalFormats: Record<string, TsColumnFormat>,
   onProgress?: (progress: TsProcessProgress) => void,
-  onFileProgress?: (fileId: string, status: TsFileProcessStatus) => void
+  onFileProgress?: (fileId: string, status: TsFileProcessStatus) => void,
+  customerStatusLookup?: Map<number, string>
 ): Promise<{
   sheets: CombinedSheetData[];
   fileRowCounts: Record<string, number>;
@@ -2238,8 +2490,11 @@ export async function processAndCombineTsWorkbooks(
         const grid: string[][] = [];
         for (let r = 0; r < allRows.length; r++) {
           const row = allRows[r];
-          if (Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== '')) {
-            grid.push(row);
+          if (Array.isArray(row)) {
+            const normalizedRow = row.map((c) => normalizeWhitespace(c ?? ''));
+            if (normalizedRow.some((c) => c !== '')) {
+              grid.push(normalizedRow);
+            }
           }
         }
         const parsedDataRows = Math.max(0, grid.length - 1);
@@ -2311,12 +2566,12 @@ export async function processAndCombineTsWorkbooks(
               let strVal = '';
               if (colIsDur[c] && type === 'n' && typeof val === 'number') {
                 if (val >= 0 && val < 1) {
-                  strVal = formatSecondsToElapsedHms(Math.round(val * 86_400));
+                  strVal = String(Math.round(val * 86_400));
                 } else if (rawStr && (rawStr.includes(':') || rawStr.includes('-'))) {
-                  const parsed = formatDurationHms(rawStr);
-                  strVal = parsed ? parsed.formatted : rawStr;
+                  const secs = parseDurationOrSecondsInt(rawStr);
+                  strVal = secs !== null ? String(secs) : normalizeWhitespace(rawStr);
                 } else {
-                  strVal = cellObjectToRawString(val);
+                  strVal = normalizeWhitespace(cellObjectToRawString(val));
                 }
               } else if (colIsMsisdn[c]) {
                 if (type === 'n' && typeof val === 'number') {
@@ -2325,11 +2580,11 @@ export async function processAndCombineTsWorkbooks(
                   strVal = normalizeValidMsisdnString(rawStr !== '' ? rawStr : cellObjectToRawString(val));
                 }
               } else if (rawStr !== '') {
-                strVal = rawStr;
+                strVal = normalizeWhitespace(rawStr);
               } else {
-                strVal = cellObjectToRawString(val);
+                strVal = normalizeWhitespace(cellObjectToRawString(val));
               }
-              if (strVal.trim() !== '') hasVal = true;
+              if (strVal !== '') hasVal = true;
               outRow[c] = strVal;
             }
             if (hasVal) {
@@ -2384,7 +2639,7 @@ export async function processAndCombineTsWorkbooks(
       }
       const isDetailsTab = isCustomerStatusWiseDetailsSheet(sheetName, sheetKey);
       const fileHeaders = (grid[0] ?? []).map((h, idx) => {
-        const raw = String(h ?? '').replace(/^\uFEFF/, '').trim() || `Column ${idx + 1}`;
+        const raw = normalizeWhitespace(h) || `Column ${idx + 1}`;
         return isDetailsTab ? renameCustomerStatusDetailsHeader(raw) : raw;
       });
       if (fileHeaders.length === 0) continue;
@@ -2672,7 +2927,19 @@ export async function processAndCombineTsWorkbooks(
     let parsedCount = acc.parsedRowCount;
     let sampleValues = acc.sampleValues;
 
-    if (isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey)) {
+    const isDetailsSheet = isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey);
+    if (customerStatusLookup && customerStatusLookup.size > 0) {
+      applyCustomerStatusCrossCheck(
+        acc.headers,
+        finalRows,
+        sampleValues,
+        customerStatusLookup,
+        'Created=0',
+        isDetailsSheet
+      );
+    }
+
+    if (isDetailsSheet) {
       ensureFinalColumnFirstInCustomerStatusDetails(acc.headers, finalRows, sampleValues);
     }
 
@@ -2729,7 +2996,7 @@ export async function processAndCombineTsWorkbooks(
         let sig = '';
         for (let c = 0; c < dedupWidth; c++) {
           if (c > 0) sig += '\x1f';
-          sig += (row[c] ?? '').trim();
+          sig += normalizeWhitespace(row[c] ?? '');
         }
         if (seenRows.has(sig)) {
           dupCount++;
@@ -2751,6 +3018,10 @@ export async function processAndCombineTsWorkbooks(
       separatorRowCount = laid.separatorCount;
       parsedCount = finalRows.length - separatorRowCount;
     }
+
+    // Final guarantee: populate missing/0/non-numeric Agent IDs from Agent Name AFTER all mapping,
+    // merging, normalization, deduplication, and layout sorting so nothing can overwrite them.
+    populateAgentIdsFromNames(acc.headers, finalRows, sampleValues);
 
     builtSheetMap.set(acc.normalizedKey, {
       name: acc.name,
@@ -3039,7 +3310,7 @@ export async function exportCombinedSheetCsv(
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const stripGrandTotal = isSummarySheetName(sheet.name);
   const msisdnColIdx = sheet.headers.findIndex(isMsisdnHeader);
-  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+  const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices } =
     findTalkAndMetaIndices(sheet.headers);
   const BATCH = 5000;
   const YIELD_EVERY = 8000;
@@ -3058,9 +3329,8 @@ export async function exportCombinedSheetCsv(
         resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
       );
     }
-    if (agentIdIdx >= 0 && agentNameIdx >= 0 && !isBlankRow(row) && isEmptyOrNullAgentId(row[agentIdIdx])) {
-      const extracted = extractAgentIdFromName(row[agentNameIdx]);
-      row[agentIdIdx] = extracted !== null ? String(extracted) : '';
+    if (agentIdIdx >= 0 && agentNameIndices.length > 0 && !isBlankRow(row)) {
+      row[agentIdIdx] = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
     }
     let sig = '';
     const formatted = new Array<string>(colCount);
@@ -3158,9 +3428,10 @@ export async function exportCombinedSheetsXlsx(
     const colCount = sheet.headers.length;
     const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
     const isMsisdnCol = sheet.headers.map(isMsisdnHeader);
+    const isTalkOrRingCol = sheet.headers.map(isTalkOrRingTimeHeader);
     const isIdCol = sheet.headers.map((h) => {
       const k = normalizeHeaderKey(h);
-      return k === 'agentid' || k === 'id' || k.endsWith('id');
+      return isAgentIdHeader(h) || k === 'id' || (k.endsWith('id') && !k.includes('name'));
     });
     const colWidths = sheet.headers.map((h, idx) => {
       let maxLen = h.length;
@@ -3181,7 +3452,7 @@ export async function exportCombinedSheetsXlsx(
 
     const sheetRowIndices = rowIndicesBySheetKey?.[sheet.normalizedKey] ?? null;
     const totalToProcess = sheetRowIndices ? sheetRowIndices.length : sheet.rows.length;
-    const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIdx } =
+    const { talkSecIdx, talkTimeIdx, callStatusIdx, agentIdIdx, agentNameIndices } =
       findTalkAndMetaIndices(sheet.headers);
 
     for (let i = 0; i < totalToProcess; i++) {
@@ -3210,9 +3481,8 @@ export async function exportCombinedSheetsXlsx(
           resolveTalkTimeSecondsForBucket(row, talkSecIdx, talkTimeIdx)
         );
       }
-      if (agentIdIdx >= 0 && agentNameIdx >= 0 && !isBlankRow(row) && isEmptyOrNullAgentId(row[agentIdIdx])) {
-        const extracted = extractAgentIdFromName(row[agentNameIdx]);
-        row[agentIdIdx] = extracted !== null ? String(extracted) : '';
+      if (agentIdIdx >= 0 && agentNameIndices.length > 0 && !isBlankRow(row)) {
+        row[agentIdIdx] = resolveAgentIdForRow(row, agentIdIdx, agentNameIndices);
       }
 
       // Build canonical dedup signature over formatted values (preserves 1 blank separator row)
@@ -3228,8 +3498,8 @@ export async function exportCombinedSheetsXlsx(
       seen.add(sig);
 
       for (let c = 0; c < colCount; c++) {
-        const raw = row[c] ?? '';
-        const trimmed = raw.trim();
+        const trimmed = normalizeWhitespace(row[c] ?? '');
+        const raw = trimmed;
         if (!trimmed) {
           types[c] = 0;
           strVals[c] = '';
@@ -3255,6 +3525,23 @@ export async function exportCombinedSheetsXlsx(
           continue;
         }
 
+        // Agent Id: strictly numeric integer cell with number format '0'
+        if (c === agentIdIdx) {
+          const idInt = parseExistingPositiveAgentId(trimmed) ?? extractAgentIdFromName(trimmed);
+          if (idInt !== null) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = idInt;
+            styles[c] = idIntStyle;
+          } else {
+            types[c] = 0;
+            strVals[c] = '';
+            numVals[c] = 0;
+            styles[c] = generalStyle;
+          }
+          continue;
+        }
+
         const fmt = formats[c];
         if (fmt === 'percentage') {
           const p = parsePercentageValue(trimmed);
@@ -3270,12 +3557,14 @@ export async function exportCombinedSheetsXlsx(
             styles[c] = textStyle;
           }
         } else if (fmt === 'int') {
-          const n = parseNumericValue(trimmed);
+          const n = isTalkOrRingCol[c]
+            ? parseDurationOrSecondsInt(trimmed)
+            : parseNumericValue(trimmed);
           if (n !== null) {
             types[c] = 2;
             strVals[c] = '';
             numVals[c] = Math.round(n);
-            styles[c] = isIdCol[c] ? idIntStyle : intStyle;
+            styles[c] = isIdCol[c] || isTalkOrRingCol[c] ? idIntStyle : intStyle;
           } else {
             types[c] = 1;
             strVals[c] = raw;

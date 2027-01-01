@@ -773,6 +773,18 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() =>
+                    isDirectoryPickerSupported
+                      ? refFolderInputRef.current?.click()
+                      : refMultiFileFallbackRef.current?.click()
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Extra required file
+                </button>
+                <button
+                  type="button"
                   disabled={stagedFiles.length === 0 || isExportingCustomerMapping}
                   onClick={() => onUploadStagedFiles?.()}
                   title="Upload and process all selected files"
@@ -786,18 +798,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   <span>
                     {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
                   </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    isDirectoryPickerSupported
-                      ? refFolderInputRef.current?.click()
-                      : refMultiFileFallbackRef.current?.click()
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  Extra Required Files
                 </button>
                 {stagedFiles.length > 0 && onClearStagedFiles && (
                   <button

@@ -5304,7 +5304,7 @@ export default function App() {
         >
           <DropzoneView
             onFileSelected={handleFileSelected}
-            onLoadSample={handleLoadSample}
+            onSelectExtraRequiredFiles={handleSelectReferenceFolder}
             isParsing={isParsing}
             progress={parseProgress}
             error={parseError}

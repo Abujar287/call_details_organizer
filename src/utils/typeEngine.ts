@@ -18,6 +18,7 @@ import {
   getUniqueExportName,
   isWrapupOrDispositionKey,
   normalizeHeaderKey,
+  normalizeWhitespace,
 } from './formatters';
 import { isValidNormalizedMsisdn, normalizeValidMsisdn } from './msisdn';
 import {
@@ -1210,7 +1211,7 @@ export function convertCellDisplayOnly(
   forceErrorStrategy?: ErrorHandlingStrategy,
   isOverridden = false
 ): string {
-  const original = rawValue ?? '';
+  const original = normalizeWhitespace(rawValue);
   if (isBlank(original)) return '';
   if (col.type === 'string') return original;
 
@@ -2060,7 +2061,7 @@ export function evaluateRowToExcelCells(
       }
     }
 
-    const original = rawCell ?? '';
+    const original = normalizeWhitespace(rawCell);
     if (isBlank(original)) {
       outRow[c] = { t: 'z', v: '' };
       continue;
@@ -2327,7 +2328,7 @@ export function convertCell(
   globalStrategy: ErrorHandlingStrategy,
   isOverridden = false
 ): CellConversionResult {
-  const original = rawValue ?? '';
+  const original = normalizeWhitespace(rawValue);
   if (isBlank(original)) {
     return { display: '', exportValue: null, status: 'empty', original };
   }

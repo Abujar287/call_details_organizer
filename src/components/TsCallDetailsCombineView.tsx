@@ -20,6 +20,12 @@ import {
 } from 'lucide-react';
 import { formatBytes, getTodayYmd } from '../utils/formatters';
 import {
+  autoMapCustomerSourceFolder,
+  buildCustomerSourceDataset,
+  buildCustomerStatusLookup,
+  type CustomerSourceFileEntry,
+} from '../utils/customerSource';
+import {
   computeTsExportDefaultNames,
   countFileDataRows,
   DEFAULT_GLOBAL_COLUMN_FORMATS,
@@ -96,13 +102,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 }) => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const extraFilesFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [subTab, setSubTab] = useState<TsSubTab>('files');
-  const [folderPathLabel, setFolderPathLabel] = useState('');
   const [startDate, setStartDate] = useState(() => getTodayYmd());
   const [endDate, setEndDate] = useState(() => getTodayYmd());
   const [rawFiles, setRawFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Extra Required Files gate (auto-mapped from selected folder)
+  const [allCityColdFile, setAllCityColdFile] = useState<CustomerSourceFileEntry | null>(null);
+  const [mainCohortFile, setMainCohortFile] = useState<CustomerSourceFileEntry | null>(null);
+  const [extraFilesLoading, setExtraFilesLoading] = useState(false);
 
   const [fileRowCounts, setFileRowCounts] = useState<Record<string, number>>({});
   const [countingIds, setCountingIds] = useState<Record<string, boolean>>({});
@@ -152,10 +163,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       prevResetRef.current = resetSignal;
       const today = getTodayYmd();
       setSubTab('files');
-      setFolderPathLabel('');
       setStartDate(today);
       setEndDate(today);
       setRawFiles([]);
+      setAllCityColdFile(null);
+      setMainCohortFile(null);
       setFileRowCounts({});
       setCountingIds({});
       countingActiveRef.current.clear();
@@ -172,6 +184,53 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setPage(1);
     }
   }, [resetSignal]);
+
+  const bothRequiredFilesLoaded = Boolean(allCityColdFile && mainCohortFile);
+
+  const customerSourceDataset = useMemo(() => {
+    if (!allCityColdFile || !mainCohortFile) return null;
+    return buildCustomerSourceDataset(allCityColdFile.rows, mainCohortFile.rows);
+  }, [allCityColdFile, mainCohortFile]);
+
+  const customerStatusLookup = useMemo(() => {
+    if (!customerSourceDataset) return undefined;
+    return buildCustomerStatusLookup(customerSourceDataset);
+  }, [customerSourceDataset]);
+
+  const handleSelectExtraRequiredFolder = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).filter((f) => !f.name.startsWith('~$'));
+    if (incoming.length === 0) return;
+
+    setExtraFilesLoading(true);
+    setError(null);
+    try {
+      const mapped = await autoMapCustomerSourceFolder(incoming);
+      const nextAllCity = mapped.allCityCold ?? allCityColdFile;
+      const nextMainCohort = mapped.mainCohort ?? mainCohortFile;
+      if (mapped.allCityCold) setAllCityColdFile(mapped.allCityCold);
+      if (mapped.mainCohort) setMainCohortFile(mapped.mainCohort);
+
+      const loadedCount = (nextAllCity ? 1 : 0) + (nextMainCohort ? 1 : 0);
+      if (nextAllCity && nextMainCohort) {
+        onShowToast?.(
+          `Loaded Extra Required Files (2/2): ${nextAllCity.fileName} & ${nextMainCohort.fileName}.`
+        );
+      } else {
+        const missing: string[] = [];
+        if (!nextAllCity) missing.push('All City Cold / All City Code');
+        if (!nextMainCohort) missing.push('Main Cohort / Main Code');
+        setError(
+          `Found ${loadedCount}/2 required files in folder. Missing: ${missing.join(', ')}.`
+        );
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to read Extra Required Files folder.'
+      );
+    } finally {
+      setExtraFilesLoading(false);
+    }
+  };
 
   const discoverySummary = useMemo(
     () => discoverTsCallDetailsFilesWithSummary(rawFiles, startDate, endDate, 12),
@@ -353,7 +412,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       .filter(({ col }) => !q || col.name.toLowerCase().includes(q));
   }, [activeSheet, columnSearch]);
 
-  const handleFilesAdded = (fileList: FileList | File[], isFolder: boolean) => {
+  const handleFilesAdded = (fileList: FileList | File[], _isFolder: boolean) => {
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
     setError(null);
@@ -369,14 +428,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setOpenFilterColIdx(null);
     setPage(1);
     countingActiveRef.current.clear();
-
-    if (isFolder) {
-      const firstRel = (arr[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
-      const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : '';
-      if (rootName) setFolderPathLabel(rootName);
-    } else if (!folderPathLabel) {
-      setFolderPathLabel(`${arr.length} file${arr.length === 1 ? '' : 's'} selected`);
-    }
 
     const summary = discoverTsCallDetailsFilesWithSummary(arr, startDate, endDate, 5);
     if (summary.rangeError) {
@@ -399,6 +450,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   const handleProcess = async () => {
     setError(null);
+    if (!bothRequiredFilesLoaded || !customerSourceDataset) {
+      setError('Please select the Extra Required Files Folder first.');
+      return;
+    }
     if (rawFiles.length === 0) {
       setError('Please select a folder or files first.');
       return;
@@ -433,14 +488,60 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         setProcessProgress,
         (fileId, st) => {
           setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
-        }
+        },
+        customerStatusLookup
       );
       if (sheets.length === 0) {
         setError('Matched files did not contain any readable sheets with data.');
         return;
       }
+
+      // Include deduplicated customer_source tab (All City Cold priority over Main Cohort)
+      const csRows: string[][] = customerSourceDataset.rows.map(([msisdn, source]) => [
+        String(msisdn),
+        source,
+      ]);
+      const customerSourceSheet: CombinedSheetData = {
+        name: 'customer_source',
+        normalizedKey: 'customersource',
+        headers: ['ms_isdn', 'customer_source'],
+        rows: csRows,
+        rawRowCount: customerSourceDataset.totalInputRows,
+        skippedEmptyRows: 0,
+        parsedRowCount: csRows.length,
+        separatorRowCount: 0,
+        sourceFileCount: 2,
+        sourceFileNames: [
+          allCityColdFile?.fileName ?? 'All City Cold.csv',
+          mainCohortFile?.fileName ?? 'Main Cohort.xlsx',
+        ],
+        sourceFiles: [],
+        columns: [
+          {
+            name: 'ms_isdn',
+            normalizedKey: 'msisdn',
+            inferredFormat: 'int',
+            overrideFormat: null,
+          },
+          {
+            name: 'customer_source',
+            normalizedKey: 'customersource',
+            inferredFormat: 'str',
+            overrideFormat: null,
+          },
+        ],
+        sampleValues: [
+          csRows.slice(0, 300).map((r) => r[0]),
+          csRows.slice(0, 300).map((r) => r[1]),
+        ],
+      };
+      const allSheetsWithSource = [
+        ...sheets.filter((s) => s.normalizedKey !== 'customersource'),
+        customerSourceSheet,
+      ];
+
       const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
-        sheets,
+        allSheetsWithSource,
         globalFormats
       );
       if (globalsChanged) {
@@ -449,7 +550,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       }
       setApplyGlobally(true);
       setFileRowCounts((prev) => ({ ...prev, ...exactCounts }));
-      setCombinedSheets(sheets);
+      setCombinedSheets(allSheetsWithSource);
       setCombineDiagnostics(diagnostics);
       setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
       setColumnFilters({});
@@ -460,7 +561,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name)) ?? sheets[0].name;
       const targetSheet = sheets.find((s) => s.name === targetName) ?? sheets[0];
       onShowToast?.(
-        `Processed ${inRangeFiles.length} file(s) across ${sheets.length} separate tab(s) · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows.`
+        `Processed ${inRangeFiles.length} file(s) across ${allSheetsWithSource.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows · customer_source: ${csRows.length.toLocaleString()} rows.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
@@ -758,6 +859,17 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           e.target.value = '';
         }}
       />
+      <input
+        ref={extraFilesFolderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) void handleSelectExtraRequiredFolder(e.target.files);
+          e.target.value = '';
+        }}
+      />
 
       {/* Sub-navigation bar */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#e2e8f0] bg-white">
@@ -850,7 +962,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             isDragging ? 'bg-[#ecfdf5]/30' : ''
           }`}
         >
-          {/* Compact Single-Row Controls Bar: Files -> Browse Folder -> Start Date -> End Date -> Process -> Folder (right) */}
+          {/* Clean Single-Row Controls Bar: Files -> Browse Folder -> Extra Required Files -> [gap] -> Start Date -> [gap] -> End Date -> [gap] -> Process (only when both required files are loaded) */}
           <section className="w-full rounded-xl border border-[#e2e8f0] bg-white px-3.5 py-2.5">
             <div className="flex flex-nowrap items-center gap-2 min-w-0 overflow-x-auto">
               <button
@@ -871,10 +983,30 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 className="h-8 px-2.5 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] hover:bg-[#f1f5f9] text-xs font-semibold text-[#0f172a] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
-                <span>Browse Folder</span>
+                <span>Browse Folders</span>
               </button>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isProcessing || extraFilesLoading}
+                onClick={() => extraFilesFolderInputRef.current?.click()}
+                className={`h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors ${
+                  bothRequiredFilesLoaded
+                    ? 'border border-[#bbf7d0] bg-[#ecfdf5] text-[#15803d] hover:bg-[#dcfce7]'
+                    : 'bg-[#0f172a] hover:bg-[#1e293b] text-white'
+                }`}
+              >
+                {extraFilesLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : bothRequiredFilesLoaded ? (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5" />
+                )}
+                <span>Extra Required Files Folder</span>
+              </button>
+
+              <div className="ml-3 flex items-center gap-1.5 shrink-0">
                 <label
                   htmlFor="ts-start-date"
                   className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
@@ -890,7 +1022,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 />
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="ml-2 flex items-center gap-1.5 shrink-0">
                 <label
                   htmlFor="ts-end-date"
                   className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap"
@@ -906,42 +1038,26 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 />
               </div>
 
-              <button
-                type="button"
-                disabled={isProcessing || inRangeFiles.length === 0}
-                onClick={handleProcess}
-                className="h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
-              >
-                {isProcessing ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>Processing…</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-3.5 w-3.5" />
-                    <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
-                  </>
-                )}
-              </button>
-
-              <div className="ml-auto flex items-center gap-1.5 shrink-0 min-w-0">
-                <label
-                  htmlFor="ts-folder-path"
-                  className="text-[11px] font-semibold text-[#475569] uppercase tracking-wider whitespace-nowrap shrink-0"
+              {bothRequiredFilesLoaded && (
+                <button
+                  type="button"
+                  disabled={isProcessing || inRangeFiles.length === 0}
+                  onClick={handleProcess}
+                  className="ml-2 h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 >
-                  Folder
-                </label>
-                <input
-                  id="ts-folder-path"
-                  type="text"
-                  value={folderPathLabel}
-                  onChange={(e) => setFolderPathLabel(e.target.value)}
-                  title={folderPathLabel || 'No folder selected'}
-                  placeholder="Folder path…"
-                  className="w-[150px] sm:w-[180px] h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] truncate placeholder:text-[#94a3b8] focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
-                />
-              </div>
+                  {isProcessing ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Processing…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
             {/* Progress Bar */}
