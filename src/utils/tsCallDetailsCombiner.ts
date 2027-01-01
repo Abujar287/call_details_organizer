@@ -4,6 +4,7 @@ import {
   normalizeHeaderKey,
   parseDurationToSeconds,
 } from './formatters';
+import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
 
 export type TsColumnFormat =
   | 'str'
@@ -1486,41 +1487,20 @@ export function parseBooleanValue(raw: string): boolean | null {
   return null;
 }
 
-const NULL_LIKE_TOKENS = new Set(['null', 'none', 'nan', 'n/a', 'na', 'nil', '-', '—', '–']);
-
 /**
- * Parses an MSISDN / ms_isdn value into a safe integer (strips non-digits,
- * expands scientific notation and trailing ".0", skips empty/null cells).
+ * Parses an MSISDN / ms_isdn value via the global shared normalizer
+ * (strip non-digits, 11-digit -> slice(-10), drop != 10 digits, prefix 13-19, safe integer).
  */
 export function parseMsisdnInteger(raw: string): number | null {
-  const s = (raw ?? '').trim();
-  if (!s) return null;
-  if (NULL_LIKE_TOKENS.has(s.toLowerCase())) return null;
-
-  if (/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(s)) {
-    const n = Number(s);
-    if (!Number.isFinite(n)) return null;
-    const rounded = Math.round(n);
-    return Number.isSafeInteger(rounded) && rounded >= 0 ? rounded : null;
-  }
-
-  const withoutZeroDecimal = s.replace(/\.0+$/, '');
-  const digits = withoutZeroDecimal.replace(/\D+/g, '');
-  if (!digits) return null;
-
-  const n = Number(digits);
-  if (!Number.isSafeInteger(n) || n < 0) return null;
-  return n;
+  return normalizeValidMsisdn(raw);
 }
 
 /**
- * Formats an MSISDN / ms_isdn cleanly as an integer digit string
- * (no non-digits, no scientific notation, no trailing ".0", blank for empty/null).
+ * Formats an MSISDN / ms_isdn cleanly as a 10-digit integer string
+ * (or "" if invalid / empty / null).
  */
 export function normalizeMsisdnText(raw: string): string {
-  const parsed = parseMsisdnInteger(raw);
-  if (parsed !== null) return String(parsed);
-  return '';
+  return normalizeValidMsisdnString(raw);
 }
 
 export function formatDateTimeIso(raw: string): string | null {
@@ -2248,11 +2228,9 @@ export async function processAndCombineTsWorkbooks(
                 }
               } else if (colIsMsisdn[c]) {
                 if (type === 'n' && typeof val === 'number') {
-                  strVal = Number.isFinite(val) && Number.isSafeInteger(Math.round(val)) && Math.round(val) >= 0
-                    ? String(Math.round(val))
-                    : '';
+                  strVal = normalizeValidMsisdnString(val);
                 } else {
-                  strVal = normalizeMsisdnText(rawStr !== '' ? rawStr : cellObjectToRawString(val));
+                  strVal = normalizeValidMsisdnString(rawStr !== '' ? rawStr : cellObjectToRawString(val));
                 }
               } else if (rawStr !== '') {
                 strVal = rawStr;
@@ -2272,9 +2250,6 @@ export async function processAndCombineTsWorkbooks(
           const { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
           // Exclude redundant "Previous Call Details" tab (keep "Previous Day Call Details" instead).
           if (canonicalKey === 'previouscalldetails') {
-            console.log(
-              `[TS Call Details] Skipping redundant tab "${rawSheetName}" in ${item.fileName}`
-            );
             continue;
           }
           // Deduplicate normalized keys inside the same workbook (e.g., SBO + SBU Wise Summary).
@@ -2464,17 +2439,6 @@ export async function processAndCombineTsWorkbooks(
       rowsParsed: thisFileTargetRows,
     });
 
-    console.log(
-      `[TS Call Details] File ${fi + 1}/${eligibleFiles.length}: ${item.fileName} ` +
-        `[date=${parsedFileDate.isoDate}] | target="${targetEntry?.sheetName ?? 'MISSING'}": ${thisFileTargetRows} rows | ` +
-        `sheets: [${perSheetCounts
-          .map(
-            (p) =>
-              `${p.sheetName} (raw=${p.rawRows}, parsed=${p.parsedRows}, skippedEmpty=${p.skippedEmptyRows})`
-          )
-          .join('; ')}]`
-    );
-
     onFileProgress?.(item.id, {
       percent: 100,
       status: statStatus === 'error' ? 'error' : 'done',
@@ -2517,7 +2481,6 @@ export async function processAndCombineTsWorkbooks(
       : datePart;
   };
 
-  const isBlankRow = (row: string[]): boolean => row.every((c) => (c ?? '').trim() === '');
 
   const buildPreviousCallDetailsLayout = (
     headers: string[],
@@ -2628,9 +2591,34 @@ export async function processAndCombineTsWorkbooks(
       if (stripped > 0) {
         parsedCount = finalRows.length;
         sampleValues = makeSampleValues(acc.headers, finalRows);
-        console.log(
-          `[TS Call Details] Stripped ${stripped} "Grand Total" row(s) from "${acc.name}"`
-        );
+      }
+    }
+
+    // Globally filter out rows with invalid MSISDN / ms_isdn values and normalize valid ones to 10-digit integers
+    {
+      const msisdnColIdx = acc.headers.findIndex(isMsisdnHeader);
+      if (msisdnColIdx >= 0) {
+        const validRows: string[][] = [];
+        let droppedMsisdn = 0;
+        for (let r = 0; r < finalRows.length; r++) {
+          const row = finalRows[r];
+          if (isBlankRow(row)) {
+            validRows.push(row);
+            continue;
+          }
+          const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
+          if (mInt === null) {
+            droppedMsisdn++;
+            continue;
+          }
+          row[msisdnColIdx] = String(mInt);
+          validRows.push(row);
+        }
+        if (droppedMsisdn > 0) {
+          finalRows = validRows;
+          parsedCount = finalRows.length;
+          sampleValues = makeSampleValues(acc.headers, finalRows);
+        }
       }
     }
 
@@ -2734,11 +2722,6 @@ export async function processAndCombineTsWorkbooks(
         `[TS Call Details] ROW MISMATCH in "${s.name}": parsed=${s.parsedRowCount}, separator=${sep}, uiBound=${s.rows.length}`
       );
     }
-    console.log(
-      `[TS Call Details] Sheet "${s.name}" (key=${s.normalizedKey}): ` +
-        `raw=${s.rawRowCount}, skippedEmpty=${s.skippedEmptyRows}, parsed=${s.parsedRowCount}, ` +
-        `${sep > 0 ? `separator=${sep}, ` : ''}uiBound=${s.rows.length}, files=${s.sourceFileCount}${isTarget ? ' [TARGET]' : ''}`
-    );
     return {
       sheetName: s.name,
       normalizedKey: s.normalizedKey,
@@ -2753,12 +2736,6 @@ export async function processAndCombineTsWorkbooks(
   });
 
   const allTabsRowSum = combinedSheets.reduce((sum, s) => sum + s.rows.length, 0);
-
-  console.log(
-    `[TS Call Details] Finished ${eligibleFiles.length} file(s) (${rejectedStats.length} skipped invalid) -> ` +
-      `${combinedSheets.length} separate tab(s) | "${targetSheetName}": ${targetSheetRowCount} rows ` +
-      `(all-tabs sum: ${allTabsRowSum} rows, NOT merged).`
-  );
 
   onProgress?.({
     phase: 'Combined successfully',
@@ -2944,6 +2921,10 @@ export function computeTsExportDefaultNames(
 }
 
 
+function isBlankRow(row: string[]): boolean {
+  return row.every((c) => (c ?? '').trim() === '');
+}
+
 /**
  * Exports a single combined sheet to CSV with automatic duplicate removal and applied formats.
  */
@@ -2965,6 +2946,7 @@ export async function exportCombinedSheetCsv(
 
   const totalToProcess = rowIndices ? rowIndices.length : sheet.rows.length;
   const stripGrandTotal = isSummarySheetName(sheet.name);
+  const msisdnColIdx = sheet.headers.findIndex(isMsisdnHeader);
   const BATCH = 5000;
   const YIELD_EVERY = 8000;
   let buf = '';
@@ -2973,6 +2955,9 @@ export async function exportCombinedSheetCsv(
     const row = sheet.rows[rowIndices ? rowIndices[i] : i];
     if (!row) continue;
     if (stripGrandTotal && isGrandTotalRow(row)) continue;
+    if (msisdnColIdx >= 0 && !isBlankRow(row) && normalizeValidMsisdn(row[msisdnColIdx] ?? '') === null) {
+      continue;
+    }
     let sig = '';
     const formatted = new Array<string>(colCount);
     for (let c = 0; c < colCount; c++) {
@@ -3103,6 +3088,16 @@ export async function exportCombinedSheetsXlsx(
       const row = sheet.rows[sheetRowIndices ? sheetRowIndices[i] : i];
       if (!row) continue;
       if (stripGrandTotal && isGrandTotalRow(row)) continue;
+      if (isMsisdnCol.some(Boolean) && !isBlankRow(row)) {
+        let msisdnInvalid = false;
+        for (let c = 0; c < colCount; c++) {
+          if (isMsisdnCol[c] && normalizeValidMsisdn(row[c] ?? '') === null) {
+            msisdnInvalid = true;
+            break;
+          }
+        }
+        if (msisdnInvalid) continue;
+      }
 
       // Build canonical dedup signature over formatted values (preserves 1 blank separator row)
       let sig = '';

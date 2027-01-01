@@ -13,7 +13,6 @@ import {
   UniqueWrapupItem,
   WrapupMapping,
 } from '../types/schema';
-import type { ReferenceFileRole } from './leadStatusMapping';
 import {
   buildMergedUnifiedColumns,
   canonicalizeUnifiedHeaders,

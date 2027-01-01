@@ -20,7 +20,6 @@ import {
   FolderOpen,
   GripVertical,
   Layers,
-  Link2,
   Loader2,
   RefreshCw,
   Search,
@@ -1831,8 +1830,6 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     kamTagged: null,
     manualExclude: null,
   };
-  const effectiveUnmatchedLeadCount =
-    customerMappingStats?.unmatchedLeadStatusCount ?? unmatchedLeadStatusCount;
 
   const renderExtraFileCards = () => (
     <ExtraRequiredFilesSection

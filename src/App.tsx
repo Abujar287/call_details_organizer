@@ -4,7 +4,7 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CalendarRange, Check, Download, Eye, FileSpreadsheet, Layers, Loader2, RotateCcw } from 'lucide-react';
+import { AlertTriangle, CalendarRange, Check, FileSpreadsheet, Layers, Loader2, RotateCcw } from 'lucide-react';
 import type {
   CombineAllProgressState,
   CombineProgressState,
@@ -37,7 +37,6 @@ import {
   CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
-  CombinerPreviewRow,
   CustomerMappingRecentRangeConfig,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
@@ -66,7 +65,6 @@ import { purgeLegacyStoredData } from './utils/orderedCustomerStorage';
 import type { SingleErrorPreviewRow } from './components/ErrorRowsPreviewModal';
 import {
   buildCustomRangeConfig,
-  formatBytes,
   formatDuration,
   formatProgressPct,
   getUniqueExportName,
@@ -99,11 +97,13 @@ const LeadStatusMappingModal = lazy(() =>
 const ErrorRowsPreviewModal = lazy(() =>
   import('./components/ErrorRowsPreviewModal').then((m) => ({ default: m.ErrorRowsPreviewModal }))
 );
-const TsCallDetailsCombineView = lazy(() =>
+// Start loading the default landing tab immediately in parallel with app boot to avoid a Suspense waterfall
+const loadTsCallDetailsCombineView = () =>
   import('./components/TsCallDetailsCombineView').then((m) => ({
     default: m.TsCallDetailsCombineView,
-  }))
-);
+  }));
+const tsCallCombineViewInitPromise = loadTsCallDetailsCombineView();
+const TsCallDetailsCombineView = lazy(() => tsCallCombineViewInitPromise);
 
 let saveFileModulePromise: Promise<typeof import('./utils/saveFile')> | null = null;
 function triggerDownloadLazy(blob: Blob, fileName: string) {
@@ -1827,32 +1827,14 @@ export default function App() {
     };
 
     return worker;
-  }, [showToast]);
+  }, [showToast, ensureDefaultWrapupMappingLoaded]);
 
-  // Purge any legacy persisted data on startup and warm secondary chunks during browser idle time
+  // Purge any legacy persisted data on startup and clean up timers/workers on unmount
   useEffect(() => {
     purgeLegacyStoredData();
-    const idleWin = window as unknown as {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    const warmup = () => {
-      prefetchOrganizerChunks();
-      void ensureDefaultWrapupMappingLoaded();
-    };
-    let idleId: number | undefined;
-    let timerId: number | undefined;
-    if (typeof idleWin.requestIdleCallback === 'function') {
-      idleId = idleWin.requestIdleCallback(warmup, { timeout: 2000 });
-    } else {
-      timerId = window.setTimeout(warmup, 600);
-    }
     return () => {
-      if (idleId !== undefined && typeof idleWin.cancelIdleCallback === 'function') {
-        idleWin.cancelIdleCallback(idleId);
-      }
-      if (timerId !== undefined) window.clearTimeout(timerId);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (exportToastTimerRef.current) window.clearTimeout(exportToastTimerRef.current);
       if (combinerPoolModulePromise) {
         void combinerPoolModulePromise.then((pool) => pool.destroyCombinerPool());
       }
@@ -1865,7 +1847,7 @@ export default function App() {
         workerRef.current = null;
       }
     };
-  }, [ensureWorker]);
+  }, []);
 
   // Store latest columns/strategy/overrides so pagination requests stay fresh
   const columnsRef = useRef(columns);
@@ -4958,6 +4940,14 @@ export default function App() {
 
           <button
             type="button"
+            onPointerEnter={() => {
+              prefetchOrganizerChunks();
+              void ensureDefaultWrapupMappingLoaded();
+            }}
+            onFocus={() => {
+              prefetchOrganizerChunks();
+              void ensureDefaultWrapupMappingLoaded();
+            }}
             onClick={() => setActiveTab('organizer')}
             className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'organizer'

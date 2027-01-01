@@ -617,11 +617,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     return startDate || endDate || 'combined';
   };
 
-  const formatExportToast = (label: string, exportedRows: number, duplicatesRemoved: number) =>
-    duplicatesRemoved > 0
-      ? `Exported ${label} (${exportedRows.toLocaleString()} unique rows; ${duplicatesRemoved.toLocaleString()} duplicates removed).`
-      : `Exported ${label} (${exportedRows.toLocaleString()} unique rows).`;
-
   const openExportModal = (type: 'csv_active' | 'xlsx_active' | 'xlsx_all') => {
     if (isExporting) return;
     const isAll = type === 'xlsx_all';

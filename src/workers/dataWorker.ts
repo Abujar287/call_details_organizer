@@ -2,7 +2,6 @@
 import type PapaTypes from 'papaparse';
 import type * as XLSXTypes from 'xlsx';
 import {
-  CUSTOMER_MAPPING_HEADERS,
   CUSTOMER_MAPPING_SHEET_SIZE as CUSTOMER_MAPPING_EXCEL_MAX_ROWS,
   buildCustomerMappingHeaders,
   type AllExportFileKey,
@@ -31,7 +30,6 @@ import {
 } from '../types/schema';
 import {
   escapeCsvCell,
-  formatShortDateRangeLabel,
   formatTalkTimeSeconds,
   parseDurationToSeconds,
 } from '../utils/formatters';
@@ -62,19 +60,22 @@ import {
   extractHourSmart,
   findMsisdnColIndex,
   formatTimestampUtc,
-  hourToTimePeriod,
   isNullLikeValue,
   isNullLikeWrapup,
   isValidMsisdn,
   normalizeHeaderKey,
   registerUnifiedHeaderKey,
   parseDateTimeTimestampMs,
-  parseHourValue,
   prepareExcelColumns,
   validateFileAgainstStandardSchema,
   type PreparedExcelColumnMeta,
 } from '../utils/typeEngine';
 import { FastXlsxWriter, StreamingZipBuilder, estimateHeaderColWidth } from '../utils/fastXlsx';
+import {
+  isValidMsisdnBytesNormalized,
+  normalizeValidMsisdn,
+  normalizeValidMsisdnString,
+} from '../utils/msisdn';
 import type { TimeRuleContext } from '../types/schema';
 
 const EXCEL_MAX_DATA_ROWS = 1_000_000;
@@ -570,30 +571,10 @@ function findHeaderEndAndBom(bytes: Uint8Array): { bomLen: number; hasBom: boole
   return { bomLen, hasBom, headerEndByte: bytes.length };
 }
 
+const msisdnByteDecoder = new TextDecoder('utf-8');
+
 function isValidMsisdnBytes(bytes: Uint8Array, start: number, end: number): boolean {
-  while (start < end && bytes[start] <= 32) start++;
-  while (end > start && bytes[end - 1] <= 32) end--;
-  if (end - start >= 2 && bytes[start] === 34 && bytes[end - 1] === 34) {
-    start++;
-    end--;
-    while (start < end && bytes[start] <= 32) start++;
-    while (end > start && bytes[end - 1] <= 32) end--;
-  }
-  let dotCheck = end - 1;
-  while (dotCheck > start && bytes[dotCheck] === 48) dotCheck--;
-  if (dotCheck > start && dotCheck < end - 1 && bytes[dotCheck] === 46) {
-    end = dotCheck;
-  }
-  const len = end - start;
-  if (len < 10) return false;
-  if (bytes[start] !== 49) return false; // '1'
-  const d2 = bytes[start + 1];
-  if (d2 < 51 || d2 > 57) return false; // '3'..'9'
-  for (let i = start + 2; i < end; i++) {
-    const b = bytes[i];
-    if (b < 48 || b > 57) return false;
-  }
-  return true;
+  return isValidMsisdnBytesNormalized(bytes, start, end, msisdnByteDecoder);
 }
 
 function splitQuotedSingleLine(
@@ -11774,7 +11755,9 @@ async function exportCustomerMapping(
       const idx = sortedIndices[pos];
       if (filterActive && !matchesCustomerMappingFilter(store, idx, filter)) continue;
 
-      const msisdn = getStoreMsisdnStr(store, idx);
+      const msisdnInt = normalizeValidMsisdn(getStoreMsisdnStr(store, idx));
+      if (msisdnInt === null) continue;
+      const msisdn = String(msisdnInt);
       const dialed = dialedArr[idx];
       const ans = ansArr[idx];
       const notRequiredNow = notReqArr[idx];
@@ -12008,12 +11991,11 @@ async function exportCustomerMapping(
     const idx = sortedIndices[pos];
     if (filterActive && !matchesCustomerMappingFilter(store, idx, filter)) continue;
 
-    const msisdnNum = msisdnNumsArr[idx];
-    const isShortIntMsisdn =
-      !Number.isNaN(msisdnNum) &&
-      Number.isInteger(msisdnNum) &&
-      msisdnNum >= 1 &&
-      msisdnNum <= 999999999999999;
+    const msisdnRaw = msisdnNumsArr[idx];
+    const msisdnInt = normalizeValidMsisdn(
+      !Number.isNaN(msisdnRaw) ? msisdnRaw : getStoreMsisdnStr(store, idx)
+    );
+    if (msisdnInt === null) continue;
     const dialed = dialedArr[idx];
     const ans = ansArr[idx];
     const notRequiredNow = notReqArr[idx];
@@ -12050,9 +12032,7 @@ async function exportCustomerMapping(
     const lifetimeAvgTalkSec = ans > 0 ? lifetimeTotalTalkSec / ans : 0;
     const r = writer.getNextRowNum();
     const rowXml =
-      (isShortIntMsisdn
-        ? FastXlsxWriter.cellNumber(0, r, msisdnNum, intStyle)
-        : FastXlsxWriter.cellString(0, r, getStoreMsisdnStr(store, idx), textStyle)) +
+      FastXlsxWriter.cellNumber(0, r, msisdnInt, intStyle) +
       FastXlsxWriter.cellNumber(1, r, dialed, intStyle) +
       FastXlsxWriter.cellNumber(2, r, ans, intStyle) +
       FastXlsxWriter.cellNumber(3, r, s30Arr[idx], intStyle) +
@@ -12588,9 +12568,9 @@ function computeAllDndRows(store: CustomerMappingStore): Array<{ msisdn: string;
   for (let i = 0; i < store.count; i++) {
     const rawMsisdn = getStoreMsisdnStr(store, i);
     const keys = getLookupKeysForStoreRow(store, i);
-    const canonical =
-      keys.num !== null ? String(keys.num) : keys.str ?? formatNormalizedMsisdn(rawMsisdn);
-    if (!canonical) continue;
+    const canonicalInt = normalizeValidMsisdn(keys.num ?? rawMsisdn);
+    if (canonicalInt === null) continue;
+    const canonical = String(canonicalInt);
 
     let rank = 0;
     let status = '';
@@ -13227,12 +13207,7 @@ function buildDndPivotColumns(allDndRows: Array<{ msisdn: string; status: string
 }
 
 function parseDndMsisdnInt(raw: string): number | null {
-  const s = (raw ?? '').trim();
-  if (!s) return null;
-  const digits = s.replace(/\.0+$/, '').replace(/\D+/g, '');
-  if (!digits) return null;
-  const n = Number(digits);
-  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  return normalizeValidMsisdn(raw);
 }
 
 function formatDndMsisdnXlsxCell(
@@ -13339,7 +13314,7 @@ function buildCustomerMappingPreviewRow(
   hasRecentCols: boolean
 ): string[] {
   const strTable = store.joinedStrTable;
-  const msisdn = getStoreMsisdnStr(store, idx);
+  const msisdn = normalizeValidMsisdnString(getStoreMsisdnStr(store, idx));
   const dialed = store.dialed[idx];
   const ans = store.ans[idx];
   const notRequiredNow = store.notRequiredNow[idx];
@@ -13544,9 +13519,9 @@ async function exportAllFilesItem(params: {
     for (let i = 0; i < store.count; i++) {
       const rawMsisdn = getStoreMsisdnStr(store, i);
       const keys = getLookupKeysForStoreRow(store, i);
-      const canonical =
-        keys.num !== null ? String(keys.num) : keys.str ?? formatNormalizedMsisdn(rawMsisdn);
-      if (!canonical) continue;
+      const canonicalInt = normalizeValidMsisdn(keys.num ?? rawMsisdn);
+      if (canonicalInt === null) continue;
+      const canonical = String(canonicalInt);
 
       let rank = 0;
       let status = '';

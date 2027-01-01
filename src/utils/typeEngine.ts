@@ -3,7 +3,6 @@ import {
   ColumnConfig,
   ColumnType,
   CombinedAutoFixOptions,
-  DatasetMeta,
   DateOutputFormat,
   DurationOutputFormat,
   ErrorHandlingStrategy,
@@ -20,6 +19,7 @@ import {
   isWrapupOrDispositionKey,
   normalizeHeaderKey,
 } from './formatters';
+import { isValidNormalizedMsisdn, normalizeValidMsisdn } from './msisdn';
 import {
   MONTHS,
   extractDateOnly,
@@ -152,31 +152,12 @@ const HUMAN_DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(d|day|days|h|hr|hrs|hour|hou
 const STRICT_HUMAN_DURATION_RE = /^(-)?\s*(?:\d+(?:\.\d+)?\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\s*)+$/i;
 
 /**
- * Validates that an MSISDN starts with 13, 14, 15, 16, 17, 18, or 19,
- * contains digits only (after trimming whitespace and optional ".0"),
- * and has length >= 10.
+ * Validates an MSISDN via the global shared rule:
+ * strip non-digits, 11-digit -> rightmost 10 digits, reject length != 10,
+ * require prefix 13–19.
  */
 export function isValidMsisdn(raw: string | undefined | null): boolean {
-  if (raw === undefined || raw === null) return false;
-  let start = 0;
-  let end = raw.length;
-  while (start < end && raw.charCodeAt(start) <= 32) start++;
-  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
-  let dotCheck = end - 1;
-  while (dotCheck > start && raw.charCodeAt(dotCheck) === 48) dotCheck--;
-  if (dotCheck > start && dotCheck < end - 1 && raw.charCodeAt(dotCheck) === 46) {
-    end = dotCheck;
-  }
-  const len = end - start;
-  if (len < 10) return false;
-  if (raw.charCodeAt(start) !== 49) return false; // '1'
-  const d2 = raw.charCodeAt(start + 1);
-  if (d2 < 51 || d2 > 57) return false; // '3'..'9'
-  for (let i = start + 2; i < end; i++) {
-    const ch = raw.charCodeAt(i);
-    if (ch < 48 || ch > 57) return false;
-  }
-  return true;
+  return isValidNormalizedMsisdn(raw);
 }
 
 export function findMsisdnColIndex(headers: string[]): number {
@@ -1265,6 +1246,13 @@ export function convertCellDisplayOnly(
       return formatDurationValue(secs, col.durationFormat).display;
     }
     case 'integer': {
+      if (normalizeHeaderKey(col.name) === 'msisdn') {
+        const mInt = normalizeValidMsisdn(trimmed);
+        if (mInt === null) {
+          return strategy === 'null' ? '' : strategy === 'zero' ? '0' : '';
+        }
+        return String(mInt);
+      }
       const parsed = parseLocalizedNumber(trimmed);
       if (!parsed.valid || !parsed.isIntegerToken || !Number.isInteger(parsed.value)) {
         return strategy === 'null' ? '' : strategy === 'zero' ? '0' : original;
@@ -1431,6 +1419,10 @@ export function checkRowHasErrorFast(
           col.index === timeCtx.hourColIndex &&
           (colHour !== null || (timeCtx.dtColIndex !== null && col.index === timeCtx.dtColIndex))
         ) {
+          break;
+        }
+        if (normalizeHeaderKey(col.name) === 'msisdn') {
+          if (normalizeValidMsisdn(trimmed) === null) return true;
           break;
         }
         const parsed = parseLocalizedNumber(trimmed);
@@ -2118,6 +2110,15 @@ export function evaluateRowToExcelCells(
         break;
       }
       case 'integer': {
+        if (normalizeHeaderKey(col.name) === 'msisdn') {
+          const mInt = normalizeValidMsisdn(trimmed);
+          if (mInt === null) {
+            outRow[c] = { t: 'z', v: '' };
+          } else {
+            outRow[c] = { t: 'n', v: mInt, z: '0' };
+          }
+          break;
+        }
         const parsed = parseLocalizedNumber(trimmed);
         if (!parsed.valid || !parsed.isIntegerToken || !Number.isInteger(parsed.value)) {
           outRow[c] = errorCell();
@@ -2376,6 +2377,13 @@ export function convertCell(
       return { display: formatted.display, exportValue: formatted.exportValue, status: 'ok', original };
     }
     case 'integer': {
+      if (normalizeHeaderKey(col.name) === 'msisdn') {
+        const mInt = normalizeValidMsisdn(trimmed);
+        if (mInt === null) {
+          return applyErrorFallback(original, 'Invalid MSISDN (must be 10 digits starting with 13-19)', strategy);
+        }
+        return { display: String(mInt), exportValue: mInt, status: 'ok', original };
+      }
       const parsed = parseLocalizedNumber(trimmed);
       if (!parsed.valid) {
         return applyErrorFallback(original, 'Not a valid integer', strategy);

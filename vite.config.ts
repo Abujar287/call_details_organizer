@@ -69,12 +69,12 @@ export default defineConfig(({ command }) => {
                 test: /node_modules[\\/]papaparse[\\/]/,
               },
               {
-                name: 'date-only',
-                test: /src[\\/]utils[\\/]dateOnly\.ts$/,
+                name: 'utils-core',
+                test: /src[\\/]utils[\\/](formatters|msisdn|wrapupStorage|orderedCustomerStorage)\.ts$/,
               },
               {
-                name: 'ts-call-details-combiner',
-                test: /src[\\/]utils[\\/]tsCallDetailsCombiner\.ts$/,
+                name: 'date-only',
+                test: /src[\\/]utils[\\/]dateOnly\.ts$/,
               },
               {
                 name: 'type-engine',
