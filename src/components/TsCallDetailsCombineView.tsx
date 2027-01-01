@@ -381,11 +381,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     const summary = discoverTsCallDetailsFilesWithSummary(arr, startDate, endDate, 5);
     if (summary.rangeError) {
       setError(summary.rangeError);
-    } else if (summary.matchedCount === 0) {
-      onShowToast?.(
-        `0 of ${summary.totalFiles} file(s) matched telesales_call_details_<DD-MMM-YYYY> in the selected date range.`
-      );
-    } else {
+    } else if (summary.matchedCount > 0) {
       onShowToast?.(
         `Matched ${summary.matchedCount} file(s); skipped ${summary.skippedCount} file(s).`
       );
@@ -412,9 +408,6 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       return;
     }
     if (inRangeFiles.length === 0) {
-      setError(
-        '0 files matched telesales_call_details_<DD-MMM-YYYY>.(csv|xlsx|xls) within the selected Start Date–End Date range.'
-      );
       return;
     }
 
@@ -978,8 +971,20 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             )}
           </section>
 
-          {/* Dry-Run File Discovery Summary (always shown once a folder/files are selected) */}
-          {rawFiles.length > 0 && (
+          {/* Dry-Run File Discovery Summary */}
+          {rawFiles.length > 0 && inRangeFiles.length === 0 ? (
+            <div className="w-full rounded-xl border border-[#e2e8f0] bg-white px-4 py-3 text-xs space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-[#0f172a]">
+                <span className="font-semibold">Dry-Run Summary:</span>
+                <span className="font-mono tabular-nums text-[#334155]">
+                  0 matched, {discoverySummary.skippedCount} skipped of {discoverySummary.totalFiles} scanned
+                </span>
+              </div>
+              <p className="text-xs font-medium text-[#64748b]">
+                {discoverySummary.rangeError || 'No match / No matching file'}
+              </p>
+            </div>
+          ) : rawFiles.length > 0 ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#f8fafc] border-b border-[#e2e8f0] text-xs">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1051,24 +1056,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 </div>
               )}
             </div>
-          )}
+          ) : null}
 
           {/* Filtered Matched Files Table (ONLY files strictly within Start Date–End Date, full-width) */}
-          {rawFiles.length > 0 && inRangeFiles.length === 0 ? (
-            <div className="w-full rounded-xl border border-[#fde68a] bg-[#fffbeb] px-4 py-3 text-xs font-medium text-[#92400e]">
-              {discoverySummary.rangeError ? (
-                <span>{discoverySummary.rangeError}. 0 files selected.</span>
-              ) : (
-                <span>
-                  0 files matching{' '}
-                  <span className="font-mono">
-                    telesales_call_details_&lt;DD-MMM-YYYY&gt;.(csv|xlsx|xls)
-                  </span>{' '}
-                  found in {startDate || 'any'} to {endDate || 'any'}. All other files were skipped.
-                </span>
-              )}
-            </div>
-          ) : inRangeFiles.length > 0 ? (
+          {inRangeFiles.length > 0 ? (
             <div className="w-full rounded-xl border border-[#e2e8f0] bg-white overflow-hidden">
               {combineDiagnostics && (
                 <div className="bg-[#f0fdf4] border-b border-[#bbf7d0] text-xs">
@@ -1267,7 +1258,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 <div
                   className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5"
                   role="tablist"
-                  aria-label="TS Call Details Combined Sheets"
+                  aria-label="Telesales Daily Call Details Organizer Sheets"
                 >
                   {combinedSheets.map((s) => {
                     const isSelected = s.normalizedKey === activeSheet.normalizedKey;

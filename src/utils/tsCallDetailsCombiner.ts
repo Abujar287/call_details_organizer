@@ -134,6 +134,8 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   team: 'str',
   date: 'date',
   datetime: 'datetime64',
+  dateandtime: 'datetime64',
+  dateetime: 'datetime64',
   skillname: 'str',
   agentid: 'int',
   agentname: 'str',
@@ -1587,10 +1589,33 @@ export function formatDurationHms(raw: string): { formatted: string; seconds: nu
   return null;
 }
 
+function isZeroOrEmptyDuration(raw: string): boolean {
+  const s = (raw ?? '').trim();
+  if (!s) return true;
+  const lower = s.toLowerCase();
+  if (
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'nan' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    s === '-' ||
+    s === '—'
+  ) {
+    return true;
+  }
+  if (/^0+(?:\.0+)?$/.test(s)) return true;
+  if (/^0{1,2}:0{2}(?::0{2}(?:\.0+)?)?$/.test(s)) return true;
+  const parsed = formatDurationHms(s);
+  return parsed !== null && parsed.seconds === 0;
+}
+
 /**
  * Ensures `Talk Time` is converted from integer `Talk_time_to_sec` (whenever blank,
- * raw seconds, or 00:00:00 while seconds > 0) and normalizes `Ring Time` into real
- * elapsed HH:MM:SS values so Excel/CSV exports stay cleanly summable.
+ * raw seconds, or 00:00:00 while seconds > 0) and normalizes `Ring Time` & `Talk Time`:
+ * - Ring Time: empty, missing, or zero -> blank ("")
+ * - Talk Time: if status is "Answered" and empty/missing/zero -> keep zero ("00:00:00" / "0");
+ *   for any non-Answered status, if empty/missing/zero -> blank ("")
  */
 function populateTalkTimeFromSeconds(
   headers: string[],
@@ -1600,6 +1625,7 @@ function populateTalkTimeFromSeconds(
   let talkSecIdx = -1;
   let talkTimeIdx = -1;
   let ringTimeIdx = -1;
+  const statusColIndices: number[] = [];
 
   for (let i = 0; i < headers.length; i++) {
     const k = normalizeHeaderKey(headers[i]);
@@ -1608,6 +1634,14 @@ function populateTalkTimeFromSeconds(
       (k === 'ringtime' || k === 'ringtimehis' || k === 'ringtimehms')
     ) {
       ringTimeIdx = i;
+    }
+    if (
+      k === 'callstatus' ||
+      k === 'customerstatus' ||
+      k === 'finalcustomerstatus' ||
+      k === 'status'
+    ) {
+      statusColIndices.push(i);
     }
   }
 
@@ -1656,12 +1690,27 @@ function populateTalkTimeFromSeconds(
     }
   }
 
+  const hasStatusCols = statusColIndices.length > 0;
+
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
 
+    let isAnswered = false;
+    if (hasStatusCols) {
+      for (let s = 0; s < statusColIndices.length; s++) {
+        const val = (row[statusColIndices[s]] ?? '').trim().toLowerCase();
+        if (val === 'answered') {
+          isAnswered = true;
+          break;
+        }
+      }
+    }
+
     if (ringTimeIdx >= 0) {
       const curRing = (row[ringTimeIdx] ?? '').trim();
-      if (curRing) {
+      if (isZeroOrEmptyDuration(curRing)) {
+        row[ringTimeIdx] = '';
+      } else {
         const parsedRing = formatDurationHms(curRing);
         if (parsedRing && parsedRing.formatted !== curRing) {
           row[ringTimeIdx] = parsedRing.formatted;
@@ -1700,10 +1749,10 @@ function populateTalkTimeFromSeconds(
           if (sampleValues[talkTimeIdx] && sampleValues[talkTimeIdx].length < 300) {
             sampleValues[talkTimeIdx].push(hms);
           }
-          continue;
+        } else if (parsedCur.formatted !== curTalk) {
+          row[talkTimeIdx] = parsedCur.formatted;
         }
-      }
-      if (curTalk && !isEmptyOrNull) {
+      } else if (curTalk && !isEmptyOrNull) {
         const parsedTalk = formatDurationHms(curTalk);
         if (parsedTalk && parsedTalk.formatted !== curTalk) {
           row[talkTimeIdx] = parsedTalk.formatted;
@@ -1716,6 +1765,16 @@ function populateTalkTimeFromSeconds(
         if (parsedTalk && parsedTalk.formatted !== curTalk) {
           row[talkTimeIdx] = parsedTalk.formatted;
         }
+      }
+    }
+
+    // Apply Answered vs non-Answered normalization for empty/zero Talk Time & Talktime seconds
+    if (hasStatusCols) {
+      if (talkTimeIdx >= 0 && isZeroOrEmptyDuration(row[talkTimeIdx] ?? '')) {
+        row[talkTimeIdx] = isAnswered ? '00:00:00' : '';
+      }
+      if (talkSecIdx >= 0 && isZeroOrEmptyDuration(row[talkSecIdx] ?? '')) {
+        row[talkSecIdx] = isAnswered ? '0' : '';
       }
     }
   }
@@ -2535,6 +2594,37 @@ export async function processAndCombineTsWorkbooks(
       }
     }
 
+    // Automatically deduplicate rows across all combined tabs (preserving first unique occurrence)
+    {
+      const dedupWidth = acc.headers.length;
+      const seenRows = new Set<string>();
+      const deduped: string[][] = [];
+      let dupCount = 0;
+      for (let r = 0; r < finalRows.length; r++) {
+        const row = finalRows[r];
+        if (isBlankRow(row)) {
+          deduped.push(row);
+          continue;
+        }
+        let sig = '';
+        for (let c = 0; c < dedupWidth; c++) {
+          if (c > 0) sig += '\x1f';
+          sig += (row[c] ?? '').trim();
+        }
+        if (seenRows.has(sig)) {
+          dupCount++;
+        } else {
+          seenRows.add(sig);
+          deduped.push(row);
+        }
+      }
+      if (dupCount > 0) {
+        finalRows = deduped;
+        parsedCount = finalRows.length;
+        sampleValues = makeSampleValues(acc.headers, finalRows);
+      }
+    }
+
     if (acc.normalizedKey === 'previousdaycalldetails') {
       const laid = buildPreviousCallDetailsLayout(acc.headers, finalRows);
       finalRows = laid.rows;
@@ -2904,7 +2994,23 @@ export async function exportCombinedSheetsXlsx(
 
   const writer = new FastXlsxWriter();
   const generalStyle = writer.registerStyle('General');
+  const textStyle = writer.registerStyle('@');
+  const intStyle = writer.registerStyle('#,##0');
+  const idIntStyle = writer.registerStyle('0');
+  const numberStyle = writer.registerStyle('#,##0.00');
   const pctStyle = writer.registerStyle('0.00%');
+  const dateStyle = writer.registerStyle('yyyy-mm-dd');
+  const dateTimeStyle = writer.registerStyle('yyyy-mm-dd hh:mm:ss');
+  const durationStyle = writer.registerStyle('[h]:mm:ss');
+
+  const datePartsToExcelSerial = (
+    year: number,
+    month: number,
+    day: number,
+    hour = 0,
+    minute = 0,
+    second = 0
+  ): number => Date.UTC(year, month - 1, day, hour, minute, second) / 86_400_000 + 25569;
 
   let totalExported = 0;
   let totalDuplicatesRemoved = 0;
@@ -2923,6 +3029,10 @@ export async function exportCombinedSheetsXlsx(
     const colCount = sheet.headers.length;
     const formats = sheet.columns.map((c) => getEffectiveColumnFormat(c, globalFormats));
     const isMsisdnCol = sheet.headers.map(isMsisdnHeader);
+    const isIdCol = sheet.headers.map((h) => {
+      const k = normalizeHeaderKey(h);
+      return k === 'agentid' || k === 'id' || k.endsWith('id');
+    });
     const colWidths = sheet.headers.map((h, idx) => {
       let maxLen = h.length;
       const sampleRows = Math.min(sheet.rows.length, 500);
@@ -2977,12 +3087,12 @@ export async function exportCombinedSheetsXlsx(
           continue;
         }
 
-        // MSISDN: keep clean digits without scientific notation or losing leading zeros (General style)
+        // MSISDN (sint): text '@' preserving leading zeros and preventing scientific notation
         if (isMsisdnCol[c]) {
           types[c] = 1;
           strVals[c] = normalizeMsisdnText(trimmed);
           numVals[c] = 0;
-          styles[c] = generalStyle;
+          styles[c] = textStyle;
           continue;
         }
 
@@ -2998,7 +3108,7 @@ export async function exportCombinedSheetsXlsx(
             types[c] = 1;
             strVals[c] = raw;
             numVals[c] = 0;
-            styles[c] = generalStyle;
+            styles[c] = textStyle;
           }
         } else if (fmt === 'int') {
           const n = parseNumericValue(trimmed);
@@ -3006,12 +3116,12 @@ export async function exportCombinedSheetsXlsx(
             types[c] = 2;
             strVals[c] = '';
             numVals[c] = Math.round(n);
-            styles[c] = generalStyle;
+            styles[c] = isIdCol[c] ? idIntStyle : intStyle;
           } else {
             types[c] = 1;
             strVals[c] = raw;
             numVals[c] = 0;
-            styles[c] = generalStyle;
+            styles[c] = textStyle;
           }
         } else if (fmt === 'number' || fmt === 'currency') {
           const n = parseNumericValue(trimmed);
@@ -3019,40 +3129,77 @@ export async function exportCombinedSheetsXlsx(
             types[c] = 2;
             strVals[c] = '';
             numVals[c] = n;
+            styles[c] = numberStyle;
+          } else {
+            types[c] = 1;
+            strVals[c] = raw;
+            numVals[c] = 0;
+            styles[c] = textStyle;
+          }
+        } else if (fmt === 'date') {
+          const parts = parseDatePartsSmart(trimmed, 'DMY');
+          if (parts) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = datePartsToExcelSerial(parts.year, parts.month, parts.day);
+            styles[c] = dateStyle;
+          } else {
+            types[c] = 1;
+            strVals[c] = extractDateOnly(trimmed, 'DMY') ?? raw;
+            numVals[c] = 0;
+            styles[c] = textStyle;
+          }
+        } else if (fmt === 'datetime64') {
+          const parts = parseDatePartsSmart(trimmed, 'DMY');
+          if (parts) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = datePartsToExcelSerial(
+              parts.year,
+              parts.month,
+              parts.day,
+              parts.hour,
+              parts.minute,
+              parts.second
+            );
+            styles[c] = dateTimeStyle;
+          } else {
+            types[c] = 1;
+            strVals[c] = formatDateTimeIso(trimmed) ?? raw;
+            numVals[c] = 0;
+            styles[c] = textStyle;
+          }
+        } else if (fmt === 'duration') {
+          const dur = formatDurationHms(trimmed);
+          if (dur) {
+            types[c] = 2;
+            strVals[c] = '';
+            numVals[c] = dur.seconds / 86_400;
+            styles[c] = durationStyle;
+          } else {
+            types[c] = 1;
+            strVals[c] = raw;
+            numVals[c] = 0;
+            styles[c] = textStyle;
+          }
+        } else if (fmt === 'boolean') {
+          const b = parseBooleanValue(trimmed);
+          if (b !== null) {
+            types[c] = 3;
+            strVals[c] = '';
+            numVals[c] = b ? 1 : 0;
             styles[c] = generalStyle;
           } else {
             types[c] = 1;
             strVals[c] = raw;
             numVals[c] = 0;
-            styles[c] = generalStyle;
+            styles[c] = textStyle;
           }
-        } else if (fmt === 'date') {
-          types[c] = 1;
-          strVals[c] = extractDateOnly(trimmed, 'DMY') ?? raw;
-          numVals[c] = 0;
-          styles[c] = generalStyle;
-        } else if (fmt === 'datetime64') {
-          types[c] = 1;
-          strVals[c] = formatDateTimeIso(trimmed) ?? raw;
-          numVals[c] = 0;
-          styles[c] = generalStyle;
-        } else if (fmt === 'duration') {
-          const dur = formatDurationHms(trimmed);
-          types[c] = 1;
-          strVals[c] = dur ? dur.formatted : raw;
-          numVals[c] = 0;
-          styles[c] = generalStyle;
-        } else if (fmt === 'boolean') {
-          const b = parseBooleanValue(trimmed);
-          types[c] = 1;
-          strVals[c] = b === null ? raw : b ? 'TRUE' : 'FALSE';
-          numVals[c] = 0;
-          styles[c] = generalStyle;
         } else {
           types[c] = 1;
           strVals[c] = raw;
           numVals[c] = 0;
-          styles[c] = generalStyle;
+          styles[c] = textStyle;
         }
       }
       writer.appendTypedRow(types, strVals, numVals, styles, colCount);

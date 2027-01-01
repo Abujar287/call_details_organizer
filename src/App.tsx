@@ -4953,7 +4953,7 @@ export default function App() {
             }`}
           >
             <CalendarRange className="h-4 w-4" />
-            <span>TS Call Details Combined</span>
+            <span>Telesales Daily Call Details Organizer</span>
           </button>
 
           <button
@@ -5024,12 +5024,76 @@ export default function App() {
           })()}
         </div>
 
-        <div className="flex items-center justify-end shrink-0">
+        <div className="flex items-center justify-end gap-2 shrink-0">
+          {/* Inline Exporting/Combine Progress Indicator beside Reset button */}
+          {(() => {
+            const isAllExp = Boolean(activeAllExportKey && allExportProgress);
+            const isCmExp = Boolean(isExportingCustomerMapping && customerMappingExportProgress);
+            const isComb = Boolean(isCombining && combineProgress);
+            const isSingleExp = Boolean(isExporting && exportProgress);
+            const hasActiveJob = isAllExp || isCmExp || isComb || isSingleExp;
+
+            if (!hasActiveJob && !exportToastState) return null;
+
+            const isDone = !hasActiveJob && Boolean(exportToastState?.done);
+            const pctVal = hasActiveJob
+              ? isComb
+                ? combineProgress!.percent ?? 0
+                : isCmExp
+                  ? customerMappingExportProgress!.percent ?? 0
+                  : isAllExp
+                    ? allExportProgress!.percent ?? 0
+                    : exportProgress!.percent ?? 0
+              : exportToastState!.percent;
+
+            const labelText = isDone
+              ? exportToastState!.phase || 'Done'
+              : isComb
+                ? `Combining ${formatProgressPct(pctVal)}`
+                : exportToastState && !hasActiveJob
+                  ? exportToastState.phase === 'Process Done'
+                    ? 'Process Done'
+                    : `${exportToastState.phase} ${formatProgressPct(pctVal)}`
+                  : `Exporting ${formatProgressPct(pctVal)}`;
+
+            return (
+              <div
+                role="status"
+                aria-live="polite"
+                className="min-w-[175px] max-w-[280px] shrink-0 rounded-lg border border-[#cbd5e1] bg-[#f8fafc] overflow-hidden shadow-xs"
+              >
+                <div className="flex items-center gap-2 px-3 py-1 text-xs font-semibold text-[#0f172a]">
+                  {isDone ? (
+                    <Check className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                  ) : (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
+                  )}
+                  <span className="truncate whitespace-nowrap tabular-nums">{labelText}</span>
+                  {isAllExp && (
+                    <button
+                      type="button"
+                      onClick={handleCancelAllExport}
+                      className="ml-auto text-[10px] font-semibold text-[#dc2626] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div className="w-full h-[3px] bg-[#e2e8f0]">
+                  <div
+                    className="h-full bg-[#15803d] transition-all duration-150 ease-out"
+                    style={{ width: `${Math.min(100, Math.max(isDone ? 100 : 2, pctVal))}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
+
           {activeTab === 'tsCallCombine' ? (
             <button
               type="button"
               onClick={() => setTsCombineResetSignal((s) => s + 1)}
-              title="Reset TS Call Details Combined tab"
+              title="Reset Telesales Daily Call Details Organizer tab"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -5079,68 +5143,6 @@ export default function App() {
           )}
         </div>
       </header>
-
-      {/* Compact Top-Right Export/Combine Progress Toast (non-blocking, no backdrop) */}
-      {(() => {
-        const isAllExp = Boolean(activeAllExportKey && allExportProgress);
-        const isCmExp = Boolean(isExportingCustomerMapping && customerMappingExportProgress);
-        const isComb = Boolean(isCombining && combineProgress);
-        const isSingleExp = Boolean(isExporting && exportProgress);
-        const hasActiveJob = isAllExp || isCmExp || isComb || isSingleExp;
-
-        if (!hasActiveJob && !exportToastState) return null;
-
-        const isDone = !hasActiveJob && Boolean(exportToastState?.done);
-        const pctVal = hasActiveJob
-          ? isComb
-            ? combineProgress!.percent ?? 0
-            : isCmExp
-              ? customerMappingExportProgress!.percent ?? 0
-              : isAllExp
-                ? allExportProgress!.percent ?? 0
-                : exportProgress!.percent ?? 0
-          : exportToastState!.percent;
-
-        const labelText = isDone
-          ? exportToastState!.phase || 'Done'
-          : isComb
-            ? `Combining ${formatProgressPct(pctVal)}`
-            : exportToastState && !hasActiveJob
-              ? `${exportToastState.phase === 'Process Done' ? 'Process Done' : `${exportToastState.phase} ${formatProgressPct(pctVal)}`}`
-              : `Exporting ${formatProgressPct(pctVal)}`;
-
-        return (
-          <div
-            role="status"
-            aria-live="polite"
-            className="fixed top-4 right-4 z-50 max-w-[240px] pointer-events-none rounded-lg border border-[#cbd5e1] bg-white/95 backdrop-blur-xs shadow-lg overflow-hidden"
-          >
-            <div className="flex items-center gap-2 px-3 py-1.5 text-xs font-semibold text-[#0f172a]">
-              {isDone ? (
-                <Check className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-              ) : (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d] shrink-0" />
-              )}
-              <span className="truncate whitespace-nowrap tabular-nums">{labelText}</span>
-              {isAllExp && (
-                <button
-                  type="button"
-                  onClick={handleCancelAllExport}
-                  className="pointer-events-auto ml-1 text-[10px] font-semibold text-[#dc2626] hover:underline cursor-pointer shrink-0"
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-            <div className="w-full h-[2px] bg-[#e2e8f0]">
-              <div
-                className="h-full bg-[#15803d] transition-all duration-150 ease-out"
-                style={{ width: `${Math.min(100, Math.max(isDone ? 100 : 2, pctVal))}%` }}
-              />
-            </div>
-          </div>
-        );
-      })()}
 
       {activeTab === 'tsCallCombine' ? (
         <Suspense
