@@ -2518,16 +2518,21 @@ export async function processAndCombineTsWorkbooks(
 
   for (let fi = 0; fi < eligibleFiles.length; fi++) {
     const { item, parsed: parsedFileDate } = eligibleFiles[fi];
-    const fileStartOverall = Math.round((fi / eligibleFiles.length) * 90);
-    const fileSpanOverall = Math.max(1, Math.round(90 / eligibleFiles.length));
-    const emitSubProgress = (subPct: number, approxRows = 0) => {
+    const fileStartOverall = (fi / eligibleFiles.length) * 90;
+    const fileSpanOverall = 90 / eligibleFiles.length;
+    const emitSubProgress = (subPctRaw: number, approxRows = 0) => {
+      const subPct = Math.min(99.99, Math.max(0, Math.round(subPctRaw * 100) / 100));
+      const overallPct = Math.min(
+        92,
+        Math.round((fileStartOverall + (subPct / 100) * fileSpanOverall) * 100) / 100
+      );
       onFileProgress?.(item.id, { percent: subPct, status: 'processing', rows: approxRows > 0 ? approxRows : undefined });
       onProgress?.({
         phase: `Reading ${item.fileName}…`,
         fileIndex: fi + 1,
         totalFiles: eligibleFiles.length,
         fileName: item.fileName,
-        percent: Math.min(92, fileStartOverall + Math.round((subPct / 100) * fileSpanOverall)),
+        percent: overallPct,
         rowsLoaded: totalTargetRowsLoaded + approxRows,
       });
     };
@@ -2571,7 +2576,7 @@ export async function processAndCombineTsWorkbooks(
           }
           if ((r & 4095) === 0 && performance.now() - lastYield >= 60) {
             lastYield = performance.now();
-            const subPct = 40 + Math.round((r / Math.max(1, allRows.length)) * 45);
+            const subPct = 40 + (r / Math.max(1, allRows.length)) * 45;
             emitSubProgress(subPct, grid.length);
             await new Promise((r) => setTimeout(r, 0));
           }
@@ -2680,7 +2685,7 @@ export async function processAndCombineTsWorkbooks(
             if ((r & 2047) === 0 && performance.now() - lastRowYield >= 60) {
               lastRowYield = performance.now();
               const sheetFrac = (si + (r - startR) / Math.max(1, rawDataRows)) / Math.max(1, totalSheets);
-              const subPct = Math.min(86, 28 + Math.round(sheetFrac * 58));
+              const subPct = Math.min(86, 28 + sheetFrac * 58);
               emitSubProgress(subPct, grid.length - 1);
               await new Promise((r) => setTimeout(r, 0));
             }
@@ -2707,7 +2712,7 @@ export async function processAndCombineTsWorkbooks(
             skippedEmptyRows: skippedEmpty,
             grid,
           });
-          const sheetPct = 28 + Math.round(((si + 1) / Math.max(1, totalSheets)) * 60);
+          const sheetPct = 28 + ((si + 1) / Math.max(1, totalSheets)) * 60;
           emitSubProgress(sheetPct, Math.max(0, grid.length - 1));
           await new Promise((r) => setTimeout(r, 0));
         }
@@ -2891,7 +2896,7 @@ export async function processAndCombineTsWorkbooks(
       fileIndex: fi + 1,
       totalFiles: eligibleFiles.length,
       fileName: item.fileName,
-      percent: Math.round(((fi + 1) / eligibleFiles.length) * 95),
+      percent: Math.round(((fi + 1) / eligibleFiles.length) * 95 * 100) / 100,
       rowsLoaded: totalTargetRowsLoaded,
     });
   }
@@ -3466,7 +3471,10 @@ export async function exportCombinedSheetCsv(
       }
     }
     if (totalToProcess > 0 && (i + 1) % YIELD_EVERY === 0) {
-      const pct = Math.min(95, Math.max(2, Math.round(((i + 1) / totalToProcess) * 95)));
+      const pct = Math.min(
+        95,
+        Math.max(2, Math.round(((i + 1) / totalToProcess) * 95 * 100) / 100)
+      );
       onProgress?.(pct, 'Exporting');
       await new Promise<void>((r) => setTimeout(r, 0));
     }
@@ -3567,7 +3575,10 @@ export async function exportCombinedSheetsXlsx(
     for (let i = 0; i < totalToProcess; i++) {
       processedRows++;
       if (grandTotalRows > 0 && processedRows % YIELD_EVERY === 0) {
-        const pct = Math.min(95, Math.max(2, Math.round((processedRows / grandTotalRows) * 95)));
+        const pct = Math.min(
+          95,
+          Math.max(2, Math.round((processedRows / grandTotalRows) * 95 * 100) / 100)
+        );
         onProgress?.(pct, 'Exporting');
         await new Promise<void>((r) => setTimeout(r, 0));
       }

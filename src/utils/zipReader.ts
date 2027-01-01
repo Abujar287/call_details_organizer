@@ -165,8 +165,8 @@ export async function extractCsvFilesFromZip(
         'text/csv;charset=utf-8;',
         (bytesDone) => {
           if (entry.uncompressedSize > 0) {
-            const pct = Math.min(99, Math.round((bytesDone / entry.uncompressedSize) * 100));
-            onProgress?.(`Extracting ${baseName} (${pct}%)…`);
+            const pct = Math.min(99.99, Math.round((bytesDone / entry.uncompressedSize) * 10000) / 100);
+            onProgress?.(`Extracting ${baseName} (${pct.toFixed(2)}%)…`);
           }
         }
       );

@@ -1527,8 +1527,8 @@ async function forEachSourceRow(
         const now = performance.now();
         if (now - lastEmit > 150) {
           const pct = totalExpectedRows > 0
-            ? Math.min(99, Math.round((rowIndex / totalExpectedRows) * 100))
-            : Math.min(99, Math.round((byteOffset / totalBytes) * 100));
+            ? Math.min(99.99, Math.round((rowIndex / totalExpectedRows) * 10000) / 100)
+            : Math.min(99.99, Math.round((byteOffset / totalBytes) * 10000) / 100);
           postProgress(progressLabel, rowIndex, pct);
           lastEmit = now;
         }
@@ -1566,8 +1566,8 @@ async function forEachSourceRow(
       const now = performance.now();
       if (emitProgress && now - lastEmit > 150) {
         const pct = totalExpectedRows > 0
-          ? Math.min(99, Math.round((rowIndex / totalExpectedRows) * 100))
-          : Math.min(99, Math.round((byteOffset / totalBytes) * 100));
+          ? Math.min(99.99, Math.round((rowIndex / totalExpectedRows) * 10000) / 100)
+          : Math.min(99.99, Math.round((byteOffset / totalBytes) * 10000) / 100);
         postProgress(progressLabel, rowIndex, pct);
         lastEmit = now;
       }
@@ -1595,7 +1595,11 @@ async function forEachSourceRow(
         if (shouldCancel?.()) return;
         const now = performance.now();
         if (emitProgress && now - lastEmit > 150) {
-          postProgress(progressLabel, r + 1, Math.min(99, Math.round(((r + 1) / Math.max(1, total)) * 100)));
+          postProgress(
+            progressLabel,
+            r + 1,
+            Math.min(99.99, Math.round(((r + 1) / Math.max(1, total)) * 10000) / 100)
+          );
           lastEmit = now;
         }
       }
@@ -2069,7 +2073,7 @@ async function inspectSingleFileWithProgress(
         delimiter,
         msisdnColIndex,
         (validCount, byteOffset) => {
-          const pct = Math.min(99, Math.round((byteOffset / Math.max(1, file.size)) * 100));
+          const pct = Math.min(99.99, Math.round((byteOffset / Math.max(1, file.size)) * 10000) / 100);
           self.postMessage({
             type: 'FILE_INSPECT_PROGRESS',
             id,
@@ -3172,7 +3176,7 @@ async function scanCombinedErrors(
         wrapupMap,
         maxDisplayErrors: remainingSlots,
         onProgress: (bytesDone, rowsInFile, errInFile) => {
-          const pct = Math.min(99, Math.round(((completedBytes + bytesDone) / totalBytes) * 100));
+          const pct = Math.min(99.99, Math.round(((completedBytes + bytesDone) / totalBytes) * 10000) / 100);
           self.postMessage({
             type: 'COMBINED_ERRORS_PROGRESS',
             phase: `Validating (${f + 1}/${files.length}): ${file.name}`,
@@ -3295,7 +3299,7 @@ async function fixCombinedErrors(
       wrapupMap,
       maxDisplayErrors: remainingSlots,
       onProgress: (bytesDone, rowsInFile, fixedInFile) => {
-        const pct = Math.min(99, Math.round(((completedBytes + bytesDone) / totalBytes) * 100));
+        const pct = Math.min(99.99, Math.round(((completedBytes + bytesDone) / totalBytes) * 10000) / 100);
         self.postMessage({
           type: 'COMBINED_FIX_PROGRESS',
           phase: `Fixing (${f + 1}/${files.length}): ${file.name}`,
@@ -3973,7 +3977,7 @@ async function combineMultipleFiles(
               const now = performance.now();
               if (now - lastEmit > 140) {
                 const bytesFrac = completedCombineBytes + file.size * ((i + 1) / Math.max(1, iterTotal));
-                const pct = 5 + Math.round((bytesFrac / totalCombineBytes) * 55);
+                const pct = 5 + Math.round((bytesFrac / totalCombineBytes) * 55 * 100) / 100;
                 const phaseMsg = `Reading & bucketing (${f + 1}/${files.length}): ${file.name}`;
                 if (rawZipConfig) {
                   self.postMessage({
@@ -3981,7 +3985,10 @@ async function combineMultipleFiles(
                     key: rawZipConfig.emitAllExportKey,
                     phase: phaseMsg,
                     rowsDone: totalInputValidRows,
-                    percent: Math.min(56, Math.max(8, Math.round(8 + ((pct - 5) / 55) * 48))),
+                    percent: Math.min(
+                      56,
+                      Math.max(8, Math.round((8 + ((pct - 5) / 55) * 48) * 100) / 100)
+                    ),
                   });
                 } else {
                   self.postMessage({
@@ -4689,7 +4696,7 @@ async function getCombinedUniqueWrapups(
         postProgress(
           `Scanning unique Wrap-ups (${f + 1}/${files.length}): ${file.name}`,
           totalRows + rowsInFile,
-          Math.min(99, Math.round(((completedBytes + bytesDone) / totalBytes) * 100))
+          Math.min(99.99, Math.round(((completedBytes + bytesDone) / totalBytes) * 10000) / 100)
         );
       },
     });
@@ -5873,7 +5880,8 @@ async function getCombinerPreviewPage(params: {
           byteOffset += scanEnd;
           const now = performance.now();
           if (now - lastEmit > 85) {
-            const pct = 8 + Math.round(((completedPlanBytes + byteOffset) / totalPlanBytes) * 56);
+            const pct =
+              Math.round((8 + ((completedPlanBytes + byteOffset) / totalPlanBytes) * 56) * 100) / 100;
             self.postMessage({
               type: 'COMBINER_PREVIEW_PROGRESS',
               phase: `Indexing & hashing (${f + 1}/${files.length}): ${meta.fileName}`,
@@ -5981,7 +5989,8 @@ async function getCombinerPreviewPage(params: {
 
       const now = performance.now();
       if (now - lastEmit > 140 || bi === sortedBucketKeys.length - 1) {
-        const pct = 65 + Math.round((processedScanned / Math.max(1, totalValidScanned)) * 31);
+        const pct =
+          Math.round((65 + (processedScanned / Math.max(1, totalValidScanned)) * 31) * 100) / 100;
         self.postMessage({
           type: 'COMBINER_PREVIEW_PROGRESS',
           phase: `Sorting ascending & deduplicating (${totalUniqueRows.toLocaleString()} unique, ${duplicatesRemoved.toLocaleString()} duplicates removed)…`,
@@ -10398,7 +10407,10 @@ async function buildCustomerMapping(
       buckets,
       rowHashes,
       onProgress: (bytesDone, rowsInFile, uniqueCount) => {
-        const pct = Math.min(94, 4 + Math.round(((completedBytes + bytesDone) / totalBytes) * 90));
+        const pct = Math.min(
+          94,
+          Math.round((4 + ((completedBytes + bytesDone) / totalBytes) * 90) * 100) / 100
+        );
         self.postMessage({
           type: 'CUSTOMER_MAPPING_PROGRESS',
           phase: `Mapping (${f + 1}/${files.length}): ${file.name}`,
@@ -11529,7 +11541,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
             self.postMessage({
               type: 'REFERENCE_FILE_PROGRESS',
               role,
-              percent: Math.min(98, 25 + Math.round(frac * 73)),
+              percent: Math.min(98, Math.round((25 + frac * 73) * 100) / 100),
               rowsLoaded: totalRows,
               totalRows: totalEstimatedRows,
               bytesRead: file.size,
@@ -11544,7 +11556,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       self.postMessage({
         type: 'REFERENCE_FILE_PROGRESS',
         role,
-        percent: Math.min(98, 25 + Math.round(frac * 73)),
+        percent: Math.min(98, Math.round((25 + frac * 73) * 100) / 100),
         rowsLoaded: totalRows,
         totalRows: totalEstimatedRows,
         bytesRead: file.size,
@@ -14580,7 +14592,7 @@ self.onmessage = async (e: MessageEvent) => {
               if (now - lastSent > 200 && requestId === activeSingleErrorScanId) {
                 const percent =
                   totalExpected > 0
-                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
+                    ? Math.min(99.99, Math.round((rowsScanned / totalExpected) * 10000) / 100)
                     : 50;
                 const payload: Record<string, unknown> = {
                   type: 'SINGLE_ERROR_SCAN_PROGRESS',
@@ -14676,7 +14688,7 @@ self.onmessage = async (e: MessageEvent) => {
               if (now - lastSent > 200) {
                 const percent =
                   totalExpected > 0
-                    ? Math.min(99, Math.round((rowsScanned / totalExpected) * 100))
+                    ? Math.min(99.99, Math.round((rowsScanned / totalExpected) * 10000) / 100)
                     : 50;
                 self.postMessage({
                   type: 'SINGLE_FIX_ALL_PROGRESS',

@@ -6,7 +6,8 @@ import {
   getCustomerStatusSortPriority,
   type LeadStatusMapping,
 } from '../utils/leadStatusMapping';
-import { formatDuration, formatProgressPct } from '../utils/formatters';
+import { formatProgressPct } from '../utils/formatters';
+import { ElapsedTimer } from './ElapsedTimer';
 
 export interface CombinedSummaryProgress {
   phase: string;
@@ -41,18 +42,6 @@ export interface CombinedSummaryPanelProps {
   categoryBreakdown?: Array<{ label: string; count: number }>;
   finalCallStatusBreakdown?: Array<{ label: string; count: number }>;
 }
-
-const SummaryElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!startedAt) return;
-    const id = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [startedAt]);
-  if (!startedAt) return null;
-  const elapsed = Math.max(0, now - startedAt);
-  return <span className="font-numeric tabular-nums text-[#64748b]">{formatDuration(elapsed)}</span>;
-};
 
 const MONTH_NAMES = [
   'January',
@@ -881,7 +870,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
       valueColor: hasScannedErrors && totalErrors > 0 ? 'text-[#dc2626]' : undefined,
     },
     {
-      label: 'Duplicate Rows',
+      label: hideConversionSummary ? 'Duplicate Row' : 'Duplicate Rows',
       value: duplicateRowsCount.toLocaleString(),
       valueColor: duplicateRowsCount > 0 ? 'text-[#0369a1]' : undefined,
     },
@@ -1022,7 +1011,7 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                 {customerMappingProgress.rowsProcessed.toLocaleString()} rows ·{' '}
                 {customerMappingProgress.uniqueCustomers.toLocaleString()} MSISDNs
               </span>
-              <SummaryElapsedTimer startedAt={customerMappingProgress.startedAt} />
+              <ElapsedTimer startedAt={customerMappingProgress.startedAt} />
               <span className="font-bold text-[#15803d]">
                 {formatProgressPct(customerMappingProgress.percent)}
               </span>
@@ -1071,165 +1060,176 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
             </div>
           ) : (
             <div className="w-full space-y-5">
-              {/* Left-aligned stacked top summary metrics + Telesales Lead Performance Summary */}
-              <div className="flex flex-wrap items-start justify-start gap-5">
-                <section className="w-fit max-w-full min-w-[260px] rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-                  <div className="px-3.5 py-2 bg-[#f1f5f9] border-b border-[#cbd5e1] text-[11px] font-bold uppercase tracking-wide text-[#334155]">
-                    Summary Overview
+              {hideConversionSummary ? (
+                <div className="w-full space-y-3">
+                  <div className="w-full grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    {row1.map((card) => renderRowCard(card, 'slate'))}
                   </div>
-                  <div className="divide-y divide-[#e2e8f0]">
-                    {[...row1, ...topKpiBar].map((card) => {
-                      const tone = card.tone ?? 'slate';
-                      const rowBg =
-                        tone === 'answerBlue'
-                          ? 'bg-[#eff6ff]'
-                          : tone === 'conversionPurple'
-                            ? 'bg-[#f5f3ff]'
-                            : tone === 'deepRed'
-                              ? 'bg-[#fef2f2]'
-                              : tone === 'forest'
-                                ? 'bg-[#ecfdf5]/70'
-                                : 'bg-white';
-                      const labelClass =
-                        tone === 'answerBlue'
-                          ? 'text-[#1e40af]'
-                          : tone === 'conversionPurple'
-                            ? 'text-[#5b21b6]'
-                            : tone === 'deepRed'
-                              ? 'text-[#991b1b]'
-                              : tone === 'forest'
-                                ? 'text-[#065f46]'
-                                : 'text-[#475569]';
-                      const valClass =
-                        card.valueColor ??
-                        (tone === 'answerBlue'
-                          ? 'text-[#1d4ed8]'
-                          : tone === 'conversionPurple'
-                            ? 'text-[#7c3aed]'
-                            : tone === 'deepRed'
-                              ? 'text-[#dc2626]'
-                              : tone === 'forest'
-                                ? 'text-[#064e3b]'
-                                : 'text-[#0f172a]');
-                      return (
-                        <div
-                          key={card.label}
-                          className={`flex items-center justify-between gap-6 px-3.5 py-1.5 ${rowBg}`}
-                        >
-                          <span className={`text-[11.5px] font-semibold whitespace-nowrap ${labelClass}`}>
-                            {card.label}
-                          </span>
-                          <span className={`font-numeric tabular-nums text-[12px] font-bold whitespace-nowrap ${valClass}`}>
-                            {card.value}
-                          </span>
-                        </div>
-                      );
-                    })}
+                  <div className="w-full grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+                    {topKpiBar.map((card) => renderRowCard(card, 'forest'))}
                   </div>
-                </section>
-
-                {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
-                {customerMappingStats && (
-                  <div className="inline-flex flex-col w-fit max-w-full space-y-1.5">
-                  <div className="flex items-center justify-end">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyPerformanceSummary()}
-                      title="Copy summary as PNG screenshot image"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#94a3b8] bg-white hover:bg-[#f1f5f9] px-2.5 py-1 text-[11px] font-semibold text-[#0f172a] cursor-pointer shadow-xs transition-colors"
-                    >
-                      {copiedSummary ? (
-                        <>
-                          <Check className="h-3 w-3 text-[#15803d]" />
-                          <span className="text-[#15803d]">Copied Image</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3 text-[#475569]" />
-                          <span>Copy Image</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <section className="w-fit max-w-full border border-[#475569] bg-white overflow-hidden shadow-xs">
-                    <div className="px-4 py-2 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white text-center border-b border-[#475569]">
-                      <h3 className="text-[13px] font-bold tracking-tight leading-[1.25] whitespace-nowrap">
-                        {perfTitleLine}
-                      </h3>
-                      <p className="text-[11px] font-medium text-[#cbd5e1] leading-[1.25] mt-0.5 whitespace-nowrap">
-                        {perfPeriodLine}
-                      </p>
-                    </div>
-                    <table className="w-full border-collapse text-[11.5px] leading-[1.25]">
-                      <thead>
-                        <tr>
-                          <th className="border-b border-r border-[#64748b] bg-[#1e3a5f] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
-                            Metric
-                          </th>
-                          <th className="min-w-[96px] border-b border-[#64748b] bg-[#15803d] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
-                            Value
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {perfSummaryRows.map((row, idx) => {
-                          const labelBg =
-                            row.highlight === 'answer'
-                              ? 'bg-[#dbeafe]'
-                              : row.highlight === 'conversion'
-                                ? 'bg-[#ede9fe]'
-                                : row.highlight === 'danger'
-                                  ? 'bg-[#fee2e2]'
-                                  : idx % 2 === 0
-                                    ? 'bg-[#f1f5f9]'
-                                    : 'bg-[#e2e8f0]';
-                          const valBg =
-                            row.highlight === 'answer'
-                              ? 'bg-[#bfdbfe]'
-                              : row.highlight === 'conversion'
-                                ? 'bg-[#ddd6fe]'
-                                : row.highlight === 'danger'
-                                  ? 'bg-[#fecaca]'
-                                  : idx % 2 === 0
-                                    ? 'bg-[#ecfdf5]'
-                                    : 'bg-[#dcfce7]';
-                          const labelColor =
-                            row.highlight === 'answer'
-                              ? 'text-[#1e3a8a] font-bold'
-                              : row.highlight === 'conversion'
-                                ? 'text-[#4c1d95] font-bold'
-                                : row.highlight === 'danger'
-                                  ? 'text-[#991b1b] font-bold'
-                                  : 'text-[#0f172a] font-semibold';
-                          const valColor =
-                            row.highlight === 'answer'
-                              ? 'text-[#1d4ed8] font-bold'
-                              : row.highlight === 'conversion'
-                                ? 'text-[#6d28d9] font-bold'
-                                : row.highlight === 'danger'
-                                  ? 'text-[#dc2626] font-bold'
-                                  : 'text-[#065f46] font-bold';
-                          return (
-                            <tr key={row.metric}>
-                              <td
-                                className={`border-b border-r border-[#94a3b8] px-3 py-1 text-left whitespace-nowrap ${labelBg} ${labelColor}`}
-                              >
-                                {row.metric}
-                              </td>
-                              <td
-                                className={`border-b border-[#94a3b8] px-3 py-1 text-center font-numeric tabular-nums whitespace-nowrap ${valBg} ${valColor}`}
-                              >
-                                {row.value}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </section>
                 </div>
-                )}
-              </div>
+              ) : (
+                /* Left-aligned stacked top summary metrics + Telesales Lead Performance Summary */
+                <div className="flex flex-wrap items-start justify-start gap-5">
+                  <section className="w-fit max-w-full min-w-[260px] rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+                    <div className="px-3.5 py-2 bg-[#f1f5f9] border-b border-[#cbd5e1] text-[11px] font-bold uppercase tracking-wide text-[#334155]">
+                      Summary Overview
+                    </div>
+                    <div className="divide-y divide-[#e2e8f0]">
+                      {[...row1, ...topKpiBar].map((card) => {
+                        const tone = card.tone ?? 'slate';
+                        const rowBg =
+                          tone === 'answerBlue'
+                            ? 'bg-[#eff6ff]'
+                            : tone === 'conversionPurple'
+                              ? 'bg-[#f5f3ff]'
+                              : tone === 'deepRed'
+                                ? 'bg-[#fef2f2]'
+                                : tone === 'forest'
+                                  ? 'bg-[#ecfdf5]/70'
+                                  : 'bg-white';
+                        const labelClass =
+                          tone === 'answerBlue'
+                            ? 'text-[#1e40af]'
+                            : tone === 'conversionPurple'
+                              ? 'text-[#5b21b6]'
+                              : tone === 'deepRed'
+                                ? 'text-[#991b1b]'
+                                : tone === 'forest'
+                                  ? 'text-[#065f46]'
+                                  : 'text-[#475569]';
+                        const valClass =
+                          card.valueColor ??
+                          (tone === 'answerBlue'
+                            ? 'text-[#1d4ed8]'
+                            : tone === 'conversionPurple'
+                              ? 'text-[#7c3aed]'
+                              : tone === 'deepRed'
+                                ? 'text-[#dc2626]'
+                                : tone === 'forest'
+                                  ? 'text-[#064e3b]'
+                                  : 'text-[#0f172a]');
+                        return (
+                          <div
+                            key={card.label}
+                            className={`flex items-center justify-between gap-6 px-3.5 py-1.5 ${rowBg}`}
+                          >
+                            <span className={`text-[11.5px] font-semibold whitespace-nowrap ${labelClass}`}>
+                              {card.label}
+                            </span>
+                            <span className={`font-numeric tabular-nums text-[12px] font-bold whitespace-nowrap ${valClass}`}>
+                              {card.value}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {/* Copyable / Screenshot-Ready Telesales Lead Performance Summary */}
+                  {customerMappingStats && (
+                    <div className="inline-flex flex-col w-fit max-w-full space-y-1.5">
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPerformanceSummary()}
+                        title="Copy summary as PNG screenshot image"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#94a3b8] bg-white hover:bg-[#f1f5f9] px-2.5 py-1 text-[11px] font-semibold text-[#0f172a] cursor-pointer shadow-xs transition-colors"
+                      >
+                        {copiedSummary ? (
+                          <>
+                            <Check className="h-3 w-3 text-[#15803d]" />
+                            <span className="text-[#15803d]">Copied Image</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3 text-[#475569]" />
+                            <span>Copy Image</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <section className="w-fit max-w-full border border-[#475569] bg-white overflow-hidden shadow-xs">
+                      <div className="px-4 py-2 bg-gradient-to-r from-[#0f172a] to-[#1e3a5f] text-white text-center border-b border-[#475569]">
+                        <h3 className="text-[13px] font-bold tracking-tight leading-[1.25] whitespace-nowrap">
+                          {perfTitleLine}
+                        </h3>
+                        <p className="text-[11px] font-medium text-[#cbd5e1] leading-[1.25] mt-0.5 whitespace-nowrap">
+                          {perfPeriodLine}
+                        </p>
+                      </div>
+                      <table className="w-full border-collapse text-[11.5px] leading-[1.25]">
+                        <thead>
+                          <tr>
+                            <th className="border-b border-r border-[#64748b] bg-[#1e3a5f] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
+                              Metric
+                            </th>
+                            <th className="min-w-[96px] border-b border-[#64748b] bg-[#15803d] text-white px-3 py-1.5 text-center text-[11px] font-bold uppercase tracking-wide whitespace-nowrap">
+                              Value
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {perfSummaryRows.map((row, idx) => {
+                            const labelBg =
+                              row.highlight === 'answer'
+                                ? 'bg-[#dbeafe]'
+                                : row.highlight === 'conversion'
+                                  ? 'bg-[#ede9fe]'
+                                  : row.highlight === 'danger'
+                                    ? 'bg-[#fee2e2]'
+                                    : idx % 2 === 0
+                                      ? 'bg-[#f1f5f9]'
+                                      : 'bg-[#e2e8f0]';
+                            const valBg =
+                              row.highlight === 'answer'
+                                ? 'bg-[#bfdbfe]'
+                                : row.highlight === 'conversion'
+                                  ? 'bg-[#ddd6fe]'
+                                  : row.highlight === 'danger'
+                                    ? 'bg-[#fecaca]'
+                                    : idx % 2 === 0
+                                      ? 'bg-[#ecfdf5]'
+                                      : 'bg-[#dcfce7]';
+                            const labelColor =
+                              row.highlight === 'answer'
+                                ? 'text-[#1e3a8a] font-bold'
+                                : row.highlight === 'conversion'
+                                  ? 'text-[#4c1d95] font-bold'
+                                  : row.highlight === 'danger'
+                                    ? 'text-[#991b1b] font-bold'
+                                    : 'text-[#0f172a] font-semibold';
+                            const valColor =
+                              row.highlight === 'answer'
+                                ? 'text-[#1d4ed8] font-bold'
+                                : row.highlight === 'conversion'
+                                  ? 'text-[#6d28d9] font-bold'
+                                  : row.highlight === 'danger'
+                                    ? 'text-[#dc2626] font-bold'
+                                    : 'text-[#065f46] font-bold';
+                            return (
+                              <tr key={row.metric}>
+                                <td
+                                  className={`border-b border-r border-[#94a3b8] px-3 py-1 text-left whitespace-nowrap ${labelBg} ${labelColor}`}
+                                >
+                                  {row.metric}
+                                </td>
+                                <td
+                                  className={`border-b border-[#94a3b8] px-3 py-1 text-center font-numeric tabular-nums whitespace-nowrap ${valBg} ${valColor}`}
+                                >
+                                  {row.value}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </section>
+                  </div>
+                  )}
+                </div>
+              )}
 
               {/* Period Summary Section (4 Period-Scoped Required Summaries) */}
               {(() => {

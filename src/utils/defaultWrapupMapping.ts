@@ -1,4 +1,5 @@
 import type { UniqueWrapupItem, WrapupMapping } from '../types/schema';
+import { readSavedWrapupMapping, saveWrapupMapping } from './wrapupStorage';
 
 /**
  * Standardized Wrap-up Description mapping loaded from user-provided wrapup_mapping CSV.
@@ -727,36 +728,10 @@ export function resolveConsolidatedDisposition(
   return def !== undefined ? def : clean;
 }
 
-const WRAPUP_MAP_STORAGE_KEY = 'telesales_wrapup_custom_map_v1';
+export { saveWrapupMapping };
 
 export function loadSavedWrapupMapping(): WrapupMapping {
-  try {
-    if (typeof localStorage === 'undefined') return { ...DEFAULT_WRAPUP_MAPPING };
-    const raw = localStorage.getItem(WRAPUP_MAP_STORAGE_KEY);
-    if (raw === null) return { ...DEFAULT_WRAPUP_MAPPING };
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ...DEFAULT_WRAPUP_MAPPING };
-    }
-    const out: WrapupMapping = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'string' && v !== k) {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return { ...DEFAULT_WRAPUP_MAPPING };
-  }
-}
-
-export function saveWrapupMapping(map: WrapupMapping): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(WRAPUP_MAP_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota errors
-  }
+  return readSavedWrapupMapping() ?? { ...DEFAULT_WRAPUP_MAPPING };
 }
 
 function toTitleCaseClean(input: string): string {

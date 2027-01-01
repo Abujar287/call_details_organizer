@@ -18,7 +18,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { formatBytes, getTodayYmd } from '../utils/formatters';
+import { formatBytes, formatProgressPct, getTodayYmd, roundProgressPct } from '../utils/formatters';
 import {
   buildCustomerSourceDataset,
   buildCustomerStatusLookup,
@@ -574,9 +574,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             if (rowsLoaded > 0) {
               setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: rowsLoaded }));
             }
-            const overallPct = Math.max(
-              1,
-              Math.min(98, Math.round((((p / 100) * wMain) / totalWeight) * 100))
+            const overallPct = roundProgressPct(
+              (((p / 100) * wMain) / totalWeight) * 100,
+              98,
+              1
             );
             setProcessProgress({
               phase: `Reading ${targetMainCohort!.fileName}…`,
@@ -623,9 +624,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             if (rowsLoaded > 0) {
               setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: rowsLoaded }));
             }
-            const overallPct = Math.max(
-              1,
-              Math.min(98, Math.round(((wMain + (p / 100) * wAllCity) / totalWeight) * 100))
+            const overallPct = roundProgressPct(
+              ((wMain + (p / 100) * wAllCity) / totalWeight) * 100,
+              98,
+              1
             );
             setProcessProgress({
               phase: `Reading ${targetAllCity!.fileName}…`,
@@ -659,7 +661,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         fileIndex: 2,
         totalFiles: totalSteps,
         fileName: '',
-        percent: Math.min(99, Math.round(((wMain + wAllCity) / totalWeight) * 100)),
+        percent: roundProgressPct(((wMain + wAllCity) / totalWeight) * 100, 99, 1),
         rowsLoaded: baseExtraRows,
       });
       await new Promise((r) => setTimeout(r, 0));
@@ -740,7 +742,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
       // Step 3..N: Process all matched Call Details workbooks with MSISDN cross-check
       const liveCallStates: Record<string, TsFileProcessStatus> = { ...initialMap };
-      let maxOverallPct = Math.round(((wMain + wAllCity) / totalWeight) * 100);
+      let maxOverallPct = roundProgressPct(((wMain + wAllCity) / totalWeight) * 100, 99, 1);
       const computeCallOverallPct = (progPercent: number): number => {
         let callsDoneWeight = 0;
         for (const f of inRangeFiles) {
@@ -748,10 +750,12 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           callsDoneWeight += (pct / 100) * (callWeightMap.get(f.id) ?? 100_000);
         }
         const mergeFrac = progPercent > 90 ? Math.min(1, (progPercent - 90) / 10) : 0;
-        const raw = Math.round(
-          ((wMain + wAllCity + callsDoneWeight + mergeFrac * wMerge) / totalWeight) * 100
+        const raw = roundProgressPct(
+          ((wMain + wAllCity + callsDoneWeight + mergeFrac * wMerge) / totalWeight) * 100,
+          100,
+          0
         );
-        maxOverallPct = Math.max(maxOverallPct, Math.min(100, raw));
+        maxOverallPct = Math.max(maxOverallPct, raw);
         return maxOverallPct;
       };
 
@@ -1297,7 +1301,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       ` (${processProgress.fileIndex}/${processProgress.totalFiles})`}
                   </span>
                   <span className="font-mono text-[11px] tabular-nums text-[#15803d] font-semibold">
-                    {processProgress.rowsLoaded.toLocaleString()} rows · {processProgress.percent}%
+                    {processProgress.rowsLoaded.toLocaleString()} rows · {formatProgressPct(processProgress.percent)}
                   </span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-[#e2e8f0] overflow-hidden">
@@ -1480,27 +1484,27 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             ) : st.status === 'done' ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
                                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                <span className="font-mono tabular-nums">100%</span>
+                                <span className="font-mono tabular-nums">{formatProgressPct(100)}</span>
                               </span>
                             ) : st.status === 'error' ? (
                               <span className="text-[11px] font-semibold text-[#dc2626]">
                                 Failed
                               </span>
                             ) : st.status === 'processing' ? (
-                              <div className="flex items-center gap-2 min-w-[128px]">
+                              <div className="flex items-center gap-2 min-w-[144px]">
                                 <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
                                   <div
                                     className="h-full bg-[#15803d] transition-all duration-150"
                                     style={{ width: `${Math.max(4, st.percent)}%` }}
                                   />
                                 </div>
-                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-8 text-right">
-                                  {st.percent}%
+                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-14 text-right shrink-0">
+                                  {formatProgressPct(st.percent)}
                                 </span>
                               </div>
                             ) : (
                               <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
-                                0%
+                                {formatProgressPct(0)}
                               </span>
                             )}
                           </td>
@@ -1659,27 +1663,27 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             ) : fp.status === 'done' ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
                                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                <span className="font-mono tabular-nums">100%</span>
+                                <span className="font-mono tabular-nums">{formatProgressPct(100)}</span>
                               </span>
                             ) : fp.status === 'error' ? (
                               <span className="text-[11px] font-semibold text-[#dc2626]">
                                 Failed
                               </span>
                             ) : fp.status === 'processing' ? (
-                              <div className="flex items-center gap-2 min-w-[128px]">
+                              <div className="flex items-center gap-2 min-w-[144px]">
                                 <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
                                   <div
                                     className="h-full bg-[#15803d] transition-all duration-150"
                                     style={{ width: `${Math.max(8, fp.percent)}%` }}
                                   />
                                 </div>
-                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-8 text-right">
-                                  {fp.percent}%
+                                <span className="font-mono tabular-nums text-[10.5px] font-semibold text-[#15803d] w-14 text-right shrink-0">
+                                  {formatProgressPct(fp.percent)}
                                 </span>
                               </div>
                             ) : (
                               <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
-                                0%
+                                {formatProgressPct(0)}
                               </span>
                             )}
                           </td>

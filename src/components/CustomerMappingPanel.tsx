@@ -25,10 +25,10 @@ import {
 } from '../types/schema';
 import type { LeadSourceFilterKey } from '../utils/customerMappingConstants';
 import {
-  formatDuration,
   formatProgressPct,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
+import { ElapsedTimer } from './ElapsedTimer';
 import { CustomerPeriodRangeBar } from './CustomerPeriodRangeBar';
 import {
   CustomerMappingLifetimeTalkCells,
@@ -89,21 +89,6 @@ export interface CustomerMappingPanelProps {
   }) => void;
   emptyDescription?: string;
 }
-
-const PanelElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!startedAt) return;
-    const id = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [startedAt]);
-  if (!startedAt) return null;
-  return (
-    <span className="font-numeric tabular-nums text-[#64748b]">
-      {formatDuration(Math.max(0, now - startedAt))}
-    </span>
-  );
-};
 
 export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   hasSourceFile,
@@ -443,7 +428,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                 {customerMappingProgress.rowsProcessed.toLocaleString()} rows ·{' '}
                 {customerMappingProgress.uniqueCustomers.toLocaleString()} MSISDNs
               </span>
-              <PanelElapsedTimer startedAt={customerMappingProgress.startedAt} />
+              <ElapsedTimer startedAt={customerMappingProgress.startedAt} />
               <span className="font-bold text-[#15803d]">
                 {formatProgressPct(customerMappingProgress.percent)}
               </span>

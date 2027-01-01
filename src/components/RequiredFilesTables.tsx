@@ -17,7 +17,7 @@ import {
   getFileExtensionLabel,
   type ExtraRequiredRole,
 } from '../utils/customerMappingConstants';
-import { formatBytes } from '../utils/formatters';
+import { formatBytes, formatProgressPct } from '../utils/formatters';
 
 export interface ExtraRequiredProgressLike {
   percent: number;
@@ -29,6 +29,7 @@ export interface ExtraRequiredFilesSectionProps {
   referenceLoading: Partial<Record<ExtraRequiredRole, boolean>>;
   referenceProgress?: Partial<Record<ExtraRequiredRole, ExtraRequiredProgressLike | null>>;
   referenceErrors: Partial<Record<ExtraRequiredRole, string | null>>;
+  pendingReferenceFiles?: Partial<Record<ExtraRequiredRole, StagedImportFile>>;
   extraFolderPaths?: Partial<Record<ExtraRequiredRole, string>>;
   title?: string;
   folderName?: string | null;
@@ -41,19 +42,25 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
   referenceLoading,
   referenceProgress,
   referenceErrors,
+  pendingReferenceFiles,
   extraFolderPaths,
-  title = 'Extra Required Files',
+  title = 'Required Data Folder',
   folderName,
   showAllSlots = false,
   headerRight,
 }) => {
   const loadedCount = EXTRA_REQUIRED_FILE_SLOTS.filter((slot) =>
-    Boolean(referenceFiles[slot.role])
+    Boolean(pendingReferenceFiles?.[slot.role] || referenceFiles[slot.role])
   ).length;
   const activeSlots = showAllSlots
     ? EXTRA_REQUIRED_FILE_SLOTS
     : EXTRA_REQUIRED_FILE_SLOTS.filter(({ role }) =>
-        Boolean(referenceFiles[role] || referenceLoading[role] || referenceErrors[role])
+        Boolean(
+          pendingReferenceFiles?.[role] ||
+            referenceFiles[role] ||
+            referenceLoading[role] ||
+            referenceErrors[role]
+        )
       );
 
   return (
@@ -97,6 +104,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
             <tbody className="divide-y divide-[#f1f5f9]">
               {activeSlots.map(({ role, title: slotTitle }) => {
                 const refMeta = referenceFiles[role];
+                const pendingMeta = pendingReferenceFiles?.[role];
                 const loading = Boolean(referenceLoading[role]);
                 const prog = referenceProgress?.[role];
                 const errMsg = referenceErrors[role];
@@ -116,7 +124,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                               </span>
                             </span>
                             <span className="font-mono text-[11px] font-semibold tabular-nums shrink-0">
-                              {pct}%
+                              {formatProgressPct(pct)}
                             </span>
                           </div>
                           <div className="w-full h-1.5 rounded-full bg-[#dcfce7] overflow-hidden">
@@ -131,6 +139,14 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                   );
                 }
 
+                const activeName = pendingMeta?.file.name ?? refMeta?.fileName;
+                const activeSize = pendingMeta ? pendingMeta.file.size : refMeta?.fileSize;
+                const activeFormat = pendingMeta
+                  ? pendingMeta.fileExt.toUpperCase()
+                  : refMeta
+                    ? getFileExtensionLabel(refMeta.fileName)
+                    : null;
+
                 return (
                   <tr key={role} className="hover:bg-[#f8fafc]">
                     {showAllSlots && (
@@ -140,20 +156,25 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                     )}
                     <td
                       className="px-4 py-3 font-medium text-[#0f172a]"
-                      title={extraFolderPaths?.[role] || refMeta?.fileName || slotTitle}
+                      title={
+                        pendingMeta?.relativePath ||
+                        extraFolderPaths?.[role] ||
+                        refMeta?.fileName ||
+                        slotTitle
+                      }
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <FileSpreadsheet
                           className={`h-4 w-4 shrink-0 ${
-                            refMeta ? 'text-[#15803d]' : 'text-[#94a3b8]'
+                            pendingMeta || refMeta ? 'text-[#15803d]' : 'text-[#94a3b8]'
                           }`}
                         />
                         <span
                           className={`truncate max-w-[420px] ${
-                            refMeta ? 'text-[#0f172a]' : 'text-[#94a3b8] font-normal'
+                            pendingMeta || refMeta ? 'text-[#0f172a]' : 'text-[#94a3b8] font-normal'
                           }`}
                         >
-                          {refMeta?.fileName || (showAllSlots ? 'Not detected' : slotTitle)}
+                          {activeName || (showAllSlots ? 'Not detected' : slotTitle)}
                         </span>
                       </div>
                       {errMsg && (
@@ -170,10 +191,15 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                             Error
                           </span>
+                        ) : pendingMeta ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0369a1]">
+                            <Clock className="h-3.5 w-3.5 shrink-0" />
+                            Matched (Pending Upload)
+                          </span>
                         ) : refMeta ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
                             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                            Matched
+                            Loaded
                           </span>
                         ) : (
                           <span className="text-[11px] font-medium text-[#94a3b8]">
@@ -183,13 +209,19 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                       </td>
                     )}
                     <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
-                      {refMeta ? formatBytes(refMeta.fileSize) : '—'}
+                      {activeSize !== undefined ? formatBytes(activeSize) : '—'}
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
-                      {refMeta ? getFileExtensionLabel(refMeta.fileName) : '—'}
+                      {activeFormat ?? '—'}
                     </td>
                     <td className="px-4 py-3 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
-                      {refMeta ? refMeta.totalRows.toLocaleString() : '—'}
+                      {pendingMeta ? (
+                        <span className="text-[11px] font-medium text-[#0369a1]">Pending</span>
+                      ) : refMeta ? (
+                        refMeta.totalRows.toLocaleString()
+                      ) : (
+                        '—'
+                      )}
                     </td>
                   </tr>
                 );

@@ -93,10 +93,11 @@ import {
   ExtraRequiredFilesSection,
   PendingSelectionSection,
 } from './RequiredFilesTables';
-import type { LeadStatusMapping } from '../utils/leadStatusMapping';
+import { ElapsedTimer } from './ElapsedTimer';
 import {
   EXTRA_REQUIRED_FILE_SLOTS,
   EXTRA_REQUIRED_ROLE_LABELS,
+  createReferenceRoleRecord,
   type ExtraRequiredRole,
   type LeadSourceFilterKey,
   type ReferenceFileRole,
@@ -109,6 +110,7 @@ import {
   formatBytes,
   formatDuration,
   formatProgressPct,
+  sanitizeExportSlug,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
 const CustomerPeriodRangeBar = lazy(() =>
@@ -612,45 +614,18 @@ function extractFileMonthYearLabel(
   return null;
 }
 
-function sanitizeExportBaseName(raw: string, fallback: string): string {
-  const cleaned = raw
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
-    .replace(/\s+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return cleaned || fallback;
-}
-
 function buildDateRangeExportBaseName(files: CombinerFileItem[], fallback: string): string {
   if (files.length === 0) return fallback;
   const firstLabel = extractFileMonthYearLabel(files[0], 'min');
   const lastLabel = extractFileMonthYearLabel(files[files.length - 1], 'max');
   if (firstLabel && lastLabel) {
     const combined = firstLabel === lastLabel ? firstLabel : `${firstLabel}_to_${lastLabel}`;
-    return sanitizeExportBaseName(combined, fallback);
+    return sanitizeExportSlug(combined, fallback);
   }
   const single = firstLabel || lastLabel;
-  if (single) return sanitizeExportBaseName(single, fallback);
+  if (single) return sanitizeExportSlug(single, fallback);
   return fallback;
 }
-
-const LiveElapsedTimer: React.FC<{ startedAt?: number }> = ({ startedAt }) => {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!startedAt) return;
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [startedAt]);
-
-  if (!startedAt) return null;
-  return (
-    <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[#334155]">
-      <Clock className="h-3 w-3 shrink-0 text-[#64748b]" />
-      {formatDuration(now - startedAt)}
-    </span>
-  );
-};
 
 export const CombinerView: React.FC<CombinerViewProps> = ({
   files,
@@ -893,24 +868,16 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const effectiveRefsObj = useMemo<ReferenceFilesMetaMap>(
     () =>
       referenceFiles ?? {
+        ...createReferenceRoleRecord(null),
         ordered: orderedCustomerRef,
-        mainCohort: null,
-        allCityCold: null,
-        metabaseDnd: null,
-        kamTagged: null,
-        manualExclude: null,
       },
     [referenceFiles, orderedCustomerRef]
   );
   const effectiveRefLoadingObj = useMemo<Record<ReferenceFileRole, boolean>>(
     () =>
       referenceLoading ?? {
+        ...createReferenceRoleRecord(false),
         ordered: Boolean(isLoadingOrderedCustomer),
-        mainCohort: false,
-        allCityCold: false,
-        metabaseDnd: false,
-        kamTagged: false,
-        manualExclude: false,
       },
     [referenceLoading, isLoadingOrderedCustomer]
   );
@@ -1529,7 +1496,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   const handleFormatChange = (next: ExportFormat) => {
     setFormat(next);
     const rawBase = fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim();
-    const base = sanitizeExportBaseName(
+    const base = sanitizeExportSlug(
       rawBase || dynamicExportBase,
       dynamicExportBase || 'combined_organized'
     );
@@ -1831,12 +1798,24 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     manualExclude: null,
   };
 
+  const pendingReferenceFiles = useMemo(() => {
+    const map: Partial<Record<ExtraRequiredRole, StagedImportFile>> = {};
+    for (const item of stagedFiles) {
+      if (item.role !== 'main') {
+        map[item.role] = item;
+      }
+    }
+    return map;
+  }, [stagedFiles]);
+
   const renderExtraFileCards = () => (
     <ExtraRequiredFilesSection
+      title="Required Data Folder"
       referenceFiles={effectiveRefs}
       referenceLoading={effectiveRefLoading}
       referenceProgress={referenceProgress}
       referenceErrors={effectiveRefErrors}
+      pendingReferenceFiles={pendingReferenceFiles}
       extraFolderPaths={extraFolderPaths}
       headerRight={
         extraFolderName ? (
@@ -2055,7 +2034,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       <div className={`flex-1 w-full min-h-0 ${subTab === 'files' ? 'overflow-auto' : 'overflow-hidden'}`}>
         {subTab === 'files' ? (
           <div className="w-full px-6 py-4 space-y-4">
-            {/* Single Horizontal Action Bar — Left: Extra Required Files + Select Files | Right: Upload Files + Combine All Data + Cancel */}
+            {/* Single Horizontal Action Bar — Left: Required Data Folder + Select File | Right: Upload + Combine All Data + Cancel */}
             {(() => {
               const hasAnyRefLoaded =
                 Boolean(effectiveRefs.mainCohort) ||
@@ -2082,8 +2061,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       }}
                       title={
                         isExtraLocked
-                          ? 'Extra Required Files already selected/loaded for this session'
-                          : 'Select Extra Required Files (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
+                          ? 'Required Data Folder already selected/loaded for this session'
+                          : 'Select Required Data Folder (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
                       }
                       className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                         isExtraLocked
@@ -2092,7 +2071,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       }`}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
-                      <span>Extra Required Files</span>
+                      <span>Required Data Folder</span>
                     </button>
 
                     <button
@@ -2102,7 +2081,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                      <span>Select Files</span>
+                      <span>Select File</span>
                     </button>
                   </div>
 
@@ -2135,8 +2114,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       <Upload className="h-3.5 w-3.5" />
                       <span>
                         {stagedFiles.length > 0
-                          ? `Upload Files (${stagedFiles.length})`
-                          : 'Upload Files'}
+                          ? `Upload (${stagedFiles.length})`
+                          : 'Upload'}
                       </span>
                     </button>
 
@@ -2221,7 +2200,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     {combineAllProgress.rowsProcessed !== undefined && combineAllProgress.rowsProcessed > 0 && (
                       <span>{combineAllProgress.rowsProcessed.toLocaleString()} rows</span>
                     )}
-                    <LiveElapsedTimer startedAt={combineAllProgress.startedAt} />
+                    <ElapsedTimer
+                      showIcon
+                      startedAt={combineAllProgress.startedAt}
+                      className="font-mono tabular-nums text-[#334155]"
+                    />
                     <span className="font-bold text-[#15803d]">
                       {formatProgressPct(combineAllProgress.percent)}
                     </span>
@@ -2314,7 +2297,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       onClick={() => inputRef.current?.click()}
                       className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                     >
-                      Select Files
+                      Select File
                     </button>
                     , then click <strong className="text-[#0f172a]">Upload</strong>.
                   </span>
@@ -2335,7 +2318,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   </div>
                   <div className="flex items-center gap-4 font-mono tabular-nums text-[#475569]">
                     <span>{inspectBatchProgress.rowsLoaded.toLocaleString()} rows</span>
-                    <LiveElapsedTimer startedAt={inspectBatchProgress.startedAt} />
+                    <ElapsedTimer
+                      showIcon
+                      startedAt={inspectBatchProgress.startedAt}
+                      className="font-mono tabular-nums text-[#334155]"
+                    />
                     <span className="font-bold text-[#15803d]">
                       {formatProgressPct(inspectBatchProgress.percent)}
                     </span>
@@ -2645,8 +2632,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                     style={{ width: `${item.progress}%` }}
                                   />
                                 </div>
-                                <span className="w-9 text-right font-mono text-[11px] font-semibold tabular-nums text-[#334155]">
-                                  {item.progress}%
+                                <span className="w-14 text-right font-mono text-[11px] font-semibold tabular-nums text-[#334155]">
+                                  {formatProgressPct(item.progress)}
                                 </span>
                               </div>
                             </td>
@@ -2748,7 +2735,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         </optgroup>
                       )}
                       {hasAnyExtraPreviewFile && (
-                        <optgroup label="Extra Required Files">
+                        <optgroup label="Required Data Folder">
                           {EXTRA_REQUIRED_FILE_SLOTS.map(({ role, title }) => {
                             const refMeta = effectiveRefs[role];
                             if (!refMeta) return null;
@@ -3781,7 +3768,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       {customerMappingProgress.rowsProcessed.toLocaleString()} rows ·{' '}
                       {customerMappingProgress.uniqueCustomers.toLocaleString()} MSISDNs
                     </span>
-                    <LiveElapsedTimer startedAt={customerMappingProgress.startedAt} />
+                    <ElapsedTimer
+                      showIcon
+                      startedAt={customerMappingProgress.startedAt}
+                      className="font-mono tabular-nums text-[#334155]"
+                    />
                     <span className="font-bold text-[#15803d]">
                       {formatProgressPct(customerMappingProgress.percent)}
                     </span>
@@ -4243,7 +4234,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       {errorScanProgress.rowsScanned.toLocaleString()} rows ·{' '}
                       {errorScanProgress.errorsFound.toLocaleString()} {isFixingErrors ? 'fixed' : 'errors'}
                     </span>
-                    <LiveElapsedTimer startedAt={errorScanProgress.startedAt} />
+                    <ElapsedTimer
+                      showIcon
+                      startedAt={errorScanProgress.startedAt}
+                      className="font-mono tabular-nums text-[#334155]"
+                    />
                     <span className={`font-bold ${isFixingErrors ? 'text-[#15803d]' : 'text-[#b45309]'}`}>
                       {formatProgressPct(errorScanProgress.percent)}
                     </span>
@@ -4788,7 +4783,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 title={totalErrors > 0 ? `Fix ${totalErrors.toLocaleString()} errors before exporting` : undefined}
                 onClick={() => {
                   const rawBase = fileName.replace(/\.(xlsx|xls|csv)$/i, '').trim();
-                  const safeBase = sanitizeExportBaseName(
+                  const safeBase = sanitizeExportSlug(
                     rawBase || dynamicExportBase,
                     dynamicExportBase || 'combined_organized'
                   );

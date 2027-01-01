@@ -65,6 +65,24 @@ export function normalizeWhitespace(raw: string | null | undefined): string {
     .trim();
 }
 
+export function isNullLikeValue(raw: string | number | null | undefined): boolean {
+  if (raw === null || raw === undefined) return true;
+  if (typeof raw === 'number') return !Number.isFinite(raw);
+  const s = raw.trim().toLowerCase();
+  return (
+    s === '' ||
+    s === '-' ||
+    s === '--' ||
+    s === 'null' ||
+    s === 'none' ||
+    s === 'nan' ||
+    s === 'n/a' ||
+    s === 'na' ||
+    s === 'nat' ||
+    s === 'undefined'
+  );
+}
+
 /** Returns true if a normalized header key represents the Wrap-Up / Disposition column. */
 export function isWrapupOrDispositionKey(key: string): boolean {
   return (
@@ -240,6 +258,15 @@ export function sanitizeExportBaseName(rawName: string): string {
     .replace(/^[.\s]+|[.\s]+$/g, '')
     .trim();
   return sanitized || 'data';
+}
+
+export function sanitizeExportSlug(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || fallback;
 }
 
 export function getUniqueExportName(fileName: string, format: 'csv' | 'xlsx'): string {
@@ -486,9 +513,16 @@ export function buildCustomRangeConfig(
   };
 }
 
+export function roundProgressPct(value: number, max = 99.99, min = 0): number {
+  if (!Number.isFinite(value)) return min;
+  const rounded = Math.round(value * 100) / 100;
+  return Math.min(max, Math.max(min, rounded));
+}
+
 export function formatProgressPct(value?: number | null): string {
   const num = typeof value === 'number' && Number.isFinite(value) ? value : 0;
   const clamped = Math.min(100, Math.max(0, num));
   return `${clamped.toFixed(2)}%`;
 }
+
 

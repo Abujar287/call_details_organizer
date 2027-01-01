@@ -1,4 +1,5 @@
 import type { ReferenceFileRole } from './customerMappingConstants';
+import { isNullLikeValue } from './formatters';
 
 export type LeadStatusGroup = 'Acquisition' | 'Old Customer';
 
@@ -9,24 +10,7 @@ export {
   type LeadSourceFilterKey,
   type ReferenceFileRole,
 } from './customerMappingConstants';
-
-export function isNullLikeValue(raw: string | number | null | undefined): boolean {
-  if (raw === null || raw === undefined) return true;
-  if (typeof raw === 'number') return !Number.isFinite(raw);
-  const s = raw.trim().toLowerCase();
-  return (
-    s === '' ||
-    s === 'null' ||
-    s === 'nan' ||
-    s === 'none' ||
-    s === 'n/a' ||
-    s === 'na' ||
-    s === 'nat' ||
-    s === 'undefined' ||
-    s === '-' ||
-    s === '--'
-  );
-}
+export { isNullLikeValue };
 
 export type BaseAnswerRatioTier =
   | 'Ultra Active'

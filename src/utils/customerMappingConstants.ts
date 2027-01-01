@@ -42,3 +42,34 @@ export const LEAD_SOURCE_FILTER_OPTIONS = [
 ] as const;
 
 export type LeadSourceFilterKey = (typeof LEAD_SOURCE_FILTER_OPTIONS)[number]['key'];
+
+export const ALL_REFERENCE_ROLES: readonly ReferenceFileRole[] = [
+  'ordered',
+  'mainCohort',
+  'allCityCold',
+  'metabaseDnd',
+  'kamTagged',
+  'manualExclude',
+] as const;
+
+export function createReferenceRoleRecord<T>(fillValue: T): Record<ReferenceFileRole, T> {
+  return {
+    ordered: fillValue,
+    mainCohort: fillValue,
+    allCityCold: fillValue,
+    metabaseDnd: fillValue,
+    kamTagged: fillValue,
+    manualExclude: fillValue,
+  };
+}
+
+export function hasAnyReferenceFileLoaded<T>(
+  map: Partial<Record<ReferenceFileRole, T | null | undefined>>,
+  roles: readonly ReferenceFileRole[] = ALL_REFERENCE_ROLES
+): boolean {
+  for (const role of roles) {
+    if (map[role]) return true;
+  }
+  return false;
+}
+

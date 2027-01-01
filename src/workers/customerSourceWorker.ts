@@ -131,7 +131,7 @@ async function parseCsvInWorker(
     const values: string[] = [];
     let lastEmit = 0;
     let chunkCount = 0;
-    const CHUNK_SIZE = 512 * 1024;
+    const CHUNK_SIZE = 256 * 1024;
     const totalSize = Math.max(1, file.size);
 
     const processDataRow = (srcRow: string[]) => {
@@ -222,7 +222,10 @@ async function parseCsvInWorker(
         if (now - lastEmit >= 60) {
           lastEmit = now;
           const approxBytes = Math.min(totalSize, chunkCount * CHUNK_SIZE);
-          const pct = Math.min(96, Math.max(8, Math.round((approxBytes / totalSize) * 94)));
+          const pct = Math.min(
+            96,
+            Math.max(8, Math.round((approxBytes / totalSize) * 94 * 100) / 100)
+          );
           postProgress(pct, msisdns.length);
         }
       },
@@ -314,7 +317,7 @@ async function parseExcelInWorker(
   const [XLSXMod, buf] = await Promise.all([
     import('xlsx'),
     readFileBufferWithProgress(file, (frac) => {
-      postProgress(5 + Math.round(frac * 20), 0);
+      postProgress(Math.round((5 + frac * 20) * 100) / 100, 0);
     }),
   ]);
   const XLSX = (XLSXMod as unknown as { default?: typeof XLSXMod }).default ?? XLSXMod;
@@ -415,7 +418,10 @@ async function parseExcelInWorker(
         const now = performance.now();
         if (now - lastEmit >= 60) {
           lastEmit = now;
-          const pct = Math.min(98, 50 + Math.round(((r - absHeaderRow) / totalRows) * 48));
+          const pct = Math.min(
+            98,
+            Math.round((50 + ((r - absHeaderRow) / totalRows) * 48) * 100) / 100
+          );
           postProgress(pct, msisdns.length);
         }
       }

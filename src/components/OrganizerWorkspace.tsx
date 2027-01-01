@@ -32,7 +32,12 @@ import type {
   WrapupMapping,
 } from '../types/schema';
 import type { LeadStatusMapping } from '../utils/leadStatusMapping';
-import { formatBytes, type CustomerMappingPeriodMode } from '../utils/formatters';
+import {
+  formatBytes,
+  formatProgressPct,
+  type CustomerMappingPeriodMode,
+} from '../utils/formatters';
+import type { ExtraRequiredRole } from '../utils/customerMappingConstants';
 import { PreviewTable, type PreviewRowItem } from './PreviewTable';
 
 const SchemaPanel = lazy(() =>
@@ -357,6 +362,21 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
     return 'webkitdirectory' in probe;
   }, []);
 
+  const stagedMainFiles = useMemo(
+    () => stagedFiles.filter((f) => f.role === 'main'),
+    [stagedFiles]
+  );
+
+  const pendingReferenceFiles = useMemo(() => {
+    const map: Partial<Record<ExtraRequiredRole, StagedImportFile>> = {};
+    for (const item of stagedFiles) {
+      if (item.role !== 'main') {
+        map[item.role] = item;
+      }
+    }
+    return map;
+  }, [stagedFiles]);
+
   const hasSingleErrors = hasScannedSingleErrors && singleErrorRowCount > 0;
 
   const handleOpenSubTab = (tab: OrganizerSubTab) => {
@@ -462,7 +482,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               <AlertTriangle className="h-3 w-3 shrink-0" />
             )}
             {isScanningSingleErrors
-              ? `${singleErrorRowCount.toLocaleString()} error rows (${singleErrorScanPct}%)`
+              ? `${singleErrorRowCount.toLocaleString()} error rows (${formatProgressPct(singleErrorScanPct)})`
               : hasScannedSingleErrors
                 ? `${singleErrorRowCount.toLocaleString()} error row${singleErrorRowCount === 1 ? '' : 's'}`
                 : meta.isCountingRows
@@ -661,7 +681,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           if (e.target.files && e.target.files.length > 0) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            onSelectReferenceFolder(snapshot);
+            if (onStageFiles) {
+              onStageFiles(snapshot, { referenceOnly: true });
+            } else {
+              onSelectReferenceFolder(snapshot);
+            }
           } else {
             e.target.value = '';
           }
@@ -677,7 +701,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           if (e.target.files && e.target.files.length > 0) {
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
-            onSelectReferenceFolder(snapshot);
+            if (onStageFiles) {
+              onStageFiles(snapshot, { referenceOnly: true });
+            } else {
+              onSelectReferenceFolder(snapshot);
+            }
           } else {
             e.target.value = '';
           }
@@ -752,18 +780,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         }`}
       >
         {activeSubTab === 'filesFolders' ? (
-          /* FILES & FOLDERS TAB — Top 3 actions & Extra Required Files status */
+          /* FILES & FOLDERS TAB — Top actions: Required Data Folder + Choose File (left) | Upload (far right) */
           <div className="w-full px-6 py-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => replaceFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                  Choose file
-                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -777,6 +797,28 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span>Required Data Folder</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => replaceFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
+                  <span>Choose File</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 ml-auto shrink-0">
+                {stagedFiles.length > 0 && onClearStagedFiles && (
+                  <button
+                    type="button"
+                    onClick={() => onClearStagedFiles()}
+                    title="Clear pending selected files"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Clear</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={stagedFiles.length === 0 || isExportingCustomerMapping}
@@ -793,29 +835,10 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                     {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
                   </span>
                 </button>
-                {stagedFiles.length > 0 && onClearStagedFiles && (
-                  <button
-                    type="button"
-                    onClick={() => onClearStagedFiles()}
-                    title="Clear pending selected files"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                    <span>Clear</span>
-                  </button>
-                )}
               </div>
-              <button
-                type="button"
-                onClick={onReset}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] cursor-pointer whitespace-nowrap ml-auto shrink-0"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Reset
-              </button>
             </div>
 
-            <PendingSelectionSection stagedFiles={stagedFiles} />
+            <PendingSelectionSection stagedFiles={stagedMainFiles} />
 
             {extraFolderStatus && (
               <div
@@ -849,6 +872,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               referenceLoading={referenceLoading}
               referenceProgress={referenceProgress}
               referenceErrors={referenceErrors}
+              pendingReferenceFiles={pendingReferenceFiles}
               extraFolderPaths={extraFolderPaths}
               headerRight={
                 <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">

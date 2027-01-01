@@ -16,6 +16,7 @@ import {
   formatBytes,
   formatDuration,
   getUniqueExportName,
+  isNullLikeValue,
   isWrapupOrDispositionKey,
   normalizeHeaderKey,
   normalizeWhitespace,
@@ -42,6 +43,7 @@ export {
   formatDuration,
   getUniqueExportName,
   isBlank,
+  isNullLikeValue,
   isWrapupOrDispositionKey,
   normalizeHeaderKey,
   parseDatePartsSmart,
@@ -794,20 +796,6 @@ function isZeroDurationValue(raw: string | undefined | null): boolean {
   const trimmed = raw!.trim();
   const secs = parseDurationSeconds(trimmed, true);
   return secs !== null && secs === 0;
-}
-
-export function isNullLikeValue(raw: string | undefined | null): boolean {
-  if (raw === undefined || raw === null) return true;
-  const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === '-') return true;
-  const lower = trimmed.toLowerCase();
-  return (
-    lower === 'null' ||
-    lower === 'none' ||
-    lower === 'nan' ||
-    lower === 'n/a' ||
-    lower === 'na'
-  );
 }
 
 export function isNullLikeWrapup(raw: string | undefined | null): boolean {
