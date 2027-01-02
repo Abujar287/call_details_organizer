@@ -538,13 +538,16 @@ export function stripMonthNamesFromStatusLabel(raw: string): string {
 export function normalizeAqnNewRegLabel(raw: string): string {
   if (!raw) return '';
   const stripped = stripMonthNamesFromStatusLabel(raw);
-  const low = stripped.toLowerCase().replace(/[^a-z0-9\s+]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalized = normalizeWhitespace(stripped);
+  const low = normalized.toLowerCase().replace(/\s+/g, ' ').trim();
 
-  const is80Aqn = /80\s*\+?\s*s?\s*aqn/.test(low);
-  const is45Aqn = /45\s*\+?\s*s?\s*aqn/.test(low);
-  const isNewReg = /new\s*reg/.test(low);
-
-  if (is80Aqn || is45Aqn || isNewReg) {
+  if (
+    low.includes('80+ s aqn 45+ s aqn new reg') ||
+    low.includes('80+ s aqn') ||
+    low.includes('45+ s aqn') ||
+    low === 'new reg' ||
+    (low.includes('80+') && low.includes('aqn') && low.includes('45+') && low.includes('new reg'))
+  ) {
     return '80+ S AQN New Reg';
   }
   return stripped;
