@@ -42,14 +42,13 @@ import {
   deriveCustomerCategorySuffix,
   getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
-  isExplicitCreateZeroStatus,
   isInternalCreateZeroStatus,
-  isKnownValidCustomerStatus,
+  isOldCustomerStatus,
   isZeroServeColdCohort,
   normalizeCustomerStatusCompareKey,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
-  resolvePreservedOrMappedCustomerStatus,
+  resolveSharedFinalCustomerStatus,
   type LeadStatusMapping,
   type ReferenceFileRole,
 } from '../utils/leadStatusMapping';
@@ -6718,16 +6717,17 @@ function getReferenceLookupSig(): string {
 
 function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
   inRef: boolean;
+  source: 'allCityCold' | 'mainCohort' | 'none';
   status: string;
 } {
   const accRef = referenceLookups.allCityCold;
   const mcRef = referenceLookups.mainCohort;
-  if (!accRef && !mcRef) return { inRef: false, status: '' };
+  if (!accRef && !mcRef) return { inRef: false, source: 'none', status: '' };
 
   const norm = normalizeJoinMsisdn(rawMsisdn);
   const keys = { num: norm.numKey, str: norm.strKey, tail: norm.tail10NumKey };
   if (keys.num === null && keys.str === null) {
-    return { inRef: false, status: 'created = 0' };
+    return { inRef: false, source: 'none', status: 'created = 0' };
   }
 
   // Priority 1: All City Cold (Lead Source). If MSISDN exists in All City Cold, strictly drop Main Cohort.
@@ -6745,6 +6745,7 @@ function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
     const cleanCold = coldLeadSource.trim();
     return {
       inRef: true,
+      source: 'allCityCold',
       status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0',
     };
   }
@@ -6765,15 +6766,15 @@ function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
     const cleanMcStatus = mcStatusDetails.trim();
     const cleanMcLead = mcLeadSource.trim();
     if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
-      return { inRef: true, status: cleanMcStatus };
+      return { inRef: true, source: 'mainCohort', status: cleanMcStatus };
     }
     if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
-      return { inRef: true, status: cleanMcLead };
+      return { inRef: true, source: 'mainCohort', status: cleanMcLead };
     }
-    return { inRef: true, status: 'created = 0' };
+    return { inRef: true, source: 'mainCohort', status: 'created = 0' };
   }
 
-  return { inRef: false, status: 'created = 0' };
+  return { inRef: false, source: 'none', status: 'created = 0' };
 }
 
 function applyCustomerMappingToRowArrays(
@@ -6786,21 +6787,6 @@ function applyCustomerMappingToRowArrays(
     referenceLookups.allCityCold !== null || referenceLookups.mainCohort !== null;
 
   if (cols.leadStatusIdxs.length === 0) {
-    // Only Final classification columns exist: preserve explicit "Created=0" if present
-    let hasExplicitCreateZeroInFinal = false;
-    let firstFinalVal = '';
-    for (let i = 0; i < cols.finalIdxs.length; i++) {
-      const v = (row[cols.finalIdxs[i]] ?? '').trim();
-      if (!v) continue;
-      if (!firstFinalVal) firstFinalVal = v;
-      if (isExplicitCreateZeroStatus(v)) {
-        hasExplicitCreateZeroInFinal = true;
-        break;
-      }
-    }
-    if (hasExplicitCreateZeroInFinal) {
-      return;
-    }
     if (hasMappingRef && cols.msisdnIdx >= 0) {
       const resolved = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
       const classified = computeFinalCustomerStatusCategory(resolved.status);
@@ -6817,16 +6803,32 @@ function applyCustomerMappingToRowArrays(
   }
 
   const canLookup = hasMappingRef && cols.msisdnIdx >= 0;
-  const outcome = resolvePreservedOrMappedCustomerStatus({
+  let cachedLookup: ReturnType<typeof resolvePriorityLeadStatusForMsisdn> | null = null;
+  const getLookup = () => {
+    if (!cachedLookup) {
+      cachedLookup = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
+    }
+    return cachedLookup;
+  };
+  const outcome = resolveSharedFinalCustomerStatus({
     existingStatuses,
-    hasReferenceLookup: canLookup,
-    lookupFromRef: canLookup
+    hasMappedLookup: canLookup,
+    lookupAllCityCold: canLookup
       ? () => {
-          const r = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
-          return { found: r.inRef, status: r.status };
+          const r = getLookup();
+          return r.source === 'allCityCold'
+            ? { found: true, status: r.status }
+            : { found: false, status: '' };
         }
       : undefined,
-    customMap: activeCustomLeadStatusMap,
+    lookupMainCohort: canLookup
+      ? () => {
+          const r = getLookup();
+          return r.source === 'mainCohort'
+            ? { found: true, status: r.status }
+            : { found: false, status: '' };
+        }
+      : undefined,
     fallback: 'created = 0',
   });
 
@@ -6844,15 +6846,9 @@ function applyCustomerMappingToRowArrays(
   }
 
   if (cols.finalIdxs.length > 0) {
-    // Do not overwrite an explicit "Created=0" already placed in a final status column
-    const finalHasCreateZero = cols.finalIdxs.some((idx) =>
-      isExplicitCreateZeroStatus(row[idx] ?? '')
-    );
-    if (!finalHasCreateZero) {
-      const classified = computeFinalCustomerStatusCategory(effectiveLeadStatus);
-      for (let i = 0; i < cols.finalIdxs.length; i++) {
-        row[cols.finalIdxs[i]] = classified;
-      }
+    const classified = computeFinalCustomerStatusCategory(effectiveLeadStatus);
+    for (let i = 0; i < cols.finalIdxs.length; i++) {
+      row[cols.finalIdxs[i]] = classified;
     }
   }
 }
@@ -7192,30 +7188,34 @@ function resolveJoinedFieldsForRow(
     const inConflict = inId === 1;
     const inVal = inId >= 2 ? (store.inputStatusStrTable?.[inId] ?? '') : '';
 
-    const resolvedOutcome = resolvePreservedOrMappedCustomerStatus({
+    const resolvedOutcome = resolveSharedFinalCustomerStatus({
       existingStatuses: inVal ? [inVal] : [],
       hasConflict: inConflict,
-      hasReferenceLookup: hasPriorityRef,
-      customMap: activeCustomLeadStatusMap,
+      hasMappedLookup: hasPriorityRef,
       fallback: 'created = 0',
-      lookupFromRef: () => {
-        if (inAllCityCold) {
-          const cleanCold = coldLeadSource.trim();
-          return {
-            found: true,
-            status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0',
-          };
-        }
-        const cleanMcStatus = mcStatusDetails.trim();
-        const cleanMcLead = mcLeadSource.trim();
-        if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
-          return { found: true, status: cleanMcStatus };
-        }
-        if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
-          return { found: true, status: cleanMcLead };
-        }
-        return { found: false, status: 'created = 0' };
-      },
+      lookupAllCityCold: accRef !== null
+        ? () => {
+            if (!inAllCityCold) return { found: false, status: '' };
+            const cleanCold = coldLeadSource.trim();
+            return {
+              found: true,
+              status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0',
+            };
+          }
+        : undefined,
+      lookupMainCohort: mcRef !== null
+        ? () => {
+            const cleanMcStatus = mcStatusDetails.trim();
+            const cleanMcLead = mcLeadSource.trim();
+            if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+              return { found: true, status: cleanMcStatus };
+            }
+            if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+              return { found: true, status: cleanMcLead };
+            }
+            return { found: false, status: 'created = 0' };
+          }
+        : undefined,
     });
     customerStatusDetails = resolvedOutcome.status;
 
@@ -7597,29 +7597,48 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const categoryIdMap = new Map<number, number>();
   const rCategoryIdMap = new Map<number, number>();
 
-  // Precompute per-unique-input-status preservation decisions (zero heap/regex work inside N-row loop)
+  // Precompute per-unique-input-status valid-cohort keys (0 Surv Gold .. 20+ Surv / Serve variants)
+  // and no-ref fallback values (zero heap/regex work inside N-row loop)
   const inStatusArr = store.inputStatusIdArr;
   const inStatusTable = store.inputStatusStrTable;
   const hasPriorityRef = accRef !== null || mcRef !== null;
-  const inStatusKeepStrings: (string | undefined)[] = [];
+  const inStatusCohortRaw: (string | undefined)[] = [];
+  const inStatusCohortKey: (string | undefined)[] = [];
+  const inStatusNoRefRaw: (string | undefined)[] = [];
   if (inStatusArr && inStatusTable && inStatusTable.length > 2) {
     for (let id = 2; id < inStatusTable.length; id++) {
       const raw = (inStatusTable[id] ?? '').trim();
       if (!raw || isNullLikeValue(raw)) continue;
-      if (isExplicitCreateZeroStatus(raw) || isKnownValidCustomerStatus(raw, activeCustomLeadStatusMap) || !hasPriorityRef) {
-        inStatusKeepStrings[id] = raw;
+      if (!hasPriorityRef) {
+        inStatusNoRefRaw[id] = raw;
+      } else if (isOldCustomerStatus(raw)) {
+        const cmpKey = normalizeCustomerStatusCompareKey(raw);
+        if (cmpKey) {
+          inStatusCohortRaw[id] = raw;
+          inStatusCohortKey[id] = cmpKey;
+        }
       }
     }
   }
+  const refCompareKeyCache = new Map<string, string>();
+  const getRefCompareKeyCached = (val: string): string => {
+    if (!val) return '';
+    let c = refCompareKeyCache.get(val);
+    if (c === undefined) {
+      c = normalizeCustomerStatusCompareKey(val);
+      refCompareKeyCache.set(val, c);
+    }
+    return c;
+  };
 
   for (let i = 0; i < n; i++) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
     let lifetimeServedNum: number | null = null;
     const inId = inStatusArr ? inStatusArr[i] : 0;
-    const preservedStatus =
-      inId >= 2 && inId < inStatusKeepStrings.length ? inStatusKeepStrings[inId] : undefined;
-    let customerStatusDetails = preservedStatus ?? 'created = 0';
+    let customerStatusDetails = !hasPriorityRef
+      ? (inId >= 2 && inId < inStatusNoRefRaw.length ? inStatusNoRefRaw[inId] : undefined) ?? 'created = 0'
+      : 'created = 0';
     let mcStatusDetails = '';
     let mcLeadSource = '';
     let coldLeadSource = '';
@@ -7712,23 +7731,29 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       }
 
       const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, rowKeys);
-
-      // Preserve explicit Created=0 or known valid statuses from input files;
-      // only cross-check blank, conflicting, or legacy/unrecognized statuses against All City Cold > Main Cohort.
-      if (preservedStatus === undefined) {
-        if (inAllCityCold) {
-          const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
-          customerStatusDetails = cleanCold || 'created = 0';
+      let refStatus = 'created = 0';
+      if (inAllCityCold) {
+        const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
+        refStatus = cleanCold || 'created = 0';
+      } else {
+        const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
+        if (cleanMcStatus) {
+          refStatus = cleanMcStatus;
         } else {
-          const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
-          if (cleanMcStatus) {
-            customerStatusDetails = cleanMcStatus;
-          } else {
-            const cleanMcLead = mcLeadSource ? getCleanNonNull(mcLeadSource) : '';
-            if (cleanMcLead) {
-              customerStatusDetails = cleanMcLead;
-            }
+          const cleanMcLead = mcLeadSource ? getCleanNonNull(mcLeadSource) : '';
+          if (cleanMcLead) {
+            refStatus = cleanMcLead;
           }
+        }
+      }
+
+      if (hasPriorityRef) {
+        const cohortKey =
+          inId >= 2 && inId < inStatusCohortKey.length ? inStatusCohortKey[inId] : undefined;
+        if (cohortKey !== undefined && getRefCompareKeyCached(refStatus) === cohortKey) {
+          customerStatusDetails = inStatusCohortRaw[inId]!;
+        } else {
+          customerStatusDetails = refStatus;
         }
       }
 

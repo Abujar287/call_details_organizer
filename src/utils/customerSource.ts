@@ -269,14 +269,32 @@ function extractRawGridRows(
   };
 }
 
+function createAbortError(): DOMException {
+  return new DOMException('Processing cancelled by user.', 'AbortError');
+}
+
 function parseCustomerSourceFileInWorker(
   file: File,
   roleHint: CustomerSourceRole | undefined,
-  onProgress?: (progress: CustomerSourceParseProgress) => void
+  onProgress?: (progress: CustomerSourceParseProgress) => void,
+  signal?: AbortSignal
 ): Promise<CustomerSourceFileEntry> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+
     let worker: Worker | null = null;
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError());
+    };
     const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
       if (worker) {
         worker.onmessage = null;
         worker.onerror = null;
@@ -294,13 +312,17 @@ function parseCustomerSourceFileInWorker(
         type: 'module',
       });
     } catch (err) {
+      settled = true;
       cleanup();
       reject(err instanceof Error ? err : new Error(String(err)));
       return;
     }
 
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const requestId = 1;
     worker.onmessage = (e: MessageEvent) => {
+      if (settled || signal?.aborted) return;
       const msg = e.data;
       if (!msg || msg.requestId !== requestId) return;
       if (msg.type === 'PROGRESS') {
@@ -318,6 +340,7 @@ function parseCustomerSourceFileInWorker(
             sourceValue: vals[i] ?? '',
           };
         }
+        settled = true;
         cleanup();
         onProgress?.({ percent: 100, rowsLoaded: rows.length });
         resolve({
@@ -333,13 +356,16 @@ function parseCustomerSourceFileInWorker(
         });
       } else if (msg.type === 'ERROR') {
         const errMsg = typeof msg.error === 'string' ? msg.error : `Failed to read "${file.name}".`;
+        settled = true;
         cleanup();
         reject(new Error(errMsg));
       }
     };
 
     worker.onerror = (err) => {
+      if (settled) return;
       const message = err?.message || `Worker error while parsing "${file.name}".`;
+      settled = true;
       cleanup();
       reject(new Error(message));
     };
@@ -356,8 +382,10 @@ function parseCustomerSourceFileInWorker(
 async function parseCustomerSourceFileFallback(
   file: File,
   roleHint?: CustomerSourceRole,
-  onProgress?: (progress: CustomerSourceParseProgress) => void
+  onProgress?: (progress: CustomerSourceParseProgress) => void,
+  signal?: AbortSignal
 ): Promise<CustomerSourceFileEntry> {
+  if (signal?.aborted) throw createAbortError();
   const lower = file.name.toLowerCase();
   const isCsv = lower.endsWith('.csv');
   const isExcel = lower.endsWith('.xlsx') || lower.endsWith('.xls');
@@ -442,30 +470,33 @@ async function parseCustomerSourceFileFallback(
     };
   }
 
-  const extracted = extractRawGridRows(grid, roleHint, file.name);
-  onProgress?.({ percent: 100, rowsLoaded: extracted.rows.length });
-  return {
-    role: extracted.role,
-    file,
-    fileName: file.name,
-    fileSize: file.size,
-    sourceColumnName: extracted.sourceColumnName,
-    rawRowCount: extracted.rawRowCount,
-    validRowCount: extracted.rows.length,
-    droppedInvalidMsisdn: extracted.droppedInvalidMsisdn,
-    rows: extracted.rows,
-  };
+    if (signal?.aborted) throw createAbortError();
+    const extracted = extractRawGridRows(grid, roleHint, file.name);
+    onProgress?.({ percent: 100, rowsLoaded: extracted.rows.length });
+    return {
+      role: extracted.role,
+      file,
+      fileName: file.name,
+      fileSize: file.size,
+      sourceColumnName: extracted.sourceColumnName,
+      rawRowCount: extracted.rawRowCount,
+      validRowCount: extracted.rows.length,
+      droppedInvalidMsisdn: extracted.droppedInvalidMsisdn,
+      rows: extracted.rows,
+    };
 }
 
 export async function parseCustomerSourceFile(
   file: File,
   roleHint?: CustomerSourceRole,
-  onProgress?: (progress: CustomerSourceParseProgress) => void
+  onProgress?: (progress: CustomerSourceParseProgress) => void,
+  signal?: AbortSignal
 ): Promise<CustomerSourceFileEntry> {
+  if (signal?.aborted) throw createAbortError();
   if (typeof Worker !== 'undefined') {
-    return parseCustomerSourceFileInWorker(file, roleHint, onProgress);
+    return parseCustomerSourceFileInWorker(file, roleHint, onProgress, signal);
   }
-  return parseCustomerSourceFileFallback(file, roleHint, onProgress);
+  return parseCustomerSourceFileFallback(file, roleHint, onProgress, signal);
 }
 
 /**

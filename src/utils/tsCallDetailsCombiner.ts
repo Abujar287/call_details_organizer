@@ -15,9 +15,8 @@ import { MSISDN_HEADER_KEYS } from './customerSourceShared';
 import {
   OLD_CUSTOMER_STATUS_SET,
   computeFinalCustomerStatusCategory,
-  isExplicitCreateZeroStatus,
   isInternalCreateZeroStatus,
-  resolveDailyCallDetailsFinalCustomerStatus,
+  resolveSharedFinalCustomerStatus,
 } from './leadStatusMapping';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
 import { readSavedWrapupMapping } from './wrapupStorage';
@@ -74,6 +73,11 @@ export interface DiscoveredTsFile {
   ext: 'xlsx' | 'xls' | 'csv';
 }
 
+export interface MissingTsDateEntry {
+  isoDate: string; // YYYY-MM-DD
+  dateLabel: string; // DD-MMM-YYYY
+}
+
 export interface TsDiscoverySummary {
   totalFiles: number;
   matchedFiles: DiscoveredTsFile[];
@@ -86,6 +90,7 @@ export interface TsDiscoverySummary {
   rangeError: string | null;
   effectiveStartDate: string | null;
   effectiveEndDate: string | null;
+  missingDates: MissingTsDateEntry[];
 }
 
 export interface TsSheetDiagnostic {
@@ -127,7 +132,7 @@ export interface TsProcessProgress {
 
 export interface TsFileProcessStatus {
   percent: number;
-  status: 'pending' | 'processing' | 'done' | 'error';
+  status: 'pending' | 'processing' | 'done' | 'error' | 'cancelled';
   rows?: number;
   error?: string;
 }
@@ -593,7 +598,6 @@ function syncFinalClassificationColumns(
     const effective = rawStatus || fallback;
     const classified = computeFinalCustomerStatusCategory(effective);
     for (let i = 0; i < finalCols.length; i++) {
-      if (isExplicitCreateZeroStatus(row[finalCols[i]] ?? '')) continue;
       row[finalCols[i]] = classified;
     }
   }
@@ -653,8 +657,6 @@ export function applyCustomerStatusCrossCheck(
         for (let r = 0; r < rows.length; r++) {
           const row = rows[r];
           if (!row || isBlankRow(row)) continue;
-          const finalHasCreateZero = finalCols.some((fc) => isExplicitCreateZeroStatus(row[fc] ?? ''));
-          if (finalHasCreateZero) continue;
           const coldRes = lookupRowAllCityCold(row[msisdnColIdx] ?? '');
           const rawStatus = coldRes.found
             ? coldRes.status
@@ -692,7 +694,7 @@ export function applyCustomerStatusCrossCheck(
     for (let i = 0; i < statusColIdxs.length; i++) {
       existingStatuses.push(row[statusColIdxs[i]] ?? '');
     }
-    const outcome = resolveDailyCallDetailsFinalCustomerStatus({
+    const outcome = resolveSharedFinalCustomerStatus({
       existingStatuses,
       hasMappedLookup,
       lookupMapped: hasMappedLookup ? () => lookupRowMapped(row[msisdnColIdx] ?? '') : undefined,
@@ -707,12 +709,9 @@ export function applyCustomerStatusCrossCheck(
       row[statusColIdxs[i]] = nextStatus;
     }
     if (finalCols.length > 0) {
-      const finalHasCreateZero = finalCols.some((fc) => isExplicitCreateZeroStatus(row[fc] ?? ''));
-      if (!finalHasCreateZero) {
-        const classified = computeFinalCustomerStatusCategory(nextStatus);
-        for (let i = 0; i < finalCols.length; i++) {
-          row[finalCols[i]] = classified;
-        }
+      const classified = computeFinalCustomerStatusCategory(nextStatus);
+      for (let i = 0; i < finalCols.length; i++) {
+        row[finalCols[i]] = classified;
       }
     }
     if (samples.length < 300) samples.push(nextStatus);
@@ -759,18 +758,13 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
   };
 
   // Capture all pre-consolidation status values per row (so conflicts across duplicate columns
-  // are detected even after duplicate columns are removed, and explicit "Created=0" in Final is preserved).
+  // are detected even after duplicate columns are removed).
   const preStatusCols = findAllCustomerStatusColIndices(headers);
-  const preFinalIdx = headers.findIndex((h) => h.trim().toLowerCase() === 'final');
   const preExistingStatusesPerRow: string[][] = rows.map((row) => {
     const vals: string[] = [];
     for (let i = 0; i < preStatusCols.length; i++) {
       const v = normalizeWhitespace(row?.[preStatusCols[i]] ?? '');
       if (v) vals.push(v);
-    }
-    if (preFinalIdx >= 0 && vals.length === 0) {
-      const fv = normalizeWhitespace(row?.[preFinalIdx] ?? '');
-      if (isExplicitCreateZeroStatus(fv)) vals.push(fv);
     }
     return vals;
   });
@@ -872,7 +866,7 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
       }
     }
 
-    const outcome = resolveDailyCallDetailsFinalCustomerStatus({
+    const outcome = resolveSharedFinalCustomerStatus({
       existingStatuses: existingCandidates,
       hasMappedLookup: hasLookup,
       fallback,
@@ -1285,6 +1279,36 @@ export function discoverTsCallDetailsFilesWithSummary(
     detail: s.skipDetail ?? 'Did not match required pattern',
   }));
 
+  const missingDates: MissingTsDateEntry[] = [];
+  if (!rangeError && effStart && effEnd) {
+    const presentIsoDates = new Set<string>();
+    for (let i = 0; i < matchedFiles.length; i++) {
+      const d = matchedFiles[i].parsedDate;
+      if (d) presentIsoDates.add(d);
+    }
+    const [sy, sm, sd] = effStart.split('-').map(Number);
+    const [ey, em, ed] = effEnd.split('-').map(Number);
+    let curMs = Date.UTC(sy, sm - 1, sd);
+    const endMs = Date.UTC(ey, em - 1, ed);
+    const MAX_DAYS = 4000;
+    let steps = 0;
+    while (curMs <= endMs && steps < MAX_DAYS) {
+      const dt = new Date(curMs);
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth() + 1;
+      const day = dt.getUTCDate();
+      const iso = `${y}-${pad2(m)}-${pad2(day)}`;
+      if (!presentIsoDates.has(iso)) {
+        missingDates.push({
+          isoDate: iso,
+          dateLabel: `${pad2(day)}-${SHORT_MONTH_LABELS[m - 1]}-${y}`,
+        });
+      }
+      curMs += 86_400_000;
+      steps++;
+    }
+  }
+
   return {
     totalFiles: allDiscovered.length,
     matchedFiles,
@@ -1297,6 +1321,7 @@ export function discoverTsCallDetailsFilesWithSummary(
     rangeError,
     effectiveStartDate: effStart,
     effectiveEndDate: effEnd,
+    missingDates,
   };
 }
 
@@ -2837,12 +2862,20 @@ export async function processAndCombineTsWorkbooks(
   onProgress?: (progress: TsProcessProgress) => void,
   onFileProgress?: (fileId: string, status: TsFileProcessStatus) => void,
   customerStatusLookup?: Map<number, string>,
-  allCityColdLookup?: Map<number, string> | null
+  allCityColdLookup?: Map<number, string> | null,
+  signal?: AbortSignal
 ): Promise<{
   sheets: CombinedSheetData[];
   fileRowCounts: Record<string, number>;
   diagnostics: TsCombineDiagnostics;
 }> {
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Processing cancelled by user.', 'AbortError');
+    }
+  };
+  throwIfAborted();
+
   if (files.length === 0) {
     return {
       sheets: [],
@@ -2954,10 +2987,12 @@ export async function processAndCombineTsWorkbooks(
   let totalTargetRowsLoaded = 0;
 
   for (let fi = 0; fi < eligibleFiles.length; fi++) {
+    throwIfAborted();
     const { item, parsed: parsedFileDate } = eligibleFiles[fi];
     const fileStartOverall = (fi / eligibleFiles.length) * 90;
     const fileSpanOverall = 90 / eligibleFiles.length;
     const emitSubProgress = (subPctRaw: number, approxRows = 0) => {
+      if (signal?.aborted) return;
       const subPct = Math.min(99.99, Math.max(0, Math.round(subPctRaw * 100) / 100));
       const overallPct = Math.min(
         92,
@@ -2976,6 +3011,7 @@ export async function processAndCombineTsWorkbooks(
 
     emitSubProgress(5, 0);
     await new Promise((r) => setTimeout(r, 0));
+    throwIfAborted();
 
     interface ParsedSheetEntry {
       sheetName: string;
@@ -3012,10 +3048,12 @@ export async function processAndCombineTsWorkbooks(
             }
           }
           if ((r & 4095) === 0 && performance.now() - lastYield >= 60) {
+            throwIfAborted();
             lastYield = performance.now();
             const subPct = 40 + (r / Math.max(1, allRows.length)) * 45;
             emitSubProgress(subPct, grid.length);
             await new Promise((r) => setTimeout(r, 0));
+            throwIfAborted();
           }
         }
         const parsedDataRows = Math.max(0, grid.length - 1);
@@ -3120,11 +3158,13 @@ export async function processAndCombineTsWorkbooks(
               skippedEmpty++;
             }
             if ((r & 2047) === 0 && performance.now() - lastRowYield >= 60) {
+              throwIfAborted();
               lastRowYield = performance.now();
               const sheetFrac = (si + (r - startR) / Math.max(1, rawDataRows)) / Math.max(1, totalSheets);
               const subPct = Math.min(86, 28 + sheetFrac * 58);
               emitSubProgress(subPct, grid.length - 1);
               await new Promise((r) => setTimeout(r, 0));
+              throwIfAborted();
             }
           }
 
@@ -3152,9 +3192,13 @@ export async function processAndCombineTsWorkbooks(
           const sheetPct = 28 + ((si + 1) / Math.max(1, totalSheets)) * 60;
           emitSubProgress(sheetPct, Math.max(0, grid.length - 1));
           await new Promise((r) => setTimeout(r, 0));
+          throwIfAborted();
         }
       }
     } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) {
+        throw err;
+      }
       fileError = err instanceof Error ? err.message : String(err);
       console.error(`[TS Call Details] Error reading file ${item.fileName}:`, err);
     }
@@ -3439,6 +3483,7 @@ export async function processAndCombineTsWorkbooks(
   // Build ONLY sheets that actually exist in the imported file(s)
   const builtSheetMap = new Map<string, CombinedSheetData>();
   for (const key of sheetOrder) {
+    throwIfAborted();
     const acc = sheetMap.get(key)!;
     // Skip redundant Previous Call Details tab, extra customer_status/customersource tabs, and deduplicate by normalized key
     if (

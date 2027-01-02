@@ -485,23 +485,24 @@ export interface PreservedCustomerStatusOutcome {
 }
 
 /**
- * Dedicated "Final Customer Status" resolver for Daily Call Details (single or multiple files):
- * 1. Direct defaults first:
- *    - If the input file already has "Created=0", set it directly.
- *    - Compare the file's existing customer status against the current mapped file;
- *      if identical (especially known cohort/surv values e.g. 0 Surv Gold through 2-5 Surv / 20+ Surv), keep it directly.
- * 2. Mismatch / conflict fallback to All City Cold (Lead Source):
- *    - If not identical (e.g., mapping falls in 0 Surv Gold..20+ Surv while input had a different
- *      non-"Created=0" status, or conflicting/blank/unmatched status), cross-check MSISDN against
- *      "All City Cold" and return its "Lead Source".
- *    - If not in "All City Cold", use current mapped status (Main Cohort) if present, else fallback ('created = 0').
+ * Unified "Final Customer Status" resolver applied consistently across
+ * Daily Call Details Organizer, File Organizer, and Combine & Organize:
+ * 1. Inspect the existing status already present in the uploaded file/tab first.
+ * 2. Direct valid cohort match: if the file has an unambiguous valid cohort/surv value
+ *    (0 Surv Gold, 1 Surv, 2-5 Surv, 6-10 Surv, 11-20 Surv, 20+ Surv / Serve variants)
+ *    and it matches the current mapping identically, keep it directly.
+ * 3. Legacy/non-cohort or conflicting status fallback: if the input has legacy/city-cold
+ *    values (e.g. Dhaka Cold), values outside the valid cohort set, conflicts across columns/rows,
+ *    or conflicts with current mapping, cross-check MSISDN against All City Cold first and return
+ *    its Lead Source, falling back to Main Cohort / mapped lookup, then 'created = 0'.
  */
-export function resolveDailyCallDetailsFinalCustomerStatus(params: {
+export function resolveSharedFinalCustomerStatus(params: {
   existingStatuses?: readonly (string | null | undefined)[];
   hasConflict?: boolean;
   hasMappedLookup: boolean;
-  lookupMapped?: () => PreservedStatusLookupResult;
   lookupAllCityCold?: () => PreservedStatusLookupResult;
+  lookupMainCohort?: () => PreservedStatusLookupResult;
+  lookupMapped?: () => PreservedStatusLookupResult;
   fallback?: string;
   normalizeStatus?: (val: string) => string;
 }): PreservedCustomerStatusOutcome {
@@ -509,8 +510,9 @@ export function resolveDailyCallDetailsFinalCustomerStatus(params: {
     existingStatuses = [],
     hasConflict = false,
     hasMappedLookup,
-    lookupMapped,
     lookupAllCityCold,
+    lookupMainCohort,
+    lookupMapped,
     fallback = 'created = 0',
     normalizeStatus,
   } = params;
@@ -533,11 +535,6 @@ export function resolveDailyCallDetailsFinalCustomerStatus(params: {
       multiDistinct = true;
       break;
     }
-  }
-
-  // 1a. Direct default: explicit "Created=0" is always set directly
-  if (!multiDistinct && firstVal && isExplicitCreateZeroStatus(firstVal)) {
-    return { status: firstVal, origin: 'preservedCreateZero' };
   }
 
   if (!hasMappedLookup) {
@@ -547,120 +544,95 @@ export function resolveDailyCallDetailsFinalCustomerStatus(params: {
     return { status: fallback, origin: 'fallback' };
   }
 
-  const mappedRes = lookupMapped ? lookupMapped() : { found: false, status: '' };
-  const mappedNorm =
-    mappedRes.found && mappedRes.status
-      ? (normalizeStatus ? normalizeStatus(mappedRes.status) : mappedRes.status).trim()
-      : '';
-  const mappedKey =
-    mappedNorm && !isNullLikeValue(mappedNorm)
-      ? normalizeCustomerStatusCompareKey(mappedNorm)
-      : '';
-
-  // 1b & 2a. Identical match between file's existing status and current mapped file (incl. 0 Surv Gold .. 20+ Surv)
-  if (!multiDistinct && firstVal && mappedKey && firstKey === mappedKey) {
-    return { status: firstVal, origin: 'preservedKnown' };
-  }
-
-  // 2b & 2c. Not identical, conflicting, or blank/unmatched -> cross-check MSISDN against All City Cold (Lead Source)
+  // Resolve current mapping with strict priority: All City Cold (Lead Source) > Main Cohort / unified lookup
+  let coldFound = false;
+  let coldStatus = '';
   if (lookupAllCityCold) {
     const coldRes = lookupAllCityCold();
-    const coldNorm =
-      coldRes.found && coldRes.status
+    if (coldRes.found) {
+      coldFound = true;
+      const coldNorm = coldRes.status
         ? (normalizeStatus ? normalizeStatus(coldRes.status) : coldRes.status).trim()
         : '';
-    if (coldRes.found) {
-      return {
-        status: coldNorm && !isNullLikeValue(coldNorm) ? coldNorm : fallback,
-        origin: 'allCityCold',
-      };
+      coldStatus = coldNorm && !isNullLikeValue(coldNorm) ? coldNorm : fallback;
     }
   }
 
-  // Fallback to current mapped file (e.g., Main Cohort) if present, else fallback ('created = 0')
-  if (mappedNorm && !isNullLikeValue(mappedNorm)) {
-    return { status: mappedNorm, origin: 'reference' };
+  let refFound = false;
+  let refStatus = '';
+  if (!coldFound) {
+    const secondary = lookupMainCohort ?? lookupMapped;
+    if (secondary) {
+      const refRes = secondary();
+      const refNorm =
+        refRes.found && refRes.status
+          ? (normalizeStatus ? normalizeStatus(refRes.status) : refRes.status).trim()
+          : '';
+      if (refRes.found && refNorm && !isNullLikeValue(refNorm)) {
+        refFound = true;
+        refStatus = refNorm;
+      }
+    }
+  }
+
+  const priorityStatus = coldFound ? coldStatus : refFound ? refStatus : '';
+  const priorityKey = priorityStatus ? normalizeCustomerStatusCompareKey(priorityStatus) : '';
+
+  // 2. Direct valid cohort match: valid cohort/surv value matching current mapping identically
+  if (
+    !multiDistinct &&
+    firstVal &&
+    isOldCustomerStatus(firstVal) &&
+    priorityKey &&
+    firstKey === priorityKey
+  ) {
+    return { status: firstVal, origin: 'preservedKnown' };
+  }
+
+  // 3. Legacy/non-cohort or conflicting status fallback:
+  //    Cross-check MSISDN against All City Cold first (Lead Source), then Main Cohort / unified lookup, then fallback
+  if (coldFound) {
+    return { status: coldStatus, origin: 'allCityCold' };
+  }
+  if (refFound) {
+    return { status: refStatus, origin: 'reference' };
   }
   return { status: fallback, origin: 'fallback' };
 }
 
-/**
- * Shared priority & preservation resolver for existing customer/final status values:
- * 1. If existing status values are unambiguous (non-empty and non-conflicting):
- *    - Explicit "Created=0" (and variants) is ALWAYS preserved (never overwritten by "0 Surv Gold" or other mappings).
- *    - Known valid statuses/segments ("0 Surv Gold", "1 Surv", ..., "20+ Surv", active DEFAULT_LEAD_STATUS_MAP / customMap / AQN) are preserved.
- *    - Legacy/unrecognized statuses cross-check MSISDN via All City Cold > Main Cohort (when reference files are available),
- *      otherwise preserved if no reference lookup is loaded.
- * 2. If blank or conflicting (multiple distinct statuses on the same row or across rows for an MSISDN):
- *    - Cross-check MSISDN via All City Cold > Main Cohort > fallback ('created = 0').
- */
+export function resolveDailyCallDetailsFinalCustomerStatus(params: {
+  existingStatuses?: readonly (string | null | undefined)[];
+  hasConflict?: boolean;
+  hasMappedLookup: boolean;
+  lookupMapped?: () => PreservedStatusLookupResult;
+  lookupAllCityCold?: () => PreservedStatusLookupResult;
+  fallback?: string;
+  normalizeStatus?: (val: string) => string;
+}): PreservedCustomerStatusOutcome {
+  return resolveSharedFinalCustomerStatus(params);
+}
+
 export function resolvePreservedOrMappedCustomerStatus(params: {
   existingStatuses?: readonly (string | null | undefined)[];
   hasConflict?: boolean;
   hasReferenceLookup: boolean;
   lookupFromRef?: () => PreservedStatusLookupResult;
+  lookupAllCityCold?: () => PreservedStatusLookupResult;
+  lookupMainCohort?: () => PreservedStatusLookupResult;
   customMap?: LeadStatusMapping;
   fallback?: string;
   normalizeStatus?: (val: string) => string;
 }): PreservedCustomerStatusOutcome {
-  const {
-    existingStatuses = [],
-    hasConflict = false,
-    hasReferenceLookup,
-    lookupFromRef,
-    customMap,
-    fallback = 'created = 0',
-    normalizeStatus,
-  } = params;
-
-  let firstVal = '';
-  let firstKey = '';
-  let multiDistinct = Boolean(hasConflict);
-
-  for (let i = 0; i < existingStatuses.length; i++) {
-    const raw = (existingStatuses[i] ?? '').trim();
-    if (!raw || isNullLikeValue(raw)) continue;
-    const val = normalizeStatus ? normalizeStatus(raw).trim() : raw;
-    if (!val || isNullLikeValue(val)) continue;
-    const key = normalizeCustomerStatusCompareKey(val);
-    if (!key) continue;
-    if (!firstKey) {
-      firstVal = val;
-      firstKey = key;
-    } else if (key !== firstKey) {
-      multiDistinct = true;
-      break;
-    }
-  }
-
-  if (!multiDistinct && firstVal) {
-    if (isExplicitCreateZeroStatus(firstVal)) {
-      return { status: firstVal, origin: 'preservedCreateZero' };
-    }
-    if (isKnownValidCustomerStatus(firstVal, customMap)) {
-      return { status: firstVal, origin: 'preservedKnown' };
-    }
-    // Legacy or unrecognized status not matching current mapping
-    if (hasReferenceLookup && lookupFromRef) {
-      const refRes = lookupFromRef();
-      const refClean = (refRes.status ?? '').trim();
-      if (refRes.found && refClean && !isNullLikeValue(refClean)) {
-        return { status: refClean, origin: 'reference' };
-      }
-      return { status: fallback, origin: 'fallback' };
-    }
-    return { status: firstVal, origin: 'preservedUnmatched' };
-  }
-
-  // Blank/null or conflicting statuses -> cross-check via MSISDN (All City Cold > Main Cohort > fallback)
-  if (hasReferenceLookup && lookupFromRef) {
-    const refRes = lookupFromRef();
-    const refClean = (refRes.status ?? '').trim();
-    if (refRes.found && refClean && !isNullLikeValue(refClean)) {
-      return { status: refClean, origin: 'reference' };
-    }
-  }
-  return { status: fallback, origin: 'fallback' };
+  return resolveSharedFinalCustomerStatus({
+    existingStatuses: params.existingStatuses,
+    hasConflict: params.hasConflict,
+    hasMappedLookup: params.hasReferenceLookup,
+    lookupAllCityCold: params.lookupAllCityCold,
+    lookupMainCohort: params.lookupMainCohort,
+    lookupMapped: params.lookupFromRef,
+    fallback: params.fallback,
+    normalizeStatus: params.normalizeStatus,
+  });
 }
 
 /**

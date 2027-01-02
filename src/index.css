@@ -151,6 +151,19 @@
     border-color: #991b1b !important;
     color: #ffffff !important;
   }
+
+  .btn-alert-blink {
+    background-color: #b91c1c !important;
+    color: #ffffff !important;
+    border-color: #991b1b !important;
+    animation: missing-dates-blink 0.95s ease-in-out infinite;
+  }
+
+  .btn-alert-blink:hover {
+    background-color: #991b1b !important;
+    border-color: #7f1d1d !important;
+    color: #ffffff !important;
+  }
 }
 
 @keyframes error-deep-red-blink {
@@ -180,6 +193,21 @@
     border-color: #d97706;
     color: #ffffff;
     box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.38);
+  }
+}
+
+@keyframes missing-dates-blink {
+  0%, 100% {
+    background-color: #b91c1c;
+    border-color: #991b1b;
+    color: #ffffff;
+    box-shadow: 0 0 0 0 rgba(185, 28, 28, 0.5);
+  }
+  50% {
+    background-color: #dc2626;
+    border-color: #b91c1c;
+    color: #ffffff;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.32);
   }
 }
 

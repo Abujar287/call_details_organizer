@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -149,9 +150,12 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   const countingActiveRef = useRef<Set<string>>(new Set());
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [processCancelled, setProcessCancelled] = useState(false);
   const [processProgress, setProcessProgress] = useState<TsProcessProgress | null>(null);
   const [fileProcessMap, setFileProcessMap] = useState<Record<string, TsFileProcessStatus>>({});
   const [error, setError] = useState<string | null>(null);
+  const [showMissingDatesModal, setShowMissingDatesModal] = useState(false);
+  const [dismissedMissingDatesKey, setDismissedMissingDatesKey] = useState('');
 
   const [globalFormats, setGlobalFormats] = useState<Record<string, TsColumnFormat>>(() =>
     loadGlobalColumnFormats()
@@ -188,12 +192,17 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   // Lifecycle and process run cancellation guard
   const isMountedRef = useRef(true);
   const processRunIdRef = useRef(0);
+  const processAbortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       processRunIdRef.current++;
+      if (processAbortControllerRef.current) {
+        processAbortControllerRef.current.abort();
+        processAbortControllerRef.current = null;
+      }
     };
   }, []);
 
@@ -203,6 +212,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     if (resetSignal !== prevResetRef.current) {
       prevResetRef.current = resetSignal;
       processRunIdRef.current++;
+      if (processAbortControllerRef.current) {
+        processAbortControllerRef.current.abort();
+        processAbortControllerRef.current = null;
+      }
       const today = getTodayYmd();
       setSubTab('files');
       setStartDate(today);
@@ -220,8 +233,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setSelectedSheetKey('');
       setError(null);
       setIsProcessing(false);
+      setProcessCancelled(false);
       setProcessProgress(null);
       setFileProcessMap({});
+      setShowMissingDatesModal(false);
+      setDismissedMissingDatesKey('');
       setColumnFilters({});
       setOpenFilterColIdx(null);
       setColumnSearch('');
@@ -262,6 +278,30 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
   const inRangeFiles = discoverySummary.matchedFiles;
+  const missingDates = discoverySummary.missingDates;
+  const missingDatesKey = useMemo(() => {
+    if (
+      rawFiles.length === 0 ||
+      !startDate.trim() ||
+      !endDate.trim() ||
+      discoverySummary.rangeError ||
+      missingDates.length === 0
+    ) {
+      return '';
+    }
+    return `${startDate.trim()}|${endDate.trim()}|${missingDates.map((m) => m.isoDate).join(',')}`;
+  }, [rawFiles.length, startDate, endDate, discoverySummary.rangeError, missingDates]);
+
+  const showMissingDatesAlert = Boolean(
+    missingDatesKey && dismissedMissingDatesKey !== missingDatesKey
+  );
+
+  useEffect(() => {
+    if (!missingDatesKey && showMissingDatesModal) {
+      setShowMissingDatesModal(false);
+    }
+  }, [missingDatesKey, showMissingDatesModal]);
+
   const hasBothExtraFiles = selectedMainCohort !== null && selectedAllCityCold !== null;
   const canProcess = inRangeFiles.length > 0;
 
@@ -479,6 +519,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       return;
     }
     setError(null);
+    setProcessCancelled(false);
+    setDismissedMissingDatesKey('');
+    setShowMissingDatesModal(false);
     setRawFiles(arr);
     setFileRowCounts({});
     setCountingIds({});
@@ -541,9 +584,44 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   };
 
+  const handleCancelProcess = () => {
+    processRunIdRef.current++;
+    if (processAbortControllerRef.current) {
+      processAbortControllerRef.current.abort();
+      processAbortControllerRef.current = null;
+    }
+    setIsProcessing(false);
+    setProcessProgress(null);
+    setProcessCancelled(true);
+    setExtraFileStatus((prev) => ({
+      mainCohort:
+        prev.mainCohort &&
+        (prev.mainCohort.status === 'processing' || prev.mainCohort.status === 'pending')
+          ? { ...prev.mainCohort, status: 'cancelled' }
+          : prev.mainCohort,
+      allCityCold:
+        prev.allCityCold &&
+        (prev.allCityCold.status === 'processing' || prev.allCityCold.status === 'pending')
+          ? { ...prev.allCityCold, status: 'cancelled' }
+          : prev.allCityCold,
+    }));
+    setFileProcessMap((prev) => {
+      const next: Record<string, TsFileProcessStatus> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        next[k] =
+          v.status === 'processing' || v.status === 'pending'
+            ? { ...v, status: 'cancelled' }
+            : v;
+      }
+      return next;
+    });
+    onShowToast?.('Processing cancelled. Output was not committed.');
+  };
+
   // Processing / Parsing / Cross-Checking / Pipeline starts ONLY here when user clicks Process
   const handleProcess = async () => {
     setError(null);
+    setProcessCancelled(false);
     const hasSharedSource = Boolean(sharedReferenceLoaded && onRequestSharedCustomerStatusLookup);
     if (rawFiles.length === 0 && !hasSharedSource) {
       setError('Please select Call Details & Required Data Folder or files first.');
@@ -558,7 +636,18 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       return;
     }
 
+    if (processAbortControllerRef.current) {
+      processAbortControllerRef.current.abort();
+    }
+    const abortController = new AbortController();
+    processAbortControllerRef.current = abortController;
+
     const currentRunId = ++processRunIdRef.current;
+    const isRunStale = () =>
+      !isMountedRef.current ||
+      abortController.signal.aborted ||
+      processRunIdRef.current !== currentRunId;
+
     setIsProcessing(true);
     const initialMap: Record<string, TsFileProcessStatus> = {};
     for (const f of inRangeFiles) {
@@ -634,6 +723,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
       // Step 1: Parse local Main Cohort.xlsx if staged
       if (targetMainCohort) {
+        if (isRunStale()) return;
         stepIdx++;
         mcState = { percent: 2, status: 'processing' };
         setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
@@ -642,6 +732,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             targetMainCohort.file,
             'mainCohort',
             ({ percent, rowsLoaded }) => {
+              if (isRunStale()) return;
               const p = Math.max(2, Math.min(99, percent));
               mcState = {
                 percent: p,
@@ -665,8 +756,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 percent: overallPct,
                 rowsLoaded,
               });
-            }
+            },
+            abortController.signal
           );
+          if (isRunStale()) return;
           mcState = {
             percent: 100,
             status: 'done',
@@ -678,6 +771,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           }));
           setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
         } catch (err) {
+          if (isRunStale() || (err instanceof DOMException && err.name === 'AbortError')) {
+            return;
+          }
           mcState = { ...mcState, status: 'error' };
           setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
           throw err;
@@ -686,6 +782,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
       // Step 2: Parse local All City Cold.csv if staged (Lead_Source only)
       if (targetAllCity) {
+        if (isRunStale()) return;
         stepIdx++;
         acState = { percent: 2, status: 'processing' };
         setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
@@ -694,6 +791,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             targetAllCity.file,
             'allCityCold',
             ({ percent, rowsLoaded }) => {
+              if (isRunStale()) return;
               const p = Math.max(2, Math.min(99, percent));
               acState = {
                 percent: p,
@@ -717,8 +815,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 percent: overallPct,
                 rowsLoaded: (mainCohortEntry?.validRowCount ?? 0) + rowsLoaded,
               });
-            }
+            },
+            abortController.signal
           );
+          if (isRunStale()) return;
           acState = {
             percent: 100,
             status: 'done',
@@ -730,11 +830,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           }));
           setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
         } catch (err) {
+          if (isRunStale() || (err instanceof DOMException && err.name === 'AbortError')) {
+            return;
+          }
           acState = { ...acState, status: 'error' };
           setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
           throw err;
         }
       }
+
+      if (isRunStale()) return;
 
       // Step 2b: Load shared Customer Mapping Data lookup if local pair is incomplete
       let sharedPayload: SharedCustomerStatusLookupPayload | null = null;
@@ -748,6 +853,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           rowsLoaded: (mainCohortEntry?.validRowCount ?? 0) + (allCityEntry?.validRowCount ?? 0),
         });
         sharedPayload = await onRequestSharedCustomerStatusLookup();
+        if (isRunStale()) return;
       }
 
       if (!allCityEntry && !mainCohortEntry && (!sharedPayload || sharedPayload.entries.length === 0)) {
@@ -773,6 +879,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         rowsLoaded: baseExtraRows,
       });
       await new Promise((r) => setTimeout(r, 0));
+      if (isRunStale()) return;
 
       let csLookup: Map<number, string>;
       let allCityColdLookup: Map<number, string>;
@@ -837,7 +944,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       const { sheets, fileRowCounts: exactCounts, diagnostics } = await processAndCombineTsWorkbooks(
         inRangeFiles,
         globalFormats,
-        (prog) =>
+        (prog) => {
+          if (isRunStale()) return;
           setProcessProgress({
             phase: prog.phase,
             fileIndex: Math.min(totalSteps, stepIdx + prog.fileIndex),
@@ -845,14 +953,20 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             fileName: prog.fileName,
             percent: computeCallOverallPct(prog.percent),
             rowsLoaded: baseExtraRows + prog.rowsLoaded,
-          }),
+          });
+        },
         (fileId, st) => {
+          if (isRunStale()) return;
           liveCallStates[fileId] = st;
           setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
         },
         csLookup,
-        allCityColdLookup
+        allCityColdLookup,
+        abortController.signal
       );
+
+      if (isRunStale()) return;
+
       if (sheets.length === 0) {
         setError('Matched files did not contain any readable sheets with data.');
         return;
@@ -891,7 +1005,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         `Processed ${inRangeFiles.length} file(s) across ${filteredSheets.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows.`
       );
     } catch (err) {
-      if (!isMountedRef.current || processRunIdRef.current !== currentRunId) return;
+      if (
+        !isMountedRef.current ||
+        abortController.signal.aborted ||
+        processRunIdRef.current !== currentRunId ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to process selected files.');
       setExtraFileStatus((prev) => ({
         mainCohort:
@@ -911,6 +1032,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         return next;
       });
     } finally {
+      if (processAbortControllerRef.current === abortController) {
+        processAbortControllerRef.current = null;
+      }
       if (isMountedRef.current && processRunIdRef.current === currentRunId) {
         setIsProcessing(false);
       }
@@ -1274,7 +1398,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       </div>
       )}
 
-      {/* Inline Error Banner */}
+      {/* Inline Error / Cancelled Banner */}
       {error && (
         <div
           role="alert"
@@ -1294,6 +1418,27 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           </button>
         </div>
       )}
+      {!error && processCancelled && !isProcessing && (
+        <div
+          role="status"
+          className="shrink-0 mx-5 mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2 text-xs text-[#92400e]"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#d97706]" />
+            <span className="truncate">
+              Processing cancelled. Partial output was discarded and Process is ready.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setProcessCancelled(false)}
+            className="p-0.5 rounded hover:bg-[#fef3c7] cursor-pointer"
+            aria-label="Dismiss cancelled notice"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* SUB-TAB 1: FOLDER & DATE RANGE */}
       {subTab === 'files' && (
@@ -1308,7 +1453,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             isDragging ? 'bg-[#ecfdf5]/30' : ''
           }`}
         >
-          {/* Unified Single-Row Controls Bar: Files -> Call Details & Required Data Folder -> Start Date -> End Date -> Process */}
+          {/* Unified Single-Row Controls Bar: Files -> Call Details & Required Data Folder -> Missing Dates -> Start Date -> End Date -> Process / Cancel */}
           <section className="w-full rounded-xl border border-[#e2e8f0] bg-white px-3.5 py-2.5">
             <div className="flex flex-nowrap items-center justify-between gap-3 min-w-0 overflow-x-auto">
               <div className="flex items-center gap-2 shrink-0">
@@ -1332,6 +1477,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   <FolderOpen className="h-3.5 w-3.5 text-[#15803d]" />
                   <span>Call Details &amp; Required Data Folder</span>
                 </button>
+
+                {showMissingDatesAlert && (
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setShowMissingDatesModal(true)}
+                    title={`${missingDates.length} daily call detail file(s) missing in ${startDate} to ${endDate}. Click to inspect.`}
+                    className="h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 btn-alert-blink"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>Missing Dates ({missingDates.length})</span>
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center gap-2.5 shrink-0 ml-auto">
@@ -1345,9 +1503,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   <input
                     id="ts-start-date"
                     type="date"
+                    disabled={isProcessing}
                     value={startDate}
                     onChange={(e) => setStartDate(e.target.value)}
-                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d] disabled:opacity-50"
                   />
                 </div>
 
@@ -1361,30 +1520,33 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                   <input
                     id="ts-end-date"
                     type="date"
+                    disabled={isProcessing}
                     value={endDate}
                     onChange={(e) => setEndDate(e.target.value)}
-                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d]"
+                    className="h-8 px-2 rounded-lg border border-[#cbd5e1] bg-white text-xs text-[#0f172a] font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#15803d]/30 focus:border-[#15803d] disabled:opacity-50"
                   />
                 </div>
 
-                <button
-                  type="button"
-                  disabled={isProcessing || !canProcess}
-                  onClick={() => void handleProcess()}
-                  className="h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
-                >
-                  {isProcessing ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Processing…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3.5 w-3.5" />
-                      <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
-                    </>
-                  )}
-                </button>
+                {isProcessing ? (
+                  <button
+                    type="button"
+                    onClick={handleCancelProcess}
+                    className="h-8 px-3.5 rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canProcess}
+                    onClick={() => void handleProcess()}
+                    className="h-8 px-3.5 rounded-lg bg-[#15803d] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Process{inRangeFiles.length > 0 ? ` (${inRangeFiles.length})` : ''}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1597,6 +1759,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                               <span className="text-[11px] font-semibold text-[#dc2626]">
                                 Failed
                               </span>
+                            ) : st.status === 'cancelled' ? (
+                              <span className="text-[11px] font-semibold text-[#d97706]">
+                                Cancelled
+                              </span>
                             ) : st.status === 'processing' ? (
                               <div className="flex items-center gap-2 min-w-[144px]">
                                 <div className="flex-1 h-1.5 rounded-full bg-[#e2e8f0] overflow-hidden">
@@ -1775,6 +1941,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                             ) : fp.status === 'error' ? (
                               <span className="text-[11px] font-semibold text-[#dc2626]">
                                 Failed
+                              </span>
+                            ) : fp.status === 'cancelled' ? (
+                              <span className="text-[11px] font-semibold text-[#d97706]">
+                                Cancelled
                               </span>
                             ) : fp.status === 'processing' ? (
                               <div className="flex items-center gap-2 min-w-[144px]">
@@ -2413,6 +2583,102 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {/* Missing Dates Inspection Modal */}
+      {showMissingDatesModal && missingDates.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="missing-dates-modal-title"
+          onClick={() => setShowMissingDatesModal(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl border border-[#e2e8f0] bg-white shadow-xl overflow-hidden flex flex-col max-h-[82vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#e2e8f0] bg-[#fef2f2]">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#b91c1c]" />
+                <div className="min-w-0">
+                  <h3
+                    id="missing-dates-modal-title"
+                    className="text-sm font-semibold text-[#7f1d1d] truncate"
+                  >
+                    Missing Daily Call Details ({missingDates.length})
+                  </h3>
+                  <p className="text-[11px] text-[#991b1b] font-mono tabular-nums">
+                    Range: {startDate} to {endDate}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMissingDatesModal(false)}
+                className="p-1 rounded-lg text-[#991b1b] hover:bg-[#fee2e2] cursor-pointer"
+                aria-label="Close missing dates modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="px-4 py-2.5 text-xs text-[#475569] border-b border-[#e2e8f0] bg-[#f8fafc]">
+              No matching file (<span className="font-mono text-[#0f172a]">telesales_call_details_&lt;DD-MMM-YYYY&gt;.xlsx/.csv</span>) was found for the following date(s):
+            </div>
+
+            <div className="overflow-y-auto flex-1">
+              <table className="w-full text-xs text-left border-collapse">
+                <thead className="sticky top-0 bg-[#f8fafc] border-b border-[#e2e8f0] text-[11px] font-semibold text-[#475569]">
+                  <tr>
+                    <th className="px-4 py-2 w-12 text-right">#</th>
+                    <th className="px-4 py-2 whitespace-nowrap">Date Label</th>
+                    <th className="px-4 py-2 whitespace-nowrap">ISO Date</th>
+                    <th className="px-4 py-2 whitespace-nowrap">Expected File Name</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#f1f5f9]">
+                  {missingDates.map((m, idx) => (
+                    <tr key={m.isoDate} className="hover:bg-[#fef2f2]/40">
+                      <td className="px-4 py-1.5 text-right font-mono tabular-nums text-[#64748b]">
+                        {idx + 1}
+                      </td>
+                      <td className="px-4 py-1.5 font-mono tabular-nums font-semibold text-[#b91c1c] whitespace-nowrap">
+                        {m.dateLabel}
+                      </td>
+                      <td className="px-4 py-1.5 font-mono tabular-nums text-[#475569] whitespace-nowrap">
+                        {m.isoDate}
+                      </td>
+                      <td className="px-4 py-1.5 font-mono text-[11px] text-[#334155] whitespace-nowrap">
+                        telesales_call_details_{m.dateLabel}.xlsx
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-t border-[#e2e8f0] bg-[#f8fafc]">
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedMissingDatesKey(missingDatesKey);
+                  setShowMissingDatesModal(false);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-xs font-medium text-[#475569] cursor-pointer"
+              >
+                Hide Alert
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMissingDatesModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white text-xs font-semibold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
