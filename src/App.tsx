@@ -387,9 +387,16 @@ export default function App() {
 
   // Combined Organized File tab state
   const [combinerFiles, setCombinerFiles] = useState<CombinerFileItem[]>([]);
-  const [stagedCombinerFiles, setStagedCombinerFiles] = useState<StagedImportFile[]>([]);
-  const stagedCombinerFilesRef = useRef<StagedImportFile[]>(stagedCombinerFiles);
-  stagedCombinerFilesRef.current = stagedCombinerFiles;
+  const [pendingRequiredFiles, setPendingRequiredFiles] = useState<
+    Partial<Record<OrganizerCohortRole, StagedImportFile>>
+  >({});
+  const pendingRequiredFilesRef = useRef<
+    Partial<Record<OrganizerCohortRole, StagedImportFile>>
+  >(pendingRequiredFiles);
+  pendingRequiredFilesRef.current = pendingRequiredFiles;
+  const [pendingCallDetailsFiles, setPendingCallDetailsFiles] = useState<StagedImportFile[]>([]);
+  const pendingCallDetailsFilesRef = useRef<StagedImportFile[]>(pendingCallDetailsFiles);
+  pendingCallDetailsFilesRef.current = pendingCallDetailsFiles;
   const stagedIdCounterRef = useRef(0);
   const [inspectBatchProgress, setInspectBatchProgress] =
     useState<InspectBatchProgressState | null>(null);
@@ -422,6 +429,8 @@ export default function App() {
   const [errorHeaders, setErrorHeaders] = useState<string[]>([]);
   const [errorColumns, setErrorColumns] = useState<ColumnConfig[]>([]);
   const [totalErrors, setTotalErrors] = useState(0);
+  const totalErrorsRef = useRef(0);
+  totalErrorsRef.current = totalErrors;
   const [initialCombinerErrorCount, setInitialCombinerErrorCount] = useState<number | null>(null);
   const initialCombinerErrorCountRef = useRef<number | null>(null);
   initialCombinerErrorCountRef.current = initialCombinerErrorCount;
@@ -808,8 +817,10 @@ export default function App() {
     setExtraFolderName(null);
     setExtraFolderPaths({});
     setExtraFolderStatus(null);
-    stagedCombinerFilesRef.current = [];
-    setStagedCombinerFiles([]);
+    pendingRequiredFilesRef.current = {};
+    setPendingRequiredFiles({});
+    pendingCallDetailsFilesRef.current = [];
+    setPendingCallDetailsFiles([]);
     setUniqueLeadStatuses([]);
     customLeadStatusMapRef.current = {};
     setCustomLeadStatusMap({});
@@ -1440,6 +1451,7 @@ export default function App() {
           setErrorColumns(msg.columns ?? []);
           setErrorRows(msg.errorRows ?? []);
           setTotalErrors(scannedErrTotal);
+          totalErrorsRef.current = scannedErrTotal;
           setTotalRowsScanned(msg.totalRowsScanned ?? 0);
           setErrorsCapped(Boolean(msg.capped));
           setErrorFileSummaries(msg.fileErrorSummaries ?? []);
@@ -2721,7 +2733,7 @@ export default function App() {
 
   // Combined Organized File handlers
   const handleAddCombinerFiles = useCallback(
-    async (fileList: FileList | File[]) => {
+    async (fileList: FileList | File[], opts?: { skipReferenceRouting?: boolean }) => {
       const incoming = Array.from(fileList).filter(
         (file) => !file.name.startsWith('~$') && /\.(xlsx|xls|csv)$/i.test(file.name)
       );
@@ -2732,19 +2744,23 @@ export default function App() {
 
       const { classifyReferenceFileRole } = await loadLeadStatusMapping();
       const regularFiles: File[] = [];
-      for (const f of incoming) {
-        const refRole = classifyReferenceFileRole(f.name);
-        if (refRole) {
-          if (
-            refRole === 'allCityCold' &&
-            allCityColdFixedRef.current &&
-            referenceFilesRef.current.allCityCold !== null
-          ) {
-            continue;
+      if (opts?.skipReferenceRouting) {
+        regularFiles.push(...incoming);
+      } else {
+        for (const f of incoming) {
+          const refRole = classifyReferenceFileRole(f.name);
+          if (refRole) {
+            if (
+              refRole === 'allCityCold' &&
+              allCityColdFixedRef.current &&
+              referenceFilesRef.current.allCityCold !== null
+            ) {
+              continue;
+            }
+            handleLoadReferenceFile(refRole, f);
+          } else {
+            regularFiles.push(f);
           }
-          handleLoadReferenceFile(refRole, f);
-        } else {
-          regularFiles.push(f);
         }
       }
 
@@ -2778,10 +2794,11 @@ export default function App() {
           progress: 0,
         };
       });
-      setCombinerFiles((prev) => [
-        ...prev.filter((it) => !classifyReferenceFileRole(it.file.name)),
-        ...newItems,
-      ]);
+      setCombinerFiles((prev) =>
+        opts?.skipReferenceRouting
+          ? [...prev, ...newItems]
+          : [...prev.filter((it) => !classifyReferenceFileRole(it.file.name)), ...newItems]
+      );
 
       if (newItems.length > 1) {
         const inspectStartedAt = Date.now();
@@ -2880,9 +2897,12 @@ export default function App() {
     [showToast, handleLoadOrderedCustomerFile, ensureWorker]
   );
 
-  // Deferred selection queue handlers (stage folders/files first, import all on Upload)
+  // Deferred selection handlers (keep Required Data Folder & Call Details in separate buckets)
   const handleStageCombinerFiles = useCallback(
-    async (fileList: StagedFileInput, opts?: { referenceOnly?: boolean }) => {
+    async (
+      fileList: StagedFileInput,
+      opts?: { referenceOnly?: boolean; mainOnly?: boolean }
+    ) => {
       const normalizedEntries: Array<{ file: File; relativePath: string }> = Array.from(
         fileList as ArrayLike<File | { file: File; relativePath?: string }>
       ).map((entry) => {
@@ -2942,7 +2962,7 @@ export default function App() {
           : 'Please select .xlsx, .xls, .csv, or .zip files.';
         setCombineError(message);
         if (opts?.referenceOnly) {
-          setStagedCombinerFiles((prev) => prev.filter((it) => it.role === 'main'));
+          setPendingRequiredFiles({});
           setExtraFolderStatus({
             kind: 'error',
             folderName: null,
@@ -2955,15 +2975,24 @@ export default function App() {
         return;
       }
 
+      const toFileExt = (name: string): 'xlsx' | 'xls' | 'csv' => {
+        const lower = name.toLowerCase();
+        return lower.endsWith('.csv') ? 'csv' : lower.endsWith('.xls') ? 'xls' : 'xlsx';
+      };
+
       const { classifyReferenceFileRole, pickThreeReferenceFilesFromList } =
         await loadLeadStatusMapping();
       const keepFixed =
         allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
 
-      let toStage: Array<{
+      const reqIncoming: Array<{
         file: File;
         relativePath: string;
-        role: StagedImportFile['role'];
+        role: OrganizerCohortRole;
+      }> = [];
+      const mainIncoming: Array<{
+        file: File;
+        relativePath: string;
       }> = [];
 
       if (opts?.referenceOnly) {
@@ -2982,7 +3011,7 @@ export default function App() {
         for (const slot of EXTRA_REQUIRED_FILE_SLOTS) {
           const pickedFile = picked[slot.role];
           if (pickedFile) {
-            toStage.push({
+            reqIncoming.push({
               file: pickedFile,
               relativePath:
                 pathByFile.get(pickedFile) ||
@@ -2995,8 +3024,8 @@ export default function App() {
         if (Object.keys(picked.matchedPaths).length > 0) {
           setExtraFolderPaths((prev) => ({ ...prev, ...picked.matchedPaths }));
         }
-        if (toStage.length === 0) {
-          setStagedCombinerFiles((prev) => prev.filter((it) => it.role === 'main'));
+        if (reqIncoming.length === 0) {
+          setPendingRequiredFiles({});
           const sampleBad = [...picked.otherFiles, ...invalidExtFiles.map((e) => e.file)]
             .slice(0, 3)
             .map((f) => f.name)
@@ -3018,7 +3047,7 @@ export default function App() {
           return;
         }
 
-        const stagedRoles = new Set(toStage.map((item) => item.role));
+        const stagedRoles = new Set(reqIncoming.map((item) => item.role));
         const missingRoles = EXTRA_REQUIRED_FILE_SLOTS.map((slot) => slot.role).filter(
           (role) =>
             !stagedRoles.has(role) &&
@@ -3032,13 +3061,13 @@ export default function App() {
           setExtraFolderStatus({
             kind: 'success',
             folderName: picked.folderName,
-            message: `${folderPrefix}Selected ${toStage.length} required data file${toStage.length === 1 ? '' : 's'} — click Upload to import.`,
+            message: `${folderPrefix}Selected ${reqIncoming.length} required data file${reqIncoming.length === 1 ? '' : 's'} — click Upload to import.`,
             missingRoles: [],
             scannedSpreadsheetCount: validEntries.length,
           });
         } else {
           const parts: string[] = [
-            `${folderPrefix}Selected ${toStage.length} required data file${toStage.length === 1 ? '' : 's'}`,
+            `${folderPrefix}Selected ${reqIncoming.length} required data file${reqIncoming.length === 1 ? '' : 's'}`,
           ];
           if (missingRoles.length > 0) {
             parts.push(
@@ -3056,87 +3085,141 @@ export default function App() {
             scannedSpreadsheetCount: validEntries.length,
           });
         }
+      } else if (opts?.mainOnly) {
+        // Selected Files ("Select File" / "Choose File") ALWAYS go to the Call Details bucket.
+        for (const entry of validEntries) {
+          mainIncoming.push(entry);
+        }
       } else {
+        // Drag-and-drop fallback: keep detected reference files and Call Details files in their separate buckets.
         for (const entry of validEntries) {
           const refRole = classifyReferenceFileRole(entry.file.name);
           if (refRole === 'allCityCold') {
             if (keepFixed) continue;
-            toStage.push({ ...entry, role: 'allCityCold' });
+            reqIncoming.push({ ...entry, role: 'allCityCold' });
           } else if (refRole && refRole !== 'ordered') {
-            toStage.push({ ...entry, role: refRole });
+            reqIncoming.push({ ...entry, role: refRole });
           } else {
-            toStage.push({ ...entry, role: 'main' });
+            mainIncoming.push(entry);
           }
         }
       }
 
-      if (toStage.length === 0) {
+      if (reqIncoming.length === 0 && mainIncoming.length === 0) {
         showToast('No new eligible files found to add.');
         return;
       }
 
       setCombineError(null);
-      let addedCount = 0;
-      let skippedDupes = 0;
-      setStagedCombinerFiles((prev) => {
-        const hasMainIncoming = toStage.some((entry) => entry.role === 'main');
-        const base = opts?.referenceOnly
-          ? prev.filter((it) => it.role === 'main')
-          : activeTabRef.current === 'organizer' && hasMainIncoming
-            ? prev.filter((it) => it.role !== 'main')
-            : prev;
-        const seen = new Set(
-          base.map((it) => `${it.relativePath}|${it.file.size}|${it.file.lastModified}`)
-        );
-        const next = [...base];
-        for (const entry of toStage) {
-          const sig = `${entry.relativePath}|${entry.file.size}|${entry.file.lastModified}`;
-          if (seen.has(sig)) {
-            skippedDupes++;
-            continue;
+      let reqAddedCount = 0;
+      if (reqIncoming.length > 0) {
+        setPendingRequiredFiles((prev) => {
+          const next: Partial<Record<OrganizerCohortRole, StagedImportFile>> = opts?.referenceOnly
+            ? {}
+            : { ...prev };
+          for (const entry of reqIncoming) {
+            next[entry.role] = {
+              id: `staged_req_${++stagedIdCounterRef.current}_${Date.now()}`,
+              file: entry.file,
+              relativePath: entry.relativePath,
+              fileExt: toFileExt(entry.file.name),
+              role: entry.role,
+            };
+            reqAddedCount++;
           }
-          seen.add(sig);
-          const lower = entry.file.name.toLowerCase();
-          const fileExt: 'xlsx' | 'xls' | 'csv' = lower.endsWith('.csv')
-            ? 'csv'
-            : lower.endsWith('.xls')
-              ? 'xls'
-              : 'xlsx';
-          next.push({
-            id: `staged_${++stagedIdCounterRef.current}_${Date.now()}`,
-            file: entry.file,
-            relativePath: entry.relativePath,
-            fileExt,
-            role: entry.role,
-          });
-          addedCount++;
-        }
-        return next;
-      });
+          return next;
+        });
+      }
+
+      let mainAddedCount = 0;
+      let skippedDupes = 0;
+      if (mainIncoming.length > 0) {
+        setPendingCallDetailsFiles((prev) => {
+          const base = activeTabRef.current === 'organizer' ? [] : prev;
+          const seen = new Set(
+            base.map((it) => `${it.relativePath}|${it.file.size}|${it.file.lastModified}`)
+          );
+          const next = [...base];
+          for (const entry of mainIncoming) {
+            const sig = `${entry.relativePath}|${entry.file.size}|${entry.file.lastModified}`;
+            if (seen.has(sig)) {
+              skippedDupes++;
+              continue;
+            }
+            seen.add(sig);
+            next.push({
+              id: `staged_main_${++stagedIdCounterRef.current}_${Date.now()}`,
+              file: entry.file,
+              relativePath: entry.relativePath,
+              fileExt: toFileExt(entry.file.name),
+              role: 'main',
+            });
+            mainAddedCount++;
+          }
+          return next;
+        });
+      }
 
       if (opts?.referenceOnly) {
         showToast(
-          `Detected ${toStage.length} required file${toStage.length === 1 ? '' : 's'} — select a main file and click Upload`
+          `Selected ${reqAddedCount} required data file${reqAddedCount === 1 ? '' : 's'} — click Upload to import`
         );
-      } else if (addedCount > 0) {
+      } else if (mainAddedCount > 0 && reqAddedCount > 0) {
         showToast(
-          `Added ${addedCount} ${addedCount === 1 ? 'file' : 'files'} to pending queue${
+          `Selected ${reqAddedCount} required and ${mainAddedCount} Call Details ${mainAddedCount === 1 ? 'file' : 'files'} — click Upload to import`
+        );
+      } else if (mainAddedCount > 0) {
+        showToast(
+          `Added ${mainAddedCount} ${mainAddedCount === 1 ? 'file' : 'files'} to Call Details${
             skippedDupes > 0 ? ` (${skippedDupes} duplicate skipped)` : ''
           } — click Upload to import`
         );
+      } else if (reqAddedCount > 0) {
+        showToast(
+          `Added ${reqAddedCount} required data ${reqAddedCount === 1 ? 'file' : 'files'} — click Upload to import`
+        );
       } else if (skippedDupes > 0) {
-        showToast('Selected file(s) are already in the pending queue.');
+        showToast('Selected file(s) are already in Call Details.');
       }
     },
     [showToast]
   );
 
   const handleRemoveStagedFile = useCallback((id: string) => {
-    setStagedCombinerFiles((prev) => prev.filter((it) => it.id !== id));
+    setPendingCallDetailsFiles((prev) => prev.filter((it) => it.id !== id));
+    setPendingRequiredFiles((prev) => {
+      let changed = false;
+      const next: Partial<Record<OrganizerCohortRole, StagedImportFile>> = {};
+      for (const [role, item] of Object.entries(prev) as Array<
+        [OrganizerCohortRole, StagedImportFile | undefined]
+      >) {
+        if (!item) continue;
+        if (item.id === id) {
+          changed = true;
+          continue;
+        }
+        next[role] = item;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const handleClearPendingRequiredFiles = useCallback(() => {
+    setPendingRequiredFiles({});
+    if (!hasAnyReferenceFileLoaded(referenceFilesRef.current)) {
+      setExtraFolderName(null);
+      setExtraFolderPaths({});
+      setExtraFolderStatus(null);
+    }
+  }, []);
+
+  const handleClearPendingCallDetailsFiles = useCallback(() => {
+    setPendingCallDetailsFiles([]);
   }, []);
 
   const handleClearStagedFiles = useCallback(() => {
-    setStagedCombinerFiles([]);
+    setPendingRequiredFiles({});
+    setPendingCallDetailsFiles([]);
     setCombineError(null);
     if (!hasAnyReferenceFileLoaded(referenceFilesRef.current)) {
       setExtraFolderName(null);
@@ -3146,52 +3229,56 @@ export default function App() {
   }, []);
 
   const handleUploadStagedFiles = useCallback(() => {
-    const queue = stagedCombinerFilesRef.current;
-    if (queue.length === 0) return;
+    const reqSnapshot = pendingRequiredFilesRef.current;
+    const mainSnapshot = pendingCallDetailsFilesRef.current;
+
+    const reqEntries = (
+      Object.entries(reqSnapshot) as Array<[OrganizerCohortRole, StagedImportFile | undefined]>
+    ).filter((entry): entry is [OrganizerCohortRole, StagedImportFile] => Boolean(entry[1]));
+
+    if (reqEntries.length === 0 && mainSnapshot.length === 0) return;
 
     const keepFixed =
       allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
 
-    const refItems: Partial<Record<OrganizerCohortRole, StagedImportFile>> = {};
-    const regularFiles: File[] = [];
+    const refToUpload: Array<[OrganizerCohortRole, StagedImportFile]> = [];
     let detectedFolderName: string | null = null;
     const updatedPaths: ExtraFolderPathsMap = {};
 
-    for (const item of queue) {
+    for (const [role, item] of reqEntries) {
+      if (role === 'allCityCold' && keepFixed) continue;
       if (!detectedFolderName && item.relativePath.includes('/')) {
         const root = item.relativePath.split('/')[0]?.trim();
         if (root) detectedFolderName = root;
       }
-      if (item.role === 'allCityCold') {
-        if (!keepFixed) {
-          refItems.allCityCold = item;
-          updatedPaths.allCityCold = item.relativePath;
-        }
-      } else if (item.role !== 'main') {
-        refItems[item.role] = item;
-        updatedPaths[item.role] = item.relativePath;
-      } else {
-        regularFiles.push(item.file);
-      }
+      refToUpload.push([role, item]);
+      updatedPaths[role] = item.relativePath;
     }
 
-    setStagedCombinerFiles([]);
-    if (detectedFolderName && Object.keys(refItems).length > 0) {
+    const regularFiles = mainSnapshot.map((item) => item.file);
+
+    // Clear each bucket independently before dispatching uploads
+    if (reqEntries.length > 0) {
+      setPendingRequiredFiles({});
+    }
+    if (mainSnapshot.length > 0) {
+      setPendingCallDetailsFiles([]);
+    }
+
+    if (detectedFolderName && refToUpload.length > 0) {
       setExtraFolderName(detectedFolderName);
     }
     if (Object.keys(updatedPaths).length > 0) {
       setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
     }
-    (Object.entries(refItems) as Array<[OrganizerCohortRole, StagedImportFile]>).forEach(
-      ([role, item]) => {
-        if (item) handleLoadReferenceFile(role, item.file);
-      }
-    );
+    for (const [role, item] of refToUpload) {
+      handleLoadReferenceFile(role, item.file);
+    }
     if (regularFiles.length > 0) {
       if (activeTabRef.current === 'organizer') {
         handleFileSelected(regularFiles[0]);
       } else {
-        void handleAddCombinerFiles(regularFiles);
+        void handleAddCombinerFiles(regularFiles, { skipReferenceRouting: true });
       }
     }
   }, [handleAddCombinerFiles, handleFileSelected, handleLoadReferenceFile]);
@@ -4174,6 +4261,7 @@ export default function App() {
                 setErrorColumns(res.columns);
                 setErrorRows(res.errorRows);
                 setTotalErrors(res.totalErrors);
+                totalErrorsRef.current = res.totalErrors;
                 setTotalRowsScanned(res.totalRowsScanned);
                 setErrorsCapped(res.capped);
                 setErrorFileSummaries(res.fileErrorSummaries ?? []);
@@ -4354,6 +4442,9 @@ export default function App() {
           totalFiles,
           startedAt,
         });
+        if (totalErrorsRef.current > 0) {
+          setOpenErrorsSignal((s) => s + 1);
+        }
         await yieldTick();
       } finally {
         if (token === combineAllTokenRef.current) {
@@ -4807,6 +4898,11 @@ export default function App() {
 
   const singleWrapupMappedCount = Object.keys(singleWrapupMap).length;
   const combinerWrapupMappedCount = Object.keys(combinerWrapupMap).length;
+  const pendingRequiredCount = Object.values(pendingRequiredFiles).filter(Boolean).length;
+  const hasPendingSelections = pendingRequiredCount > 0 || pendingCallDetailsFiles.length > 0;
+  const isTabErrorBlocked =
+    (activeTab === 'combiner' && combinerFiles.length > 0 && hasScannedErrors && totalErrors > 0) ||
+    (activeTab === 'organizer' && Boolean(meta) && hasScannedSingleErrors && singleErrorRowCount > 0);
 
   return (
     <div className="h-screen w-full flex flex-col bg-[#f6f8fa] text-[#0f172a] overflow-hidden">
@@ -4815,6 +4911,7 @@ export default function App() {
         <nav aria-label="Workspace pages" className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            disabled={isTabErrorBlocked}
             onPointerEnter={() => {
               void import('./components/TsCallDetailsCombineView');
             }}
@@ -4822,7 +4919,7 @@ export default function App() {
               void import('./components/TsCallDetailsCombineView');
             }}
             onClick={() => handleSwitchTab('tsCallCombine')}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
               activeTab === 'tsCallCombine'
                 ? 'bg-[#15803d] text-white shadow-sm'
                 : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
@@ -4834,6 +4931,7 @@ export default function App() {
 
           <button
             type="button"
+            disabled={isTabErrorBlocked && activeTab !== 'organizer'}
             onPointerEnter={() => {
               prefetchOrganizerChunks();
               void ensureDefaultWrapupMappingLoaded();
@@ -4847,7 +4945,7 @@ export default function App() {
               void ensureDefaultWrapupMappingLoaded();
               handleSwitchTab('organizer');
             }}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
               activeTab === 'organizer'
                 ? 'bg-[#15803d] text-white shadow-sm'
                 : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
@@ -4859,6 +4957,7 @@ export default function App() {
 
           <button
             type="button"
+            disabled={isTabErrorBlocked && activeTab !== 'combiner'}
             onPointerEnter={() => {
               prefetchCombinerChunks();
             }}
@@ -4869,7 +4968,7 @@ export default function App() {
               prefetchCombinerChunks();
               handleSwitchTab('combiner');
             }}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
               activeTab === 'combiner'
                 ? 'bg-[#15803d] text-white shadow-sm'
                 : 'bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a]'
@@ -4988,13 +5087,14 @@ export default function App() {
             <button
               type="button"
               disabled={
-                !meta &&
-                !isParsing &&
-                !parseError &&
-                stagedCombinerFiles.length === 0 &&
-                !hasAnyReferenceFileLoaded(referenceFiles) &&
-                !hasAnyReferenceFileLoaded(referenceLoading) &&
-                !extraFolderStatus
+                isTabErrorBlocked ||
+                (!meta &&
+                  !isParsing &&
+                  !parseError &&
+                  !hasPendingSelections &&
+                  !hasAnyReferenceFileLoaded(referenceFiles) &&
+                  !hasAnyReferenceFileLoaded(referenceLoading) &&
+                  !extraFolderStatus)
               }
               onClick={handleReset}
               title="Reset tab & remove uploaded file"
@@ -5007,17 +5107,18 @@ export default function App() {
             <button
               type="button"
               disabled={
-                combinerFiles.length === 0 &&
-                stagedCombinerFiles.length === 0 &&
-                !hasAnyReferenceFileLoaded(referenceFiles) &&
-                !hasAnyReferenceFileLoaded(referenceLoading) &&
-                !extraFolderStatus &&
-                !combineError &&
-                !isCombining &&
-                !isCombiningAll &&
-                !isScanningErrors &&
-                !isBuildingCustomerMapping &&
-                !activeAllExportKey
+                isTabErrorBlocked ||
+                (combinerFiles.length === 0 &&
+                  !hasPendingSelections &&
+                  !hasAnyReferenceFileLoaded(referenceFiles) &&
+                  !hasAnyReferenceFileLoaded(referenceLoading) &&
+                  !extraFolderStatus &&
+                  !combineError &&
+                  !isCombining &&
+                  !isCombiningAll &&
+                  !isScanningErrors &&
+                  !isBuildingCustomerMapping &&
+                  !activeAllExportKey)
               }
               onClick={handleClearCombinerFiles}
               title="Reset tab & remove all uploaded and reference files"
@@ -5054,9 +5155,12 @@ export default function App() {
         >
           <CombinerView
             files={combinerFiles}
-            stagedFiles={stagedCombinerFiles}
+            pendingRequiredFiles={pendingRequiredFiles}
+            pendingCallDetailsFiles={pendingCallDetailsFiles}
             onStageFiles={handleStageCombinerFiles}
             onRemoveStagedFile={handleRemoveStagedFile}
+            onClearPendingRequiredFiles={handleClearPendingRequiredFiles}
+            onClearPendingCallDetailsFiles={handleClearPendingCallDetailsFiles}
             onClearStagedFiles={handleClearStagedFiles}
             onUploadStagedFiles={handleUploadStagedFiles}
             uploadCompleted={uploadCompleted}
@@ -5203,7 +5307,9 @@ export default function App() {
             onSelectRequiredDataFolder={(files) =>
               void handleStageCombinerFiles(files, { referenceOnly: true })
             }
-            stagedFiles={stagedCombinerFiles}
+            pendingRequiredFiles={pendingRequiredFiles}
+            pendingCallDetailsFiles={pendingCallDetailsFiles}
+            onRemoveStagedFile={handleRemoveStagedFile}
             onStageFiles={handleStageCombinerFiles}
             onUploadStagedFiles={handleUploadStagedFiles}
             onClearStagedFiles={handleClearStagedFiles}
@@ -5314,7 +5420,9 @@ export default function App() {
             onUploadReferenceFile={handleLoadReferenceFile}
             onClearReferenceFile={handleClearReferenceFile}
             onSelectReferenceFolder={handleSelectReferenceFolder}
-            stagedFiles={stagedCombinerFiles}
+            pendingRequiredFiles={pendingRequiredFiles}
+            pendingCallDetailsFiles={pendingCallDetailsFiles}
+            onRemoveStagedFile={handleRemoveStagedFile}
             onStageFiles={handleStageCombinerFiles}
             onUploadStagedFiles={handleUploadStagedFiles}
             onClearStagedFiles={handleClearStagedFiles}

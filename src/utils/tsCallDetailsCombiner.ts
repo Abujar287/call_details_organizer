@@ -8,6 +8,10 @@ import {
   parseDurationToSeconds,
 } from './formatters';
 import { MSISDN_HEADER_KEYS } from './customerSourceShared';
+import {
+  OLD_CUSTOMER_STATUS_SET,
+  computeFinalCustomerStatusCategory,
+} from './leadStatusMapping';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
 import { readSavedWrapupMapping } from './wrapupStorage';
 
@@ -367,21 +371,7 @@ export function renameCustomerStatusDetailsHeader(rawHeader: string): string {
   return trimmed;
 }
 
-export const OLD_CUSTOMER_STATUS_SET = new Set([
-  '0 served cold',
-  '1 served',
-  '2-5 served',
-  '6-10 served',
-  '11-20 served',
-  '20+ served',
-]);
-
-export function computeFinalCustomerStatusCategory(rawStatus: string | null | undefined): 'Old Customer' | 'AQN' {
-  if (!rawStatus) return 'AQN';
-  const cleaned = rawStatus.trim().replace(/\s+/g, ' ').toLowerCase();
-  if (!cleaned) return 'AQN';
-  return OLD_CUSTOMER_STATUS_SET.has(cleaned) ? 'Old Customer' : 'AQN';
-}
+export { OLD_CUSTOMER_STATUS_SET, computeFinalCustomerStatusCategory };
 
 function findCustomerStatusColIndex(headers: string[]): number {
   for (let c = 0; c < headers.length; c++) {
@@ -479,7 +469,7 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
       row[0] = computeFinalCustomerStatusCategory(statusVal);
     }
     if (!sampleValues[0] || sampleValues[0].length === 0) {
-      sampleValues[0] = ['Old Customer', 'AQN'];
+      sampleValues[0] = ['Old Customer', 'Acquisition Customer'];
     }
     return;
   }
@@ -498,7 +488,7 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
   }
 
   headers.unshift('Final');
-  sampleValues.unshift(['Old Customer', 'AQN']);
+  sampleValues.unshift(['Old Customer', 'Acquisition Customer']);
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
     const statusVal = statusColIdx >= 0 ? (row[statusColIdx] ?? '') : '';

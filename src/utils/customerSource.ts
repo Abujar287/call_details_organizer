@@ -519,7 +519,10 @@ export function buildCustomerSourceDataset(
     const existing = seenMap.get(mInt);
     if (existing) {
       duplicatesRemoved++;
-      if (allCitySeen.has(mInt)) overlapCount++;
+      if (allCitySeen.has(mInt)) {
+        overlapCount++;
+        continue;
+      }
       if (!existing.val && cleanVal) {
         rows[existing.idx][1] = cleanVal;
         existing.val = cleanVal;

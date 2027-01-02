@@ -38,6 +38,7 @@ import {
   classifyFinalLeadMapping,
   computeBaseAnswerRatioTier,
   computeCustomerLevel,
+  computeFinalCustomerStatusCategory,
   getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
   isZeroServeColdCohort,
@@ -3607,6 +3608,7 @@ async function combineMultipleFiles(
 
   const totalColCount = unifiedHeaders.length;
   const unifiedMsisdnIdx = findMsisdnColIndex(unifiedHeaders);
+  const mappingCols = findCombinerMappingCols(unifiedHeaders);
   const { dtColIndex, dateColIndex } = findCombinerDateTimeCols(unifiedHeaders);
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
   const outDisplay = new Array<string>(totalColCount);
@@ -4104,6 +4106,7 @@ async function combineMultipleFiles(
       }
       const rec = records[r];
       const aligned = JSON.parse(decoder.decode(rec.bytes.subarray(rec.start, rec.end))) as string[];
+      applyCustomerMappingToRowArrays(aligned, mappingCols);
       const fm = perFileMetas[rec.fileIdx];
       const ov = hasOverrides ? overrides![`${files[rec.fileIdx].id}:${rec.rowSeq}`] : undefined;
       let dedupCells: string[];
@@ -5552,7 +5555,8 @@ async function getCombinerPreviewPage(params: {
   const autoFixSig = autoFix
     ? `${autoFix.fixDateFromUniversal ? '1' : '0'}:${autoFix.fixHourFromUniversal ? '1' : '0'}:${autoFix.fixTypeErrors}`
     : '';
-  const baseSortSig = `${filesSig}::${applyRules ? '1' : '0'}::${overridesSig}::${wrapupSig}::${autoFixSig}`;
+  const refLookupSig = getReferenceLookupSig();
+  const baseSortSig = `${filesSig}::${applyRules ? '1' : '0'}::${overridesSig}::${wrapupSig}::${autoFixSig}::${refLookupSig}`;
   const planSig = `${baseSortSig}::${globalStrategy}::${customColsSig}`;
   const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
 
@@ -6041,6 +6045,7 @@ async function getCombinerPreviewPage(params: {
 
   const plan = combinedPreviewPlanCache!;
   const totalColCount = plan.unifiedHeaders.length;
+  const mappingCols = findCombinerMappingCols(plan.outHeaders);
   const fileColToUnifieds = metas.map((m) =>
     m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
   );
@@ -6080,6 +6085,7 @@ async function getCombinerPreviewPage(params: {
 
     const ov = hasOverrides ? overrides![`${meta.id}:${rIdx}`] : undefined;
     const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+    applyCustomerMappingToRowArrays(raw, mappingCols);
     const { cells, hasError } = toPreviewCells(
       raw,
       plan.perFileCols[fIdx],
@@ -6188,6 +6194,7 @@ async function getCombinerPreviewPage(params: {
         }
         const ov = hasOverrides ? overrides![`${meta.id}:${physIdx}`] : undefined;
         const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        applyCustomerMappingToRowArrays(raw, mappingCols);
         let searchCells: string[];
         if (applyRules) {
           evaluateRowToDisplayArray(
@@ -6266,6 +6273,7 @@ async function getCombinerPreviewPage(params: {
               }
               const ov = hasOverrides ? overrides![`${meta.id}:${curPhys}`] : undefined;
               const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+              applyCustomerMappingToRowArrays(raw, mappingCols);
               let searchCells: string[];
               if (applyRules) {
                 evaluateRowToDisplayArray(
@@ -6638,6 +6646,133 @@ function resolveLeadStatusCached(raw: string): { mapped: string; matched: boolea
   return res;
 }
 
+interface CombinerMappingCols {
+  msisdnIdx: number;
+  leadStatusIdx: number;
+  finalIdx: number;
+}
+
+function findCombinerMappingCols(headers: string[]): CombinerMappingCols {
+  let msisdnIdx = -1;
+  let leadStatusIdx = -1;
+  let finalIdx = -1;
+  for (let i = 0; i < headers.length; i++) {
+    const k = normKey(headers[i]);
+    const lower = headers[i].trim().toLowerCase();
+    if (
+      msisdnIdx < 0 &&
+      (k === 'msisdn' || k === 'phonenumber' || k === 'mobile' || k === 'phone' || k === 'contactnumber')
+    ) {
+      msisdnIdx = i;
+    } else if (
+      leadStatusIdx < 0 &&
+      (k === 'leadstatus' ||
+        k === 'customerstatusdetails' ||
+        k === 'finalcustomerstatus' ||
+        k === 'customerstatus' ||
+        lower === 'lead_status' ||
+        lower === 'lead status')
+    ) {
+      leadStatusIdx = i;
+    } else if (finalIdx < 0 && (k === 'final' || lower === 'final')) {
+      finalIdx = i;
+    }
+  }
+  return { msisdnIdx, leadStatusIdx, finalIdx };
+}
+
+function getReferenceLookupSig(): string {
+  const acc = referenceLookups.allCityCold;
+  const mc = referenceLookups.mainCohort;
+  const accSig = acc ? `${acc.fileName}:${acc.fileSize}:${acc.uniqueMsisdns}` : '';
+  const mcSig = mc ? `${mc.fileName}:${mc.fileSize}:${mc.uniqueMsisdns}` : '';
+  return `${accSig}|${mcSig}`;
+}
+
+function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
+  inRef: boolean;
+  status: string;
+} {
+  const accRef = referenceLookups.allCityCold;
+  const mcRef = referenceLookups.mainCohort;
+  if (!accRef && !mcRef) return { inRef: false, status: '' };
+
+  const norm = normalizeJoinMsisdn(rawMsisdn);
+  const keys = { num: norm.numKey, str: norm.strKey, tail: norm.tail10NumKey };
+  if (keys.num === null && keys.str === null) {
+    return { inRef: false, status: 'Created=0' };
+  }
+
+  // Priority 1: All City Cold (Lead Source). If MSISDN exists in All City Cold, strictly drop Main Cohort.
+  if (accRef !== null && hasMsisdnInRef(accRef, keys)) {
+    let coldLeadSource = '';
+    if (accRef.hasLeadSourceCol) {
+      coldLeadSource = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
+    }
+    if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasLeadStatusCol) {
+      coldLeadSource = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
+    }
+    if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasStatusDetailsCol) {
+      coldLeadSource = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
+    }
+    const cleanCold = coldLeadSource.trim();
+    return {
+      inRef: true,
+      status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'Created=0',
+    };
+  }
+
+  // Priority 2: Main Cohort (Customer Status Details fallback when MSISDN is NOT in All City Cold).
+  if (mcRef !== null && hasMsisdnInRef(mcRef, keys)) {
+    let mcStatusDetails = '';
+    let mcLeadSource = '';
+    if (mcRef.hasStatusDetailsCol) {
+      mcStatusDetails = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
+    }
+    if (mcRef.hasLeadSourceCol) {
+      mcLeadSource = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
+    }
+    if ((!mcLeadSource || isNullLikeValue(mcLeadSource)) && mcRef.hasLeadStatusCol) {
+      mcLeadSource = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
+    }
+    const cleanMcStatus = mcStatusDetails.trim();
+    const cleanMcLead = mcLeadSource.trim();
+    if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+      return { inRef: true, status: cleanMcStatus };
+    }
+    if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+      return { inRef: true, status: cleanMcLead };
+    }
+    return { inRef: true, status: 'Created=0' };
+  }
+
+  return { inRef: false, status: 'Created=0' };
+}
+
+function applyCustomerMappingToRowArrays(
+  row: string[],
+  cols: CombinerMappingCols
+): void {
+  if (cols.leadStatusIdx < 0 && cols.finalIdx < 0) return;
+
+  const hasMappingRef =
+    referenceLookups.allCityCold !== null || referenceLookups.mainCohort !== null;
+
+  let effectiveLeadStatus = cols.leadStatusIdx >= 0 ? (row[cols.leadStatusIdx] ?? '') : '';
+
+  if (hasMappingRef && cols.msisdnIdx >= 0) {
+    const resolved = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
+    effectiveLeadStatus = resolved.status;
+    if (cols.leadStatusIdx >= 0) {
+      row[cols.leadStatusIdx] = effectiveLeadStatus;
+    }
+  }
+
+  if (cols.finalIdx >= 0) {
+    row[cols.finalIdx] = computeFinalCustomerStatusCategory(effectiveLeadStatus);
+  }
+}
+
 function normalizeJoinMsisdn(raw: string): {
   numKey: number | null;
   strKey: string | null;
@@ -6865,22 +7000,27 @@ function resolveJoinedFieldsForRow(
       }
     }
 
-    const cleanCold = coldLeadSource.trim();
-    const cleanMcStatus = mcStatusDetails.trim();
-    const cleanMcLead = mcLeadSource.trim();
+    const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, keys);
 
     // Customer_Status_Details column:
-    // 1st check All City Cold Lead Source
-    // 2nd fallback to Main Cohort status/details
+    // Strict deduplication priority:
+    // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
+    // 2nd: Main Cohort status/details fallback
     // Otherwise 'Created=0'
-    if (cleanCold && !isNullLikeValue(cleanCold)) {
-      customerStatusDetails = cleanCold;
-    } else if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
-      customerStatusDetails = cleanMcStatus;
-    } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
-      customerStatusDetails = cleanMcLead;
+    if (inAllCityCold) {
+      const cleanCold = coldLeadSource.trim();
+      customerStatusDetails =
+        cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'Created=0';
     } else {
-      customerStatusDetails = 'Created=0';
+      const cleanMcStatus = mcStatusDetails.trim();
+      const cleanMcLead = mcLeadSource.trim();
+      if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+        customerStatusDetails = cleanMcStatus;
+      } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+        customerStatusDetails = cleanMcLead;
+      } else {
+        customerStatusDetails = 'Created=0';
+      }
     }
 
     // DND fallback from reference files
@@ -7356,13 +7496,16 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         coldLeadSource = lookupRefString(accRef!, accRef!.statusDetailsNums, accRef!.statusDetailsStrs, rowKeys);
       }
 
+      const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, rowKeys);
+
       // Customer_Status_Details:
-      // 1st check All City Cold Lead Source
-      // 2nd fallback to Main Cohort (Status Details or Lead Source)
+      // Strict deduplication priority:
+      // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
+      // 2nd: Main Cohort (Status Details or Lead Source) fallback
       // Otherwise 'Created=0'
-      const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
-      if (cleanCold) {
-        customerStatusDetails = cleanCold;
+      if (inAllCityCold) {
+        const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
+        customerStatusDetails = cleanCold || 'Created=0';
       } else {
         const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
         if (cleanMcStatus) {
@@ -11698,6 +11841,7 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     excelSheets: isCsv ? undefined : refExcelSheets,
   };
   clearLeadStatusResolveCache();
+  combinerColUniqueValuesCache = null;
 
   if (customerMappingCache) {
     syncOrderedStatsOnStore(customerMappingCache);
@@ -11710,6 +11854,7 @@ function clearReferenceFile(role: ReferenceFileRole) {
   referenceLookups[role] = null;
   referencePreviewCache[role] = null;
   clearLeadStatusResolveCache();
+  combinerColUniqueValuesCache = null;
   if (customerMappingCache) {
     syncOrderedStatsOnStore(customerMappingCache);
   }
@@ -12719,7 +12864,8 @@ async function getCombinerColumnUniqueValues(params: {
   const autoFixSig = autoFix
     ? `${autoFix.fixDateFromUniversal ? 1 : 0}${autoFix.fixHourFromUniversal ? 1 : 0}:${autoFix.fixTypeErrors}`
     : '';
-  const sig = `${plan.sig}::${applyRules ? 1 : 0}::${globalStrategy}::${ovCount}::${wrapSig}::${autoFixSig}`;
+  const refLookupSig = getReferenceLookupSig();
+  const sig = `${plan.sig}::${applyRules ? 1 : 0}::${globalStrategy}::${ovCount}::${wrapSig}::${autoFixSig}::${refLookupSig}`;
 
   if (!combinerColUniqueValuesCache || combinerColUniqueValuesCache.sig !== sig) {
     combinerColUniqueValuesCache = { sig, valuesByCol: new Map() };
@@ -12742,6 +12888,7 @@ async function getCombinerColumnUniqueValues(params: {
     metas.push(await ensureCombinerFileIndexed(files[f].id, files[f].file));
   }
   const totalColCount = plan.unifiedHeaders.length;
+  const mappingCols = findCombinerMappingCols(plan.outHeaders);
   const fileColToUnifieds = metas.map((m) =>
     m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
   );
@@ -12797,6 +12944,7 @@ async function getCombinerColumnUniqueValues(params: {
         }
         const ov = hasOverrides ? overrides![`${meta.id}:${physIdx}`] : undefined;
         const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        applyCustomerMappingToRowArrays(raw, mappingCols);
         if (applyRules) {
           evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap, autoFix, ov);
           recordVal(outDisplay[colIdx] ?? '');
@@ -12847,6 +12995,7 @@ async function getCombinerColumnUniqueValues(params: {
               const ovKeyIdx = plan.rowIndices[gMatch] ?? curPhys;
               const ov = hasOverrides ? overrides![`${meta.id}:${ovKeyIdx}`] : undefined;
               const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+              applyCustomerMappingToRowArrays(raw, mappingCols);
               if (applyRules) {
                 evaluateRowToDisplayArray(raw, fileCols, globalStrategy, fileTimeCtx, outDisplay, wrapupMap, autoFix, ov);
                 recordVal(outDisplay[colIdx] ?? '');
@@ -13911,6 +14060,7 @@ async function previewAllFilesItem(params: {
       const fileColToUnifieds = metas.map((m) =>
         m.headers.map((h) => plan.unifiedKeyMap.get(normKey(h) || h.toLowerCase()) ?? -1)
       );
+      const rawZipMappingCols = findCombinerMappingCols(plan.unifiedHeaders);
       const { safePage, start, end, truncated } = getSliceRange(plan.totalUniqueRows);
       const rows: string[][] = [];
       for (let g = start; g < end; g++) {
@@ -13941,6 +14091,7 @@ async function previewAllFilesItem(params: {
         }
         const ov = hasOverrides ? overrides![`${meta.id}:${rIdx}`] : undefined;
         const raw = ov ? applyRowOverride(aligned, ov) : aligned;
+        applyCustomerMappingToRowArrays(raw, rawZipMappingCols);
         const { cells } = toPreviewCells(
           raw,
           plan.perFileCols[fIdx],

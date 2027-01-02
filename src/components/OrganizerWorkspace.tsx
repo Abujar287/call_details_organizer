@@ -63,7 +63,6 @@ const OrganizerPanelFallback = (
 );
 import {
   ExtraRequiredFilesSection,
-  PendingSelectionSection,
 } from './RequiredFilesTables';
 import type {
   CustomerMappingExportProgressState,
@@ -197,8 +196,13 @@ export interface OrganizerWorkspaceProps {
   onUploadReferenceFile: (role: OrganizerCohortRole, file: File) => void;
   onClearReferenceFile: (role: OrganizerCohortRole) => void;
   onSelectReferenceFolder: (files: FileList | File[]) => void;
-  stagedFiles?: StagedImportFile[];
-  onStageFiles?: (files: FileList | File[], opts?: { referenceOnly?: boolean }) => void;
+  pendingRequiredFiles?: Partial<Record<OrganizerCohortRole, StagedImportFile>>;
+  pendingCallDetailsFiles?: StagedImportFile[];
+  onRemoveStagedFile?: (id: string) => void;
+  onStageFiles?: (
+    files: FileList | File[],
+    opts?: { referenceOnly?: boolean; mainOnly?: boolean }
+  ) => void;
   onUploadStagedFiles?: () => void;
   onClearStagedFiles?: () => void;
   extraFolderPaths?: Partial<Record<OrganizerCohortRole, string>>;
@@ -322,7 +326,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onUploadReferenceFile: _onUploadReferenceFile,
   onClearReferenceFile: _onClearReferenceFile,
   onSelectReferenceFolder,
-  stagedFiles = [],
+  pendingRequiredFiles = {},
+  pendingCallDetailsFiles = [],
+  onRemoveStagedFile,
   onStageFiles,
   onUploadStagedFiles,
   onClearStagedFiles,
@@ -360,22 +366,13 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
     return 'webkitdirectory' in probe;
   }, []);
 
-  const stagedMainFiles = useMemo(
-    () => stagedFiles.filter((f) => f.role === 'main'),
-    [stagedFiles]
+  const pendingRequiredCount = useMemo(
+    () => Object.values(pendingRequiredFiles).filter(Boolean).length,
+    [pendingRequiredFiles]
   );
-
-  const pendingReferenceFiles = useMemo(() => {
-    const map: Partial<Record<ExtraRequiredRole, StagedImportFile>> = {};
-    for (const item of stagedFiles) {
-      if (item.role !== 'main') {
-        map[item.role] = item;
-      }
-    }
-    return map;
-  }, [stagedFiles]);
-
+  const totalPendingCount = pendingRequiredCount + pendingCallDetailsFiles.length;
   const hasSingleErrors = hasScannedSingleErrors && singleErrorRowCount > 0;
+  const isErrorBlocked = hasSingleErrors;
 
   const handleOpenSubTab = (tab: OrganizerSubTab) => {
     onChangeSubTab(tab);
@@ -442,15 +439,17 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             aria-pressed={errorsOnly}
             onClick={onToggleErrorsOnly}
             title={
-              errorsOnly
-                ? 'Showing only rows with errors — click to show all rows'
-                : 'Filter table below to show only rows with errors'
+              isErrorBlocked
+                ? 'Errors detected — click to inspect error rows inside File Preview'
+                : errorsOnly
+                  ? 'Showing only rows with errors — click to show all rows'
+                  : 'Filter table below to show only rows with errors'
             }
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-              errorsOnly
-                ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
-                : singleErrorRowCount > 0
-                  ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+              isErrorBlocked
+                ? 'btn-error-blink'
+                : errorsOnly
+                  ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
                   : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
             }`}
           >
@@ -469,9 +468,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   : 'No errors detected to fix'
               }
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors ${
-                canFixSingleErrors
-                  ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer'
-                  : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed'
+                isErrorBlocked
+                  ? 'btn-error-blink cursor-pointer disabled:opacity-60'
+                  : canFixSingleErrors
+                    ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer'
+                    : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed'
               }`}
             >
               {isFixingSingleErrors ? (
@@ -483,58 +484,52 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setShowColumnFormatting((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-              showColumnFormatting
-                ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
-                : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>Column Formatting</span>
-          </button>
+          {!isErrorBlocked && (
+            <button
+              type="button"
+              onClick={() => setShowColumnFormatting((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                showColumnFormatting
+                  ? 'border-[#15803d] bg-[#ecfdf5] text-[#15803d]'
+                  : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Column Formatting</span>
+            </button>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={isExporting || singleErrorRowCount > 0}
-            title={
-              singleErrorRowCount > 0
-                ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
-                : undefined
-            }
-            onClick={onExportCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {isExporting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
-            ) : (
-              <Download className="h-3.5 w-3.5 text-[#15803d]" />
-            )}
-            <span>Export CSV</span>
-          </button>
-          <button
-            type="button"
-            disabled={isExporting || singleErrorRowCount > 0}
-            title={
-              singleErrorRowCount > 0
-                ? `Fix ${singleErrorRowCount.toLocaleString()} errors before exporting`
-                : undefined
-            }
-            onClick={onExportXlsx}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {isExporting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            <span>Export Excel</span>
-          </button>
-        </div>
+        {!isErrorBlocked && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={onExportCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isExporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#15803d]" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-[#15803d]" />
+              )}
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={onExportXlsx}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isExporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>Export Excel</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {exportError && (
@@ -572,7 +567,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         </div>
       )}
 
-      {showColumnFormatting ? (
+      {showColumnFormatting && !isErrorBlocked ? (
         <main className="flex-1 w-full flex flex-col lg:flex-row min-h-0 overflow-hidden">
           <Suspense fallback={OrganizerPanelFallback}>
             <SchemaPanel
@@ -611,7 +606,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
             if (onStageFiles) {
-              onStageFiles(snapshot);
+              onStageFiles(snapshot, { mainOnly: true });
             } else if (snapshot[0]) {
               onFileSelected(snapshot[0]);
             }
@@ -686,8 +681,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           ).map(({ id, label, icon: Icon }) => {
             const isActive = activeSubTab === id;
             const disabled =
-              (id === 'customerMapping' || id === 'combinedSummary') &&
-              !hasSourceFile;
+              (isErrorBlocked && id !== 'filePreview') ||
+              ((id === 'customerMapping' || id === 'combinedSummary') &&
+                !hasSourceFile);
             return (
               <button
                 key={id}
@@ -721,25 +717,69 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
         {activeSubTab === 'filesFolders' ? (
           /* FILES & FOLDERS TAB — Top actions: Required Data Folder + Choose File (left) | Upload (far right) */
           <div className="w-full px-6 py-5 space-y-5">
+            {isErrorBlocked && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-xs text-[#7f1d1d]"
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 text-[#b91c1c] shrink-0" />
+                  <span>
+                    {singleErrorRowCount.toLocaleString()} error row{singleErrorRowCount === 1 ? '' : 's'} detected. Resolve all errors before continuing.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeSubTab('filePreview');
+                      if (!errorsOnly) onToggleErrorsOnly();
+                    }}
+                    className="btn-error-blink inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>Error Preview</span>
+                  </button>
+                  {onFixAllSingleErrors && (
+                    <button
+                      type="button"
+                      disabled={!canFixSingleErrors}
+                      onClick={onFixAllSingleErrors}
+                      className="btn-error-blink inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                    >
+                      {isFixingSingleErrors ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wrench className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isFixingSingleErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  disabled={isErrorBlocked}
                   onClick={() =>
                     isDirectoryPickerSupported
                       ? refFolderInputRef.current?.click()
                       : refMultiFileFallbackRef.current?.click()
                   }
                   title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, and Manual Exclude List"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span>Required Data Folder</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isErrorBlocked}
                   onClick={() => replaceFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
                   <span>Choose File</span>
@@ -749,26 +789,27 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               <div className="flex items-center gap-2 ml-auto shrink-0">
                 <button
                   type="button"
-                  disabled={stagedFiles.length === 0 || isExportingCustomerMapping}
+                  disabled={isErrorBlocked || totalPendingCount === 0 || isExportingCustomerMapping}
                   onClick={() => onUploadStagedFiles?.()}
-                  title="Upload and process all selected files"
+                  title="Upload each section's pending items to its matching destination"
                   className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
-                    stagedFiles.length > 0 && !isExportingCustomerMapping
+                    !isErrorBlocked && totalPendingCount > 0 && !isExportingCustomerMapping
                       ? 'ring-2 ring-[#15803d]/25'
                       : ''
                   }`}
                 >
                   <Upload className="h-3.5 w-3.5" />
                   <span>
-                    {stagedFiles.length > 0 ? `Upload (${stagedFiles.length})` : 'Upload'}
+                    {totalPendingCount > 0 ? `Upload (${totalPendingCount})` : 'Upload'}
                   </span>
                 </button>
-                {stagedFiles.length > 0 && onClearStagedFiles && (
+                {totalPendingCount > 0 && onClearStagedFiles && (
                   <button
                     type="button"
+                    disabled={isErrorBlocked}
                     onClick={() => onClearStagedFiles()}
                     title="Clear pending selected files"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <X className="h-3.5 w-3.5" />
                     <span>Clear</span>
@@ -776,8 +817,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 )}
               </div>
             </div>
-
-            <PendingSelectionSection stagedFiles={stagedMainFiles} />
 
             {extraFolderStatus && (
               <div
@@ -811,7 +850,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               referenceLoading={referenceLoading}
               referenceProgress={referenceProgress}
               referenceErrors={referenceErrors}
-              pendingReferenceFiles={pendingReferenceFiles}
+              pendingReferenceFiles={pendingRequiredFiles}
               extraFolderPaths={extraFolderPaths}
               headerRight={
                 <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
@@ -877,6 +916,40 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                         {meta.isCountingRows ? ' (indexing…)' : ''}
                       </td>
                     </tr>
+                    {pendingCallDetailsFiles.map((item) => (
+                      <tr key={item.id} className="bg-[#fffbeb]/40 hover:bg-[#fffbeb]/70">
+                        <td className="px-4 py-3 font-medium text-[#0f172a]" title={item.relativePath}>
+                          <div className="flex items-center justify-between gap-2 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
+                              <span className="truncate max-w-[380px]">{item.file.name}</span>
+                              <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-1.5 py-0.5 text-[10px] font-semibold text-[#92400e] shrink-0">
+                                Pending
+                              </span>
+                            </div>
+                            {onRemoveStagedFile && !isErrorBlocked && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveStagedFile(item.id)}
+                                aria-label={`Remove ${item.file.name}`}
+                                className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer shrink-0"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
+                          {formatBytes(item.file.size)}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                          {item.fileExt.toUpperCase()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#92400e] whitespace-nowrap">
+                          Click Upload
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>

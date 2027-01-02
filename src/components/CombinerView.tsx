@@ -91,7 +91,6 @@ const CombinerPanelFallback = (
 );
 import {
   ExtraRequiredFilesSection,
-  PendingSelectionSection,
 } from './RequiredFilesTables';
 import { ElapsedTimer } from './ElapsedTimer';
 import {
@@ -214,12 +213,15 @@ export type StagedFileInput =
 
 interface CombinerViewProps {
   files: CombinerFileItem[];
-  stagedFiles?: StagedImportFile[];
+  pendingRequiredFiles?: Partial<Record<ExtraRequiredRole, StagedImportFile>>;
+  pendingCallDetailsFiles?: StagedImportFile[];
   onStageFiles?: (
     fileList: StagedFileInput,
-    opts?: { referenceOnly?: boolean }
+    opts?: { referenceOnly?: boolean; mainOnly?: boolean }
   ) => void;
   onRemoveStagedFile?: (id: string) => void;
+  onClearPendingRequiredFiles?: () => void;
+  onClearPendingCallDetailsFiles?: () => void;
   onClearStagedFiles?: () => void;
   onUploadStagedFiles?: () => void;
   uploadCompleted?: boolean;
@@ -630,9 +632,12 @@ function buildDateRangeExportBaseName(files: CombinerFileItem[], fallback: strin
 
 export const CombinerView: React.FC<CombinerViewProps> = ({
   files,
-  stagedFiles = [],
+  pendingRequiredFiles = {},
+  pendingCallDetailsFiles = [],
   onStageFiles,
-  onRemoveStagedFile: _onRemoveStagedFile,
+  onRemoveStagedFile,
+  onClearPendingRequiredFiles,
+  onClearPendingCallDetailsFiles,
   onClearStagedFiles,
   onUploadStagedFiles,
   uploadCompleted = false,
@@ -1108,9 +1113,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     files.length,
   ]);
 
+  const refMappingSig = useMemo(() => {
+    const acc = referenceFiles?.allCityCold;
+    const mc = referenceFiles?.mainCohort;
+    const accSig = acc ? `${acc.fileName}:${acc.fileSize}:${acc.uniqueMsisdns}` : '';
+    const mcSig = mc ? `${mc.fileName}:${mc.fileSize}:${mc.uniqueMsisdns}` : '';
+    return `${accSig}|${mcSig}`;
+  }, [referenceFiles?.allCityCold, referenceFiles?.mainCohort]);
+
   const combinedBaseSig = useMemo(
     () =>
-      `${readyFilesSig}||${applyRules ? 1 : 0}||${overrideCount}||${overridesVersion}||${wrapupMappedCount}||${globalErrorHandling}||${autoFixSig}||${combinedRefreshTick}`,
+      `${readyFilesSig}||${applyRules ? 1 : 0}||${overrideCount}||${overridesVersion}||${wrapupMappedCount}||${globalErrorHandling}||${autoFixSig}||${combinedRefreshTick}||${refMappingSig}`,
     [
       readyFilesSig,
       applyRules,
@@ -1120,6 +1133,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       globalErrorHandling,
       autoFixSig,
       combinedRefreshTick,
+      refMappingSig,
     ]
   );
 
@@ -1517,7 +1531,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingUpload(false);
-    if (isCombining || isScanningErrors) return;
+    if (isCombining || isScanningErrors || isErrorBlocked) return;
     const extracted = await extractDroppedSpreadsheetFiles(e.dataTransfer);
     if (extracted.length > 0) {
       if (onStageFiles) {
@@ -1813,15 +1827,20 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     manualExclude: null,
   };
 
-  const pendingReferenceFiles = useMemo(() => {
-    const map: Partial<Record<ExtraRequiredRole, StagedImportFile>> = {};
-    for (const item of stagedFiles) {
-      if (item.role !== 'main') {
-        map[item.role] = item;
-      }
-    }
-    return map;
-  }, [stagedFiles]);
+  const pendingRequiredCount = useMemo(
+    () => Object.values(pendingRequiredFiles).filter(Boolean).length,
+    [pendingRequiredFiles]
+  );
+  const totalPendingCount = pendingRequiredCount + pendingCallDetailsFiles.length;
+  const isErrorBlocked = files.length > 0 && hasScannedErrors && totalErrors > 0;
+  const canFixCombinerErrors =
+    files.length > 0 &&
+    hasScannedErrors &&
+    totalErrors > 0 &&
+    !isScanningErrors &&
+    !isFixingErrors &&
+    !isInspecting &&
+    !isCombining;
 
   const hasAnyRefLoaded =
     Boolean(effectiveRefs.mainCohort) ||
@@ -1829,7 +1848,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     Boolean(effectiveRefs.metabaseDnd) ||
     Boolean(effectiveRefs.kamTagged) ||
     Boolean(effectiveRefs.manualExclude);
-  const hasStagedExtra = stagedFiles.some((f) => f.role !== 'main');
+  const hasStagedExtra = pendingRequiredCount > 0;
   const hasAnyRefLoading =
     Boolean(effectiveRefLoading.mainCohort) ||
     Boolean(effectiveRefLoading.allCityCold) ||
@@ -1849,7 +1868,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     hasAnyRefError ||
     Boolean(extraFolderStatus) ||
     Boolean(extraFolderName);
-  const hasAnySelection = files.length > 0 || stagedFiles.length > 0 || hasAnyRefState;
+  const hasAnySelection = files.length > 0 || totalPendingCount > 0 || hasAnyRefState;
   const showSubNav = files.length > 0 || hasAnyExtraPreviewFile || subTab !== 'files';
 
   const renderExtraFileCards = () => (
@@ -1859,17 +1878,29 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       referenceLoading={effectiveRefLoading}
       referenceProgress={referenceProgress}
       referenceErrors={effectiveRefErrors}
-      pendingReferenceFiles={pendingReferenceFiles}
+      pendingReferenceFiles={pendingRequiredFiles}
       extraFolderPaths={extraFolderPaths}
       headerRight={
-        extraFolderName ? (
-          <span
-            className="text-[11px] text-[#64748b] truncate max-w-[260px]"
-            title={extraFolderName}
-          >
-            {extraFolderName}
-          </span>
-        ) : undefined
+        <div className="flex items-center gap-2 shrink-0">
+          {extraFolderName && (
+            <span
+              className="text-[11px] text-[#64748b] truncate max-w-[260px]"
+              title={extraFolderName}
+            >
+              {extraFolderName}
+            </span>
+          )}
+          {pendingRequiredCount > 0 && onClearPendingRequiredFiles && !isErrorBlocked && (
+            <button
+              type="button"
+              onClick={onClearPendingRequiredFiles}
+              className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-2 py-0.5 text-[11px] font-medium text-[#475569] cursor-pointer whitespace-nowrap"
+            >
+              <X className="h-3 w-3" />
+              Clear Pending
+            </button>
+          )}
+        </div>
       }
     />
   );
@@ -1887,7 +1918,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             const snapshot = Array.from(e.target.files);
             e.target.value = '';
             if (onStageFiles) {
-              onStageFiles(snapshot);
+              onStageFiles(snapshot, { mainOnly: true });
             } else {
               onAddFiles(snapshot);
             }
@@ -1939,8 +1970,9 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
         <nav aria-label="Combined and Organized File sections" className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"
+            disabled={isErrorBlocked}
             onClick={() => setSubTab('files')}
-            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+            className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'files'
                 ? 'border-[#15803d] text-[#0f172a]'
                 : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
@@ -1978,7 +2010,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0 && uniqueLeadStatusItems.length === 0}
+            disabled={isErrorBlocked || (files.length === 0 && uniqueLeadStatusItems.length === 0)}
             onClick={handleOpenMappingTab}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'mapping'
@@ -1994,7 +2026,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0}
+            disabled={isErrorBlocked || files.length === 0}
             onClick={handleOpenCombinedPreview}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'combinedPreview'
@@ -2010,7 +2042,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0}
+            disabled={isErrorBlocked || files.length === 0}
             onClick={handleOpenCustomerMappingTab}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'customerMapping'
@@ -2026,7 +2058,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0}
+            disabled={isErrorBlocked || files.length === 0}
             onClick={handleOpenAllExportFilesTab}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'allExportFiles'
@@ -2042,7 +2074,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
           <button
             type="button"
-            disabled={files.length === 0}
+            disabled={isErrorBlocked || files.length === 0}
             onClick={handleOpenCombinedSummaryTab}
             className={`relative inline-flex items-center gap-2 px-3.5 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 disabled:opacity-40 disabled:cursor-not-allowed ${
               subTab === 'combinedSummary'
@@ -2076,10 +2108,59 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
               isDraggingUpload && !hasAnySelection ? 'bg-[#ecfdf5]/40' : ''
             }`}
           >
+            {/* Blocking Error Banner when validation errors exist after combine */}
+            {isErrorBlocked && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-xs text-[#7f1d1d]"
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="h-4 w-4 text-[#b91c1c] shrink-0" />
+                  <span>
+                    {totalErrors.toLocaleString()} validation error{totalErrors === 1 ? '' : 's'} detected. Resolve all errors before continuing.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activePreviewFile) {
+                        handleOpenFilePreview(activePreviewFile.id);
+                      } else if (files[0]) {
+                        handleOpenFilePreview(files[0].id);
+                      } else {
+                        setSubTab('filePreview');
+                      }
+                      setShowErrorPreview(true);
+                    }}
+                    className="btn-error-blink inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>Error Preview</span>
+                  </button>
+                  {onFixAllErrors && (
+                    <button
+                      type="button"
+                      disabled={!canFixCombinerErrors}
+                      onClick={onFixAllErrors}
+                      className="btn-error-blink inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60"
+                    >
+                      {isFixingErrors ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wrench className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isFixingErrors ? 'Fixing All Errors…' : 'Fix All Errors'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Single Horizontal Action Bar — Left: Required Data Folder + Select File | Right: Upload + Combine All Data + Cancel */}
             {(() => {
-              const isExtraLocked = extraRequiredLocked || hasAnyRefLoaded || hasStagedExtra;
-              const hasPendingMainFiles = stagedFiles.some((f) => f.role === 'main');
+              const isExtraLocked = extraRequiredLocked || hasAnyRefLoaded || hasStagedExtra || isErrorBlocked;
+              const hasPendingMainFiles = pendingCallDetailsFiles.length > 0;
               const showCombineAllData =
                 files.length > 0 && !isInspecting && !hasPendingMainFiles;
 
@@ -2095,9 +2176,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                         refFolderInputRef.current?.click();
                       }}
                       title={
-                        isExtraLocked
-                          ? 'Required Data Folder already selected/loaded for this session'
-                          : 'Select Required Data Folder (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
+                        isErrorBlocked
+                          ? 'Fix all validation errors before selecting new files'
+                          : isExtraLocked
+                            ? 'Required Data Folder already selected/loaded for this session'
+                            : 'Select Required Data Folder (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
                       }
                       className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                         isExtraLocked
@@ -2111,9 +2194,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
                     <button
                       type="button"
+                      disabled={isErrorBlocked}
                       onClick={() => inputRef.current?.click()}
-                      title="Select individual CSV or Excel files into the pending queue"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title={
+                        isErrorBlocked
+                          ? 'Fix all validation errors before adding files'
+                          : 'Select individual CSV or Excel files into Call Details'
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] px-3 py-1.5 text-xs font-semibold text-[#0f172a] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
                       <span>Select File</span>
@@ -2122,7 +2210,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
 
                   {/* Right Group (spaced apart with clear horizontal gap) */}
                   <div className="flex items-center gap-2 shrink-0 ml-auto">
-                    {uploadCompleted && !isInspecting && !inspectBatchProgress && (
+                    {uploadCompleted && !isInspecting && !inspectBatchProgress && !isErrorBlocked && (
                       <span
                         role="status"
                         aria-live="polite"
@@ -2136,20 +2224,21 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     <button
                       type="button"
                       disabled={
-                        stagedFiles.length === 0 ||
+                        isErrorBlocked ||
+                        totalPendingCount === 0 ||
                         isCombining ||
                         isScanningErrors ||
                         isInspecting ||
                         isExportingCustomerMapping
                       }
                       onClick={() => onUploadStagedFiles?.()}
-                      title="Import and process all staged files in one action"
+                      title="Upload each section's pending items to its matching destination"
                       className="inline-flex items-center gap-1.5 rounded-md bg-[#15803d] hover:bg-[#166534] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
                     >
                       <Upload className="h-3.5 w-3.5" />
                       <span>
-                        {stagedFiles.length > 0
-                          ? `Upload (${stagedFiles.length})`
+                        {totalPendingCount > 0
+                          ? `Upload (${totalPendingCount})`
                           : 'Upload'}
                       </span>
                     </button>
@@ -2158,6 +2247,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       <button
                         type="button"
                         disabled={
+                          isErrorBlocked ||
                           isCombining ||
                           isPreCombining ||
                           isExportingCustomerMapping
@@ -2187,10 +2277,11 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       </button>
                     )}
 
-                    {(stagedFiles.length > 0 || files.length > 0) && (
+                    {(totalPendingCount > 0 || files.length > 0) && (
                       <button
                         type="button"
                         disabled={
+                          isErrorBlocked ||
                           isCombining ||
                           isScanningErrors ||
                           isInspecting ||
@@ -2198,14 +2289,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           isExportingCustomerMapping
                         }
                         onClick={() => {
-                          if (stagedFiles.length > 0) {
+                          if (totalPendingCount > 0) {
                             onClearStagedFiles?.();
                           } else {
                             onClearAll();
                           }
                         }}
                         title={
-                          stagedFiles.length > 0
+                          totalPendingCount > 0
                             ? 'Cancel pending selected files'
                             : 'Cancel imported files'
                         }
@@ -2276,24 +2367,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
             {/* Section 1: Extra Required Files (shared 5-file list & compact Call Details style) */}
             {hasAnyRefState && renderExtraFileCards()}
 
-            {/* Staged / Pending Selection Queue (shared layout, no Remove buttons) */}
-            <PendingSelectionSection
-              stagedFiles={stagedFiles}
-              isDragging={isDraggingUpload}
-              onDragOver={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!isDraggingUpload) setIsDraggingUpload(true);
-              }}
-              onDragLeave={(e) => {
-                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-                setIsDraggingUpload(false);
-              }}
-              onDrop={handleDropUpload}
-            />
-
-            {/* Section 2: Main File (Call Details) Empty Dropzone */}
-            {files.length === 0 && hasAnySelection && (
+            {/* Section 2: Main File (Call Details) — displays pending Call Details files independently when none uploaded yet */}
+            {files.length === 0 && (
               <section
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -2301,15 +2376,14 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                   if (!isDraggingUpload) setIsDraggingUpload(true);
                 }}
                 onDragLeave={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
                   setIsDraggingUpload(false);
                 }}
                 onDrop={handleDropUpload}
                 className={`w-full rounded-xl border overflow-hidden transition-colors ${
                   isDraggingUpload
                     ? 'border-[#15803d] bg-[#ecfdf5]/50 ring-2 ring-[#15803d]/15'
-                    : 'border-[#e2e8f0] bg-white'
+                    : 'border-[#cbd5e1] bg-white'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
@@ -2319,25 +2393,93 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       Main File · Call Details
                     </span>
                     <span className="font-mono text-[11px] text-[#64748b] tabular-nums whitespace-nowrap">
-                      0 Files
+                      {pendingCallDetailsFiles.length}{' '}
+                      {pendingCallDetailsFiles.length === 1 ? 'File' : 'Files'}
+                      {pendingCallDetailsFiles.length > 0 ? ' · Pending upload' : ''}
                     </span>
                   </div>
-                </div>
-                <div className="px-4 py-6 flex flex-col sm:flex-row items-center justify-center gap-2 text-xs text-[#64748b]">
-                  <Upload className="h-4 w-4 text-[#94a3b8] shrink-0" />
-                  <span>
-                    Drag &amp; drop folders or files here, or use{' '}
+                  {pendingCallDetailsFiles.length > 0 && onClearPendingCallDetailsFiles && !isErrorBlocked && (
                     <button
                       type="button"
-                      disabled={isCombining || isScanningErrors}
-                      onClick={() => inputRef.current?.click()}
-                      className="font-semibold text-[#15803d] hover:underline cursor-pointer"
+                      onClick={onClearPendingCallDetailsFiles}
+                      className="inline-flex items-center gap-1 rounded border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] px-2 py-0.5 text-[11px] font-medium text-[#475569] cursor-pointer whitespace-nowrap"
                     >
-                      Select File
+                      <X className="h-3 w-3" />
+                      Clear
                     </button>
-                    , then click <strong className="text-[#0f172a]">Upload</strong>.
-                  </span>
+                  )}
                 </div>
+                {pendingCallDetailsFiles.length > 0 ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+                        <tr>
+                          <th className="w-12 px-4 py-2 font-semibold">#</th>
+                          <th className="px-4 py-2 font-semibold">File Name</th>
+                          <th className="w-24 px-4 py-2 font-semibold">Format</th>
+                          <th className="w-28 px-4 py-2 font-semibold text-right">File Size</th>
+                          <th className="w-28 px-4 py-2 font-semibold">Status</th>
+                          <th className="w-16 px-4 py-2 font-semibold text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#f1f5f9]">
+                        {pendingCallDetailsFiles.map((item, idx) => (
+                          <tr key={item.id} className="hover:bg-[#f8fafc]">
+                            <td className="px-4 py-2.5 font-mono text-[11px] text-[#64748b] tabular-nums">
+                              {idx + 1}
+                            </td>
+                            <td className="px-4 py-2.5 font-medium text-[#0f172a]" title={item.relativePath}>
+                              <div className="flex items-center gap-2 min-w-0">
+                                <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
+                                <span className="truncate max-w-[420px]">{item.file.name}</span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-[11px] font-semibold uppercase text-[#475569]">
+                              {item.fileExt.toUpperCase()}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-[11px] tabular-nums text-[#475569]">
+                              {formatBytes(item.file.size)}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-2 py-0.5 text-[10.5px] font-semibold text-[#92400e]">
+                                Pending
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-right">
+                              {onRemoveStagedFile && (
+                                <button
+                                  type="button"
+                                  disabled={isErrorBlocked}
+                                  onClick={() => onRemoveStagedFile(item.id)}
+                                  aria-label={`Remove ${item.file.name}`}
+                                  className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer disabled:opacity-40"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="px-4 py-6 flex flex-col sm:flex-row items-center justify-center gap-2 text-xs text-[#64748b]">
+                    <Upload className="h-4 w-4 text-[#94a3b8] shrink-0" />
+                    <span>
+                      Drag &amp; drop folders or files here, or use{' '}
+                      <button
+                        type="button"
+                        disabled={isCombining || isScanningErrors || isErrorBlocked}
+                        onClick={() => inputRef.current?.click()}
+                        className="font-semibold text-[#15803d] hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Select File
+                      </button>
+                      , then click <strong className="text-[#0f172a]">Upload</strong>.
+                    </span>
+                  </div>
+                )}
               </section>
             )}
 
@@ -2677,7 +2819,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               <div className="inline-flex items-center gap-0.5">
                                 <button
                                   type="button"
-                                  disabled={isCombining || idx === 0}
+                                  disabled={isErrorBlocked || isCombining || idx === 0}
                                   onClick={() => onMoveFile(item.id, 'up')}
                                   aria-label="Move up"
                                   className="rounded p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] disabled:opacity-30 cursor-pointer"
@@ -2686,7 +2828,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={isCombining || idx === files.length - 1}
+                                  disabled={isErrorBlocked || isCombining || idx === files.length - 1}
                                   onClick={() => onMoveFile(item.id, 'down')}
                                   aria-label="Move down"
                                   className="rounded p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a] disabled:opacity-30 cursor-pointer"
@@ -2698,6 +2840,52 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           </tr>
                         );
                       })}
+                      {pendingCallDetailsFiles.map((item, pIdx) => (
+                        <tr key={item.id} className="bg-[#fffbeb]/40 hover:bg-[#fffbeb]/70">
+                          <td className="px-4 py-2 font-mono text-[11px] text-[#92400e] tabular-nums">
+                            {files.length + pIdx + 1}
+                          </td>
+                          <td className="px-4 py-2 font-medium text-[#0f172a]" title={item.relativePath}>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
+                              <span className="truncate max-w-[300px]">{item.file.name}</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569]">
+                            {item.fileExt.toUpperCase()}
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono text-[11px] text-[#94a3b8]">
+                            —
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono text-[11px] tabular-nums text-[#475569]">
+                            {formatBytes(item.file.size)}
+                          </td>
+                          <td className="px-4 py-2 text-[11px] text-[#94a3b8]">—</td>
+                          <td className="px-4 py-2 text-[11px] text-[#94a3b8]">—</td>
+                          <td className="px-4 py-2">
+                            <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-2 py-0.5 text-[10.5px] font-semibold text-[#92400e]">
+                              Pending
+                            </span>
+                          </td>
+                          <td className="px-4 py-2 text-[11px] text-[#94a3b8]">—</td>
+                          <td className="px-4 py-2 text-[11px] text-[#92400e]">
+                            Click Upload
+                          </td>
+                          <td className="px-4 py-2 text-right">
+                            {onRemoveStagedFile && (
+                              <button
+                                type="button"
+                                disabled={isErrorBlocked}
+                                onClick={() => onRemoveStagedFile(item.id)}
+                                aria-label={`Remove ${item.file.name}`}
+                                className="rounded p-1.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer disabled:opacity-40"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
@@ -2749,15 +2937,17 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       aria-pressed={showErrorPreview}
                       onClick={handleToggleErrorPreview}
                       title={
-                        showErrorPreview
-                          ? 'Showing error preview — click to return to full file preview'
-                          : 'Inspect validation errors directly inside File Preview'
+                        isErrorBlocked
+                          ? 'Validation errors detected — click to inspect errors inside File Preview'
+                          : showErrorPreview
+                            ? 'Showing error preview — click to return to full file preview'
+                            : 'Inspect validation errors directly inside File Preview'
                       }
                       className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                        showErrorPreview
-                          ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
-                          : hasScannedErrors && totalErrors > 0
-                            ? 'border-[#fecaca] bg-[#fef2f2] text-[#b91c1c] hover:bg-[#fee2e2]'
+                        isErrorBlocked
+                          ? 'btn-error-blink'
+                          : showErrorPreview
+                            ? 'border-[#d97706] bg-[#d97706] hover:bg-[#b45309] text-white'
                             : 'border-[#cbd5e1] bg-white text-[#475569] hover:bg-[#f1f5f9]'
                       }`}
                     >
@@ -2766,23 +2956,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                     </button>
 
                     {onFixAllErrors && (() => {
-                      const canFixErrors =
-                        files.length > 0 &&
-                        hasScannedErrors &&
-                        totalErrors > 0 &&
-                        !isScanningErrors &&
-                        !isFixingErrors &&
-                        !isInspecting &&
-                        !isCombining;
+                      const canFixErrors = canFixCombinerErrors;
                       return (
                         <button
                           type="button"
                           disabled={!canFixErrors}
                           onClick={onFixAllErrors}
                           className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                            canFixErrors
-                              ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer shadow-xs'
-                              : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed shadow-none'
+                            isErrorBlocked
+                              ? 'btn-error-blink cursor-pointer disabled:opacity-60'
+                              : canFixErrors
+                                ? 'border-[#15803d] bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer shadow-xs'
+                                : 'border-[#e2e8f0] bg-white text-[#94a3b8] cursor-not-allowed shadow-none'
                           }`}
                           title={
                             hasScannedErrors && totalErrors === 0
@@ -2800,7 +2985,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                       );
                     })()}
 
-                    {!showErrorPreview && (
+                    {!showErrorPreview && !isErrorBlocked && (
                       <>
                         <select
                           aria-label="Select file to preview"
@@ -2989,7 +3174,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
 
                 {/* Search Box */}
-                {!(subTab === 'filePreview' && showErrorPreview) && (
+                {!(subTab === 'filePreview' && (showErrorPreview || isErrorBlocked)) && (
                 <div className="relative">
                   <Search className="h-3.5 w-3.5 text-[#94a3b8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -3060,8 +3245,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                 )}
               </div>
 
-              {/* Pagination Controls (hidden while Error Preview is active) */}
-              {!(subTab === 'filePreview' && showErrorPreview) && (
+              {/* Pagination Controls (hidden while Error Preview or blocking error state is active) */}
+              {!(subTab === 'filePreview' && (showErrorPreview || isErrorBlocked)) && (
               <div className="flex flex-wrap items-center gap-2.5 text-xs">
                 {isLoadingPreview && (
                   <span className="inline-flex items-center gap-1 text-[#15803d] font-medium">

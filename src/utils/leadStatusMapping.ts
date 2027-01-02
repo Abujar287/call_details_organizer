@@ -208,32 +208,44 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   'DHK Lead (30k order amount From Fahim Bhai3)': 'Acquisition',
   'CTG Lead (30k Order Amount From Fahim Bhai3)': 'Acquisition',
 
-  // Old Customer
-  '0 Served': 'Old Customer',
+  // Old Customer (ONLY the 6 cohorts matching exact app naming/variants)
+  '0 Surv Gold': 'Old Customer',
+  '0 Served Gold': 'Old Customer',
+  '0 Serve Gold': 'Old Customer',
   '0 Served cold': 'Old Customer',
+  '0 Surv cold': 'Old Customer',
+  '0 Serve cold': 'Old Customer',
+  '1 Surv': 'Old Customer',
   '1 Served': 'Old Customer',
-  '11-20 Served': 'Old Customer',
+  '2-5 Surv': 'Old Customer',
   '2-5 Served': 'Old Customer',
-  '20+ Served': 'Old Customer',
+  '6-10 Surv': 'Old Customer',
   '6-10 Served': 'Old Customer',
-  'acquisition_add_to_cart': 'Old Customer',
-  'avg_order_gap_days_mapping (0-120 days)': 'Old Customer',
-  'avg_order_gap_days_mapping (0-120 days) - beauty': 'Old Customer',
-  'avg_order_gap_days_mapping (0-120 days) - clea...': 'Old Customer',
-  'BAR existing': 'Old Customer',
-  'Bucket Size >5000': 'Old Customer',
-  'Car rental services lead': 'Old Customer',
-  'CTG existing': 'Old Customer',
-  'DHK existing': 'Old Customer',
-  'existing_add_to_cart': 'Old Customer',
-  'extra_regular_lead': 'Old Customer',
-  'JSR existing': 'Old Customer',
-  'Never_Ans': 'Old Customer',
-  'never_ans_lead': 'Old Customer',
-  'not_required_now': 'Old Customer',
-  'not_required_now_lead': 'Old Customer',
-  'regular_lead_but_too_much_poor_connected': 'Old Customer',
-  'TS add to cart': 'Old Customer',
+  '11-20 Surv': 'Old Customer',
+  '11-20 Served': 'Old Customer',
+  '20+ Surv': 'Old Customer',
+  '20+ Served': 'Old Customer',
+
+  // All other statuses classify as Acquisition Customer
+  '0 Served': 'Acquisition',
+  'acquisition_add_to_cart': 'Acquisition',
+  'avg_order_gap_days_mapping (0-120 days)': 'Acquisition',
+  'avg_order_gap_days_mapping (0-120 days) - beauty': 'Acquisition',
+  'avg_order_gap_days_mapping (0-120 days) - clea...': 'Acquisition',
+  'BAR existing': 'Acquisition',
+  'Bucket Size >5000': 'Acquisition',
+  'Car rental services lead': 'Acquisition',
+  'CTG existing': 'Acquisition',
+  'DHK existing': 'Acquisition',
+  'existing_add_to_cart': 'Acquisition',
+  'extra_regular_lead': 'Acquisition',
+  'JSR existing': 'Acquisition',
+  'Never_Ans': 'Acquisition',
+  'never_ans_lead': 'Acquisition',
+  'not_required_now': 'Acquisition',
+  'not_required_now_lead': 'Acquisition',
+  'regular_lead_but_too_much_poor_connected': 'Acquisition',
+  'TS add to cart': 'Acquisition',
 };
 
 function normalizeLeadKey(raw: string): string {
@@ -276,8 +288,70 @@ export function normalizeFinalLeadSource(raw: string): string {
 
 export type FinalLeadMappingGroup = 'Regular Lead' | 'External Lead' | 'Internal Lead';
 
+export const OLD_CUSTOMER_STATUS_SET = new Set<string>([
+  '0 surv gold',
+  '0 serve gold',
+  '0 served gold',
+  '0 surv cold',
+  '0 serve cold',
+  '0 served cold',
+  'zero surv gold',
+  'zero serve gold',
+  'zero served gold',
+  'zero surv cold',
+  'zero serve cold',
+  'zero served cold',
+  '1 surv',
+  '1 serve',
+  '1 served',
+  'one surv',
+  'one serve',
+  'one served',
+  '2-5 surv',
+  '2-5 serve',
+  '2-5 served',
+  '6-10 surv',
+  '6-10 serve',
+  '6-10 served',
+  '11-20 surv',
+  '11-20 serve',
+  '11-20 served',
+  '20+ surv',
+  '20+ serve',
+  '20+ served',
+]);
+
+const OLD_CUSTOMER_COHORT_RE =
+  /^(?:(?:0|zero)\s+s(?:u|e)rv(?:e|ed)?\s+(?:gold|cold)|(?:1|one)\s+s(?:u|e)rv(?:e|ed)?|2\s*(?:-|to)\s*5\s+s(?:u|e)rv(?:e|ed)?|6\s*(?:-|to)\s*10\s+s(?:u|e)rv(?:e|ed)?|11\s*(?:-|to)\s*20\s+s(?:u|e)rv(?:e|ed)?|20\s*(?:\+|plus)\s+s(?:u|e)rv(?:e|ed)?)$/i;
+
+/**
+ * Strict Old Customer classification:
+ * ONLY "0 Surv Gold" (and app's "0 Served cold"/"0 Serve Gold" variants),
+ * "1 Surv", "2-5 Surv", "6-10 Surv", "11-20 Surv", and "20+ Surv"
+ * (including app's Serve/Served variants) return true.
+ */
+export function isOldCustomerStatus(rawStatus: string | null | undefined): boolean {
+  if (!rawStatus) return false;
+  const cleaned = rawStatus.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!cleaned) return false;
+  if (OLD_CUSTOMER_STATUS_SET.has(cleaned)) return true;
+  const normalized = cleaned.replace(/[–—_]+/g, ' ').replace(/\s*-\s*/g, '-').replace(/\s+/g, ' ').trim();
+  if (OLD_CUSTOMER_STATUS_SET.has(normalized)) return true;
+  return OLD_CUSTOMER_COHORT_RE.test(normalized);
+}
+
+/**
+ * Classifies a raw Lead / Customer Status value into the final customer segment:
+ * ONLY the 6 cohorts return 'Old Customer'; everything else returns 'Acquisition Customer'.
+ */
+export function computeFinalCustomerStatusCategory(
+  rawStatus: string | null | undefined
+): 'Old Customer' | 'Acquisition Customer' {
+  return isOldCustomerStatus(rawStatus) ? 'Old Customer' : 'Acquisition Customer';
+}
+
 const REGULAR_SERVED_COHORT_RE =
-  /^(?:(?:0|zero|1|one)\s+(?:serve|served)(?:\s+(?:cold|existing))?|2\s+(?:to\s+)?5(?:\s+(?:serve|served))?|6\s+(?:to\s+)?10(?:\s+(?:serve|served))?|11\s+(?:to\s+)?20(?:\s+(?:serve|served))?|20\s*(?:\+|plus)(?:\s+(?:serve|served))?)$/i;
+  /^(?:(?:0|zero)\s+s(?:u|e)rv(?:e|ed)?(?:\s+(?:gold|cold|existing))?|(?:1|one)\s+s(?:u|e)rv(?:e|ed)?(?:\s+(?:cold|existing))?|2\s+(?:to\s+)?5(?:\s+s(?:u|e)rv(?:e|ed)?)?|6\s+(?:to\s+)?10(?:\s+s(?:u|e)rv(?:e|ed)?)?|11\s+(?:to\s+)?20(?:\s+s(?:u|e)rv(?:e|ed)?)?|20\s*(?:\+|plus)(?:\s+s(?:u|e)rv(?:e|ed)?)?)$/i;
 
 const INTERNAL_CREATE_ZERO_RE = /^(?:create|created)\s*=?\s*(?:0|zero)$/i;
 
@@ -379,24 +453,24 @@ export function getCustomerStatusSortPriority(
 
   let priority: number;
 
-  // 1. 0 Served cold (plain 0 Served immediately after)
-  if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?\s*cold(?:\b|$)/.test(lower)) priority = 0;
-  else if (/(?:^|\b)(?:zero|0)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 0.5;
-  // 2. 1 Served
-  else if (/(?:^|\b)(?:one|1)\s*serv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 1;
-  // 3. 2-5 Served
-  else if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 2;
-  // 4. 6-10 Served
-  else if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 3;
+  // 1. 0 Surv Gold / 0 Served cold (plain 0 Served immediately after)
+  if (/(?:^|\b)(?:zero|0)\s*s(?:u|e)rv(?:e|ed)?\s*(?:gold|cold)(?:\b|$)/.test(lower)) priority = 0;
+  else if (/(?:^|\b)(?:zero|0)\s*s(?:u|e)rv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 0.5;
+  // 2. 1 Surv / 1 Served
+  else if (/(?:^|\b)(?:one|1)\s*s(?:u|e)rv(?:e|ed)?(?:\b|$)/.test(lower)) priority = 1;
+  // 3. 2-5 Surv / 2-5 Served
+  else if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 2;
+  // 4. 6-10 Surv / 6-10 Served
+  else if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 3;
   // 4b. Top buckets: 0-4, 4-25, 25-50, 50-60, 60-70 (ordered before 11-20, 20+)
   // QA Note: Notice overlapping ranges 4-25 and 11-20 for manual QA validation
-  else if (/^0(?:\s+to\s+|\s+)4(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.1;
-  else if (/^4(?:\s+to\s+|\s+)25(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.2;
-  else if (/^25(?:\s+to\s+|\s+)50(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.3;
-  else if (/^50(?:\s+to\s+|\s+)60(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.4;
-  else if (/^60(?:\s+to\s+|\s+)70(?:\s+serv(?:e|ed)?)?$/.test(lower)) priority = 3.5;
-  // 5. 11-20 / 11-20 Served (also covers 11-12 if present)
-  else if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+serv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 4;
+  else if (/^0(?:\s+to\s+|\s+)4(?:\s+s(?:u|e)rv(?:e|ed)?)?$/.test(lower)) priority = 3.1;
+  else if (/^4(?:\s+to\s+|\s+)25(?:\s+s(?:u|e)rv(?:e|ed)?)?$/.test(lower)) priority = 3.2;
+  else if (/^25(?:\s+to\s+|\s+)50(?:\s+s(?:u|e)rv(?:e|ed)?)?$/.test(lower)) priority = 3.3;
+  else if (/^50(?:\s+to\s+|\s+)60(?:\s+s(?:u|e)rv(?:e|ed)?)?$/.test(lower)) priority = 3.4;
+  else if (/^60(?:\s+to\s+|\s+)70(?:\s+s(?:u|e)rv(?:e|ed)?)?$/.test(lower)) priority = 3.5;
+  // 5. 11-20 / 11-20 Surv / 11-20 Served (also covers 11-12 if present)
+  else if (/(?:^|\b)11(?:\s+to\s+|\s+)(?:12|20)(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(lower)) priority = 4;
   // 6. 20+ / 20+ Served
   else if (
     /(?:^|\b)(?:20\s*(?:\+|plus)|21\s*\+|above\s*20|more\s*than\s*20)(?:\s+serv(?:e|ed)?)?(?=\s|$)/.test(
@@ -431,6 +505,7 @@ for (const [k, v] of Object.entries(DEFAULT_LEAD_STATUS_MAP)) {
 export function getDefaultLeadStatusMatch(raw: string): LeadStatusGroup | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (isOldCustomerStatus(trimmed)) return 'Old Customer';
   if (Object.prototype.hasOwnProperty.call(DEFAULT_LEAD_STATUS_MAP, trimmed)) {
     return DEFAULT_LEAD_STATUS_MAP[trimmed];
   }
@@ -439,7 +514,7 @@ export function getDefaultLeadStatusMatch(raw: string): LeadStatusGroup | null {
   if (direct) return direct;
   // Support truncated Excel/display variant like "avg_order_gap_days_mapping (0-120 days) - clea..."
   if (norm.startsWith('avg_order_gap_days_mapping (0-120 days) - clea')) {
-    return 'Old Customer';
+    return 'Acquisition';
   }
   return null;
 }

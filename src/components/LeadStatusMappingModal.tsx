@@ -156,7 +156,9 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
       if (filterMode === 'Old Customer' && group !== 'Old Customer') return false;
       if (q) {
         const hitVal = it.value.toLowerCase().includes(q);
-        const hitGrp = group ? group.toLowerCase().includes(q) : false;
+        const displayGroup =
+          group === 'Acquisition' ? 'acquisition customer' : group ? group.toLowerCase() : '';
+        const hitGrp = displayGroup ? displayGroup.includes(q) : false;
         if (!hitVal && !hitGrp) return false;
       }
       return true;
@@ -232,11 +234,11 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                 id={inline ? undefined : 'lead-status-modal-title'}
                 className="text-[12px] font-semibold text-[#0f172a] truncate"
               >
-                {inline ? 'Lead Status Mapping' : 'Lead_Status Mapping (Acquisition / Old Customer)'}
+                {inline ? 'Lead Status Mapping' : 'Lead_Status Mapping (Acquisition Customer / Old Customer)'}
               </h2>
               <p className="text-[10.5px] font-numeric tabular-nums text-[#64748b] truncate">
                 {items.length > 0
-                  ? `${items.length.toLocaleString()} unique · ${counts.acq} Acquisition · ${counts.old} Old Customer`
+                  ? `${items.length.toLocaleString()} unique · ${counts.acq} Acquisition Customer · ${counts.old} Old Customer`
                   : `${Object.keys(DEFAULT_LEAD_STATUS_MAP).length} default auto-match rules active`}
                 {counts.unmatched > 0 && (
                   <span className="ml-1.5 font-semibold text-[#dc2626]">
@@ -359,7 +361,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                     : 'text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
-                Acq ({counts.acq})
+                Acquisition Customer ({counts.acq})
               </button>
               <button
                 type="button"
@@ -405,7 +407,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
             onChange={(e) => setNewStatusGroup(e.target.value as LeadStatusGroup)}
             className="rounded-md border border-[#cbd5e1] bg-white px-2 py-0.5 text-[11px] text-[#0f172a] cursor-pointer"
           >
-            <option value="Acquisition">Acquisition</option>
+            <option value="Acquisition">Acquisition Customer</option>
             <option value="Old Customer">Old Customer</option>
           </select>
           <button
@@ -430,7 +432,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                 onClick={() => handleBulkAssign('Acquisition')}
                 className="px-3 py-1 text-xs font-semibold rounded-md bg-[#0369a1] hover:bg-[#075985] text-white cursor-pointer"
               >
-                Set Acquisition
+                Set Acquisition Customer
               </button>
               <button
                 type="button"
@@ -568,7 +570,7 @@ export const LeadStatusMappingPanel: React.FC<LeadStatusMappingPanelProps> = ({
                             }`}
                           >
                             {group === 'Acquisition' && <Check className="h-2.5 w-2.5" />}
-                            Acquisition
+                            Acquisition Customer
                           </button>
                           <button
                             type="button"
