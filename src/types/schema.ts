@@ -497,6 +497,7 @@ export interface LifetimeSummaryBreakdown {
   regularSubBuckets: LifetimeSegmentMetrics[];
   regularCustomer: LifetimeSegmentMetrics;
   internalAcquisition: LifetimeSegmentMetrics;
+  externalSubBuckets: LifetimeSegmentMetrics[];
   externalAcquisition: LifetimeSegmentMetrics;
   leadTotal: LifetimeSegmentMetrics;
 }

@@ -49,6 +49,7 @@ interface DropzoneViewProps {
   allCityColdFixed?: boolean;
   onToggleAllCityColdFixed?: (fixed: boolean) => void;
   onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
+  uploadLocked?: boolean;
 }
 
 const EMPTY_REF_FILES: ReferenceFilesMetaMap = {
@@ -83,6 +84,7 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
   allCityColdFixed = false,
   onToggleAllCityColdFixed,
   onPreviewFile,
+  uploadLocked = false,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
 
@@ -157,6 +159,7 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
       <input
         id="dropzone-required-folder-input"
         type="file"
+        disabled={uploadLocked || isParsing}
         {...({ webkitdirectory: '', directory: '' } as any)}
         onChange={handleFolderInput}
         className="hidden"
@@ -166,18 +169,36 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
         type="file"
         accept=".csv,.xlsx,.xls"
         multiple
+        disabled={uploadLocked || isParsing}
         onChange={handleFileInputChange}
         className="hidden"
       />
 
-      {/* Single Horizontal Upload Bar — Left: Required Data Folder + Select File | Right: Upload + Clear */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 shrink-0">
+      {/* Single Horizontal Upload Bar — Left: Required Data Folder + Select File | Right: Upload */}
+      <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-lg">
+        {uploadLocked && (
+          <div
+            aria-hidden="true"
+            className="absolute -inset-1 z-20 rounded-lg bg-white/65 backdrop-blur-[1px] cursor-not-allowed pointer-events-auto"
+          />
+        )}
+        <div
+          className={`flex items-center gap-2 shrink-0 ${
+            uploadLocked ? 'opacity-45 pointer-events-none select-none' : ''
+          }`}
+        >
           <label
-            htmlFor="dropzone-required-folder-input"
-            title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order"
+            htmlFor={uploadLocked ? undefined : 'dropzone-required-folder-input'}
+            aria-disabled={uploadLocked || isParsing}
+            title={
+              uploadLocked
+                ? 'Upload completed — click Clear All to upload new files'
+                : 'Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order'
+            }
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white whitespace-nowrap shrink-0 transition-colors ${
-              isParsing ? 'opacity-40 pointer-events-none cursor-not-allowed' : 'cursor-pointer'
+              uploadLocked || isParsing
+                ? 'opacity-40 pointer-events-none cursor-not-allowed'
+                : 'cursor-pointer'
             }`}
           >
             <FolderOpen className="h-3.5 w-3.5" />
@@ -185,10 +206,17 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
           </label>
 
           <label
-            htmlFor="dropzone-select-file-input"
-            title="Select individual CSV or Excel files into Call Details"
+            htmlFor={uploadLocked ? undefined : 'dropzone-select-file-input'}
+            aria-disabled={uploadLocked || isParsing}
+            title={
+              uploadLocked
+                ? 'Upload completed — click Clear All to upload new files'
+                : 'Select individual CSV or Excel files into Call Details'
+            }
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] whitespace-nowrap shrink-0 transition-colors ${
-              isParsing ? 'opacity-40 pointer-events-none cursor-not-allowed' : 'cursor-pointer'
+              uploadLocked || isParsing
+                ? 'opacity-40 pointer-events-none cursor-not-allowed'
+                : 'cursor-pointer'
             }`}
           >
             <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
@@ -196,14 +224,25 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
           </label>
         </div>
 
-        <div className="flex items-center gap-2 ml-auto shrink-0">
+        <div
+          className={`flex items-center gap-2 ml-auto shrink-0 ${
+            uploadLocked ? 'opacity-45 pointer-events-none select-none' : ''
+          }`}
+        >
           <button
             type="button"
-            disabled={!hasStaged || isParsing}
-            onClick={() => onUploadStagedFiles?.()}
-            title="Upload each section's pending items to its matching destination"
+            disabled={uploadLocked || !hasStaged || isParsing}
+            onClick={() => {
+              if (uploadLocked) return;
+              onUploadStagedFiles?.();
+            }}
+            title={
+              uploadLocked
+                ? 'Upload completed — click Clear All to upload new files'
+                : "Upload each section's pending items to its matching destination"
+            }
             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
-              hasStaged && !isParsing ? 'ring-2 ring-[#15803d]/25' : ''
+              !uploadLocked && hasStaged && !isParsing ? 'ring-2 ring-[#15803d]/25' : ''
             }`}
           >
             <Upload className="h-3.5 w-3.5" />

@@ -140,6 +140,8 @@ const STANDARD_SCHEMA_HEADER_ALIASES: Record<string, string> = {
   talktimeinhis: 'talktimehis',
   talktime: 'talktimehis',
   leadstatus: 'leadstatus',
+  finalcustomerstatus: 'leadstatus',
+  finalcustomerstatusdetails: 'leadstatus',
   leadstatusfinal: 'leadstatus',
   lateststatus: 'leadstatus',
   latestleadstatus: 'leadstatus',

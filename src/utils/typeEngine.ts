@@ -2885,6 +2885,8 @@ const DEFAULT_ORGANIZER_ALIASES: Record<string, string[]> = {
   wrapupdescription: ['wrapupdesc', 'wrapup', 'disposition'],
   talktimehis: ['talktimehms', 'duration'],
   leadstatus: [
+    'finalcustomerstatus',
+    'finalcustomerstatusdetails',
     'customerstatus',
     'customerstatusdetails',
     'leadstatusfinal',
@@ -2942,8 +2944,16 @@ export function createOrganizerDefaultColumns(
     // Apply default mappings first:
     // - Hour / Hour Name <- extracted hour from "Date & Time" (when no dedicated Hour column exists)
     // - Campaign ID <- "Skill Name" (via DEFAULT_ORGANIZER_ALIASES)
-    // - Lead Status <- "Customer Status" (via DEFAULT_ORGANIZER_ALIASES)
-    let srcIdx = findSourceIndex(field.key);
+    // - Lead Status <- "Final Customer Status" preferred (keeping legacy Lead_Status / Customer Status fallbacks)
+    let srcIdx = -1;
+    if (field.key === 'leadstatus') {
+      const fcs =
+        exactIndexByKey.get('finalcustomerstatus') ??
+        exactIndexByKey.get('finalcustomerstatusdetails');
+      srcIdx = fcs !== undefined ? fcs : findSourceIndex(field.key);
+    } else {
+      srcIdx = findSourceIndex(field.key);
+    }
     if (field.key === 'hour' && srcIdx === -1 && dtIdx >= 0) {
       srcIdx = dtIdx;
     }

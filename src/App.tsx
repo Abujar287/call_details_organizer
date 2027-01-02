@@ -420,6 +420,7 @@ export default function App() {
   const [inspectBatchProgress, setInspectBatchProgress] =
     useState<InspectBatchProgressState | null>(null);
   const [uploadCompleted, setUploadCompleted] = useState(false);
+  const [organizerUploadTriggered, setOrganizerUploadTriggered] = useState(false);
   const [isCombiningAll, setIsCombiningAll] = useState(false);
   const [combineAllProgress, setCombineAllProgress] =
     useState<CombineAllProgressState | null>(null);
@@ -899,6 +900,7 @@ export default function App() {
   }, []);
 
   const clearOrganizerOnlyState = useCallback(() => {
+    setOrganizerUploadTriggered(false);
     singleFileRef.current = null;
     metaRef.current = null;
     sampleRowsRef.current = [];
@@ -3477,6 +3479,9 @@ export default function App() {
     if (Object.keys(updatedPaths).length > 0) {
       setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
     }
+    if (activeTabRef.current === 'organizer' && (refToUpload.length > 0 || regularFiles.length > 0)) {
+      setOrganizerUploadTriggered(true);
+    }
     for (const [role, item] of refToUpload) {
       handleLoadReferenceFile(role, item.file);
     }
@@ -5663,6 +5668,16 @@ export default function App() {
             extraFolderStatus={extraFolderStatus}
             allCityColdFixed={allCityColdFixed}
             onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
+            uploadLocked={
+              organizerUploadTriggered &&
+              !isParsing &&
+              !hasAnyReferenceFileLoaded(referenceLoading) &&
+              !parseError &&
+              !hasAnyReferenceFileLoaded(referenceErrors) &&
+              pendingCallDetailsFiles.length === 0 &&
+              Object.keys(pendingRequiredFiles).length === 0 &&
+              (Boolean(meta) || hasAnyReferenceFileLoaded(referenceFiles))
+            }
           />
         </div>
       ) : (
@@ -5768,6 +5783,16 @@ export default function App() {
             rawReferenceFiles={referenceFilesRaw}
             rawMainFile={singleFileRef.current}
             onPreviewFile={handleOpenPreviewFile}
+            uploadLocked={
+              organizerUploadTriggered &&
+              !isParsing &&
+              !hasAnyReferenceFileLoaded(referenceLoading) &&
+              !parseError &&
+              !hasAnyReferenceFileLoaded(referenceErrors) &&
+              pendingCallDetailsFiles.length === 0 &&
+              Object.keys(pendingRequiredFiles).length === 0 &&
+              (Boolean(meta) || hasAnyReferenceFileLoaded(referenceFiles))
+            }
             uniqueLeadStatusItems={uniqueLeadStatuses}
             customLeadStatusMap={customLeadStatusMap}
             onApplyLeadStatusMapping={handleApplyLeadStatusMapping}

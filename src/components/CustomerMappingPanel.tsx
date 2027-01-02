@@ -101,6 +101,7 @@ export interface CustomerMappingPanelProps {
     expectedTotalRows?: number;
   }) => void;
   emptyDescription?: string;
+  dateBoundsOnly?: boolean;
 }
 
 export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
@@ -131,6 +132,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   emptyDescription = 'Aggregate call records by MSISDN (Dialed, Ans, Talktime buckets, Time Period, Ratios, Category, DND, and Main Cohort / All City Cold mapping).',
+  dateBoundsOnly = false,
 }) => {
   const [cmSearch, setCmSearch] = useState('');
   const [cmDebouncedSearch, setCmDebouncedSearch] = useState('');
@@ -480,6 +482,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
         recentRangeLabel={recentRangeLabel}
         onChangePeriod={onChangeDateRange}
         onResetPage={() => setCmPage(1)}
+        dateBoundsOnly={dateBoundsOnly}
       />
 
       {isBuildingCustomerMapping && customerMappingProgress && (

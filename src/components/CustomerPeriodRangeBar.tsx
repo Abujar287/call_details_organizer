@@ -23,6 +23,7 @@ export interface CustomerPeriodRangeBarProps {
   recentRangeLabel?: string | null;
   onChangePeriod: (next: CustomerPeriodChangePayload) => void;
   onResetPage?: () => void;
+  dateBoundsOnly?: boolean;
 }
 
 const PERIOD_OPTIONS: ReadonlyArray<{
@@ -49,6 +50,7 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
   recentRangeLabel,
   onChangePeriod,
   onResetPage,
+  dateBoundsOnly = false,
 }) => {
   const { minYmd, maxYmd, minYm, maxYm } = useMemo(() => {
     const validMin = parseYmdParts(anchorMinDate) ? anchorMinDate!.trim() : '';
@@ -202,6 +204,23 @@ export const CustomerPeriodRangeBar: React.FC<CustomerPeriodRangeBarProps> = ({
     draftMode !== 'none' ||
     periodMode !== 'none' ||
     Boolean(dateRangeStart || dateRangeEnd || recentRangeLabel);
+
+  if (dateBoundsOnly) {
+    if (!minYmd && !maxYmd) return null;
+    return (
+      <div className="w-full flex flex-wrap items-center gap-3 px-6 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <Calendar className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+          <span className="font-semibold text-[#475569]">Minimum Date:</span>
+          <strong className="font-mono font-semibold text-[#0f172a]">{minYmd || '—'}</strong>
+        </div>
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="font-semibold text-[#475569]">Maximum Date:</span>
+          <strong className="font-mono font-semibold text-[#0f172a]">{maxYmd || '—'}</strong>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full flex flex-wrap items-center justify-between gap-2.5 px-6 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] shrink-0 text-xs">

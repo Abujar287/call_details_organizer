@@ -211,6 +211,7 @@ export interface OrganizerWorkspaceProps {
   rawReferenceFiles?: Partial<Record<OrganizerCohortRole, File>>;
   rawMainFile?: File | null;
   onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
+  uploadLocked?: boolean;
   uniqueLeadStatusItems: UniqueLeadStatusItem[];
   customLeadStatusMap: LeadStatusMapping;
   onApplyLeadStatusMapping: (nextMap: LeadStatusMapping) => void;
@@ -349,6 +350,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   rawReferenceFiles = {},
   rawMainFile = null,
   onPreviewFile,
+  uploadLocked = false,
   uniqueLeadStatusItems,
   customLeadStatusMap,
   onApplyLeadStatusMapping,
@@ -683,8 +685,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
           {(
             [
               { id: 'filesFolders' as OrganizerSubTab, label: 'Files & Folders', icon: FolderOpen },
-              { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               { id: 'mapping' as OrganizerSubTab, label: 'Mapping', icon: Tag },
+              { id: 'filePreview' as OrganizerSubTab, label: 'File Preview', icon: Eye },
               {
                 id: 'customerMapping' as OrganizerSubTab,
                 label: 'Customer Mapping Data',
@@ -777,17 +779,34 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-lg">
+              {uploadLocked && (
+                <div
+                  aria-hidden="true"
+                  className="absolute -inset-1 z-20 rounded-lg bg-white/65 backdrop-blur-[1px] cursor-not-allowed pointer-events-auto"
+                />
+              )}
+              <div
+                className={`flex flex-wrap items-center gap-2 ${
+                  uploadLocked ? 'opacity-45 pointer-events-none select-none' : ''
+                }`}
+              >
                 <button
                   type="button"
-                  disabled={isErrorBlocked}
-                  onClick={() =>
-                    isDirectoryPickerSupported
-                      ? refFolderInputRef.current?.click()
-                      : refMultiFileFallbackRef.current?.click()
+                  disabled={uploadLocked || isErrorBlocked}
+                  onClick={() => {
+                    if (uploadLocked || isErrorBlocked) return;
+                    if (isDirectoryPickerSupported) {
+                      refFolderInputRef.current?.click();
+                    } else {
+                      refMultiFileFallbackRef.current?.click();
+                    }
+                  }}
+                  title={
+                    uploadLocked
+                      ? 'Upload completed — click Clear All to upload new files'
+                      : 'Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order'
                   }
-                  title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
@@ -795,8 +814,16 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={isErrorBlocked}
-                  onClick={() => replaceFileInputRef.current?.click()}
+                  disabled={uploadLocked || isErrorBlocked}
+                  onClick={() => {
+                    if (uploadLocked || isErrorBlocked) return;
+                    replaceFileInputRef.current?.click();
+                  }}
+                  title={
+                    uploadLocked
+                      ? 'Upload completed — click Clear All to upload new files'
+                      : 'Select individual CSV or Excel file'
+                  }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
@@ -804,14 +831,30 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2 ml-auto shrink-0">
+              <div
+                className={`flex items-center gap-2 ml-auto shrink-0 ${
+                  uploadLocked ? 'opacity-45 pointer-events-none select-none' : ''
+                }`}
+              >
                 <button
                   type="button"
-                  disabled={isErrorBlocked || totalPendingCount === 0 || isExportingCustomerMapping}
-                  onClick={() => onUploadStagedFiles?.()}
-                  title="Upload each section's pending items to its matching destination"
+                  disabled={
+                    uploadLocked ||
+                    isErrorBlocked ||
+                    totalPendingCount === 0 ||
+                    isExportingCustomerMapping
+                  }
+                  onClick={() => {
+                    if (uploadLocked) return;
+                    onUploadStagedFiles?.();
+                  }}
+                  title={
+                    uploadLocked
+                      ? 'Upload completed — click Clear All to upload new files'
+                      : "Upload each section's pending items to its matching destination"
+                  }
                   className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs ${
-                    !isErrorBlocked && totalPendingCount > 0 && !isExportingCustomerMapping
+                    !uploadLocked && !isErrorBlocked && totalPendingCount > 0 && !isExportingCustomerMapping
                       ? 'ring-2 ring-[#15803d]/25'
                       : ''
                   }`}
@@ -1088,6 +1131,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               onRequestCustomerMappingColUniqueValues={onRequestCustomerMappingColUniqueValues}
               onRequestCustomerMappingPage={onRequestCustomerMappingPage}
               onExportCustomerMapping={onExportCustomerMapping}
+              dateBoundsOnly
             />
           </Suspense>
         ) : (

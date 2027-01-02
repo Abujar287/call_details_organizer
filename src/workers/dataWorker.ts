@@ -7523,9 +7523,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const regularAcc = makeLifetimeAcc();
   const internalAcc = makeLifetimeAcc();
   const externalAcc = makeLifetimeAcc();
-  let seen11To12 = false;
-  let seen11To19 = false;
-  let seen11To20 = false;
+  const externalSubAccMap = new Map<string, { label: string; acc: LifetimeAcc }>();
+  const externalSubKeyCache = new Map<string, { key: string; label: string }>();
   const regSubIdxCache = new Map<string, number>();
   const getRegularSubBucketIdxCached = (status: string): number => {
     const cached = regSubIdxCache.get(status);
@@ -7540,15 +7539,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     else if (/(?:^|\b)(?:one|1)\s*s(?:u|e)rv(?:e|ed)?(?:\b|$)/.test(norm)) idx = 1;
     else if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) idx = 2;
     else if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) idx = 3;
-    else if (/(?:^|\b)11(?:\s+to\s+|\s+)12(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
+    else if (
+      /(?:^|\b)11(?:\s+to\s+|\s+)(?:12|19|20)(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)
+    ) {
       idx = 4;
-      seen11To12 = true;
-    } else if (/(?:^|\b)11(?:\s+to\s+|\s+)19(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
-      idx = 4;
-      seen11To19 = true;
-    } else if (/(?:^|\b)11(?:\s+to\s+|\s+)20(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
-      idx = 4;
-      seen11To20 = true;
     } else if (
       /(?:^|\b)20\s*\+(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm) ||
       /(?:^|\b)above\s+20(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)
@@ -7852,8 +7846,24 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       // Internal Acquisition: ONLY records where created == 0
       addToLifetimeAcc(internalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
     } else {
-      // External Acquisition: all remaining customer records
+      // External Acquisition: dynamically bucket by normalized unique Lead_Status / status label
       addToLifetimeAcc(externalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      let extInfo = externalSubKeyCache.get(customerStatusDetails);
+      if (!extInfo) {
+        const displayLabel = customerStatusDetails.trim().replace(/\s+/g, ' ') || 'Unclassified';
+        const normKey = displayLabel
+          .toLowerCase()
+          .replace(/[\s_–—-]+/g, ' ')
+          .trim();
+        extInfo = { key: normKey || 'unclassified', label: displayLabel };
+        externalSubKeyCache.set(customerStatusDetails, extInfo);
+      }
+      let bucket = externalSubAccMap.get(extInfo.key);
+      if (!bucket) {
+        bucket = { label: extInfo.label, acc: makeLifetimeAcc() };
+        externalSubAccMap.set(extInfo.key, bucket);
+      }
+      addToLifetimeAcc(bucket.acc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
     }
 
     // Breakdown counters (single pass)
@@ -8059,26 +8069,25 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         tsOrder: acc.hasTsOrder ? acc.tsOrderSum : null,
         neverCallAgainOutOfArea: acc.neverCallAgainOutOfArea,
       });
-      const sub4Label =
-        seen11To12 && !seen11To19 && !seen11To20
-          ? '11-12 Serve'
-          : seen11To19 && !seen11To20
-            ? '11-19 Serve'
-            : '11-20 Serve';
       const regularSubBuckets = [
-        toMetrics('0_serve_cold', '0 Serve Cold', regularSubAccs[0]),
-        toMetrics('1_serve', '1 Serve', regularSubAccs[1]),
-        toMetrics('2_5_serve', '2-5 Serve', regularSubAccs[2]),
-        toMetrics('6_10_serve', '6-10 Serve', regularSubAccs[3]),
-        toMetrics('11_20_serve', sub4Label, regularSubAccs[4]),
-        toMetrics('20_plus_serve', '20+ Serve', regularSubAccs[5]),
+        toMetrics('0_served_cold', '0 Served cold', regularSubAccs[0]),
+        toMetrics('1_served', '1 Served', regularSubAccs[1]),
+        toMetrics('2_5_served', '2-5 Served', regularSubAccs[2]),
+        toMetrics('6_10_served', '6-10 Served', regularSubAccs[3]),
+        toMetrics('11_20_served', '11-20 Served', regularSubAccs[4]),
+        toMetrics('20_plus_served', '20+ Served', regularSubAccs[5]),
       ];
-      const regularCustomer = toMetrics('regular_customer', 'Regular Customer', regularAcc);
+      const regularCustomer = toMetrics('retention_customer', 'Retention Customer', regularAcc);
       const internalAcquisition = toMetrics(
         'internal_acquisition',
         'Internal Acquisition Customer',
         internalAcc
       );
+      const externalSubBuckets = Array.from(externalSubAccMap.entries())
+        .map(([normKey, entry]) => toMetrics(`ext_${normKey}`, entry.label, entry.acc))
+        .sort((a, b) =>
+          a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' })
+        );
       const externalAcquisition = toMetrics(
         'external_acquisition',
         'External Acquisition Customer',
@@ -8099,6 +8108,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         regularSubBuckets,
         regularCustomer,
         internalAcquisition,
+        externalSubBuckets,
         externalAcquisition,
         leadTotal,
       };
@@ -9606,6 +9616,7 @@ async function accumulateCustomerMappingSingleFile(params: {
         k === 'customerstatusdetails' ||
         k === 'customerstatusdetail' ||
         k === 'finalcustomerstatus' ||
+        k === 'finalcustomerstatusdetails' ||
         k === 'customerstatus' ||
         k === 'statusdetails'
       ) {
@@ -9652,7 +9663,11 @@ async function accumulateCustomerMappingSingleFile(params: {
         callStatusCol = i;
       } else if (
         fallbackStatusCol === -1 &&
-        (k === 'leadstatus' || k === 'statusdetails' || k === 'customerstatus')
+        (k === 'finalcustomerstatus' ||
+          k === 'finalcustomerstatusdetails' ||
+          k === 'leadstatus' ||
+          k === 'statusdetails' ||
+          k === 'customerstatus')
       ) {
         fallbackStatusCol = i;
       } else if (talkMapCol === -1 && (k === 'talktimemapping' || k === 'talktimemap')) {
@@ -11504,6 +11519,8 @@ const STATUS_DETAILS_ALIASES = new Set([
   'customerstatusdetails',
   'customerstatusdetail',
   'custstatusdetails',
+  'finalcustomerstatus',
+  'finalcustomerstatusdetails',
   'customerstatus',
   'servedstatus',
   'serveddetails',
@@ -11518,6 +11535,8 @@ const LEAD_SOURCE_ALIASES = new Set([
 
 const LEAD_STATUS_ALIASES = new Set([
   'leadstatus',
+  'finalcustomerstatus',
+  'finalcustomerstatusdetails',
   'finalleadmapping',
   'leadmapping',
   'leadtype',
