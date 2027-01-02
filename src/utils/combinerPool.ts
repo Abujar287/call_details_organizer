@@ -661,6 +661,8 @@ export async function runPooledCustomerMapping(params: {
       maxObservedDateMs?: number | null;
       localDuplicates?: number;
       uniqueRowHashesBuf?: ArrayBuffer;
+      inputStatusIdsBuf?: ArrayBuffer;
+      inputStatusTable?: string[];
     }
 
     const pending = new Map<
@@ -793,6 +795,7 @@ export async function runPooledCustomerMapping(params: {
           if (res.totalTalkSecBuf) transferList.push(res.totalTalkSecBuf);
           if (res.recentTotalTalkSecBuf) transferList.push(res.recentTotalTalkSecBuf);
           if (res.uniqueRowHashesBuf) transferList.push(res.uniqueRowHashesBuf);
+          if (res.inputStatusIdsBuf) transferList.push(res.inputStatusIdsBuf);
           primaryWorker.postMessage(
             {
               type: 'MERGE_CUSTOMER_MAP_CHUNK',
@@ -810,6 +813,8 @@ export async function runPooledCustomerMapping(params: {
               maxObservedDateMs: res.maxObservedDateMs,
               localDuplicates: res.localDuplicates ?? 0,
               uniqueRowHashesBuf: res.uniqueRowHashesBuf,
+              inputStatusIdsBuf: res.inputStatusIdsBuf,
+              inputStatusTable: res.inputStatusTable,
             },
             transferList
           );

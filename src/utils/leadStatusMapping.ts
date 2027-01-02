@@ -63,6 +63,14 @@ export type CustomerCategorySuffix =
   | 'Internal Acquisition Lead'
   | 'External Acquisition Lead';
 
+export function isExplicitCreateZeroStatus(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || isNullLikeValue(trimmed)) return false;
+  const key = normalizeLeadKey(trimmed);
+  const collapsed = key.replace(/[_–—-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return INTERNAL_CREATE_ZERO_RE.test(key) || INTERNAL_CREATE_ZERO_RE.test(collapsed);
+}
+
 export function isInternalCreateZeroStatus(raw: string | null | undefined): boolean {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return true;
@@ -429,6 +437,233 @@ export function getFinalLeadMappingOriginCode(mappedLabel: string): 0 | 1 | 2 | 
 }
 
 /**
+ * Normalizes a customer/lead status value for equality & conflict comparison
+ * across multiple columns or rows of the same MSISDN.
+ */
+export function normalizeCustomerStatusCompareKey(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || isNullLikeValue(trimmed)) return '';
+  if (isExplicitCreateZeroStatus(trimmed)) return '__create_zero__';
+  return normalizeLeadKey(trimmed).replace(/[–—]/g, '-');
+}
+
+/**
+ * Returns true if `raw` represents a known valid active status or segment:
+ * - Explicit "Created=0" / "created = 0" / "Create Zero"
+ * - Any of the 6 Old Customer cohorts ("0 Surv Gold", "1 Surv", "2-5 Surv", "6-10 Surv", "11-20 Surv", "20+ Surv" + Serve/Served variants)
+ * - Any status in the active DEFAULT_LEAD_STATUS_MAP or user customMap
+ * - Any known AQN Lead Source label (or 'AQN')
+ */
+export function isKnownValidCustomerStatus(
+  raw: string | null | undefined,
+  customMap?: LeadStatusMapping
+): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || isNullLikeValue(trimmed)) return false;
+  if (isExplicitCreateZeroStatus(trimmed)) return true;
+  if (isOldCustomerStatus(trimmed)) return true;
+  if (resolveLeadStatusGroup(trimmed, customMap).group !== null) return true;
+  const key = normalizeLeadKey(trimmed);
+  if (AQN_NORMALIZED_SET.has(key) || key === 'aqn') return true;
+  return false;
+}
+
+export interface PreservedStatusLookupResult {
+  found: boolean;
+  status: string;
+}
+
+export interface PreservedCustomerStatusOutcome {
+  status: string;
+  origin:
+    | 'preservedCreateZero'
+    | 'preservedKnown'
+    | 'preservedUnmatched'
+    | 'allCityCold'
+    | 'reference'
+    | 'fallback';
+}
+
+/**
+ * Dedicated "Final Customer Status" resolver for Daily Call Details (single or multiple files):
+ * 1. Direct defaults first:
+ *    - If the input file already has "Created=0", set it directly.
+ *    - Compare the file's existing customer status against the current mapped file;
+ *      if identical (especially known cohort/surv values e.g. 0 Surv Gold through 2-5 Surv / 20+ Surv), keep it directly.
+ * 2. Mismatch / conflict fallback to All City Cold (Lead Source):
+ *    - If not identical (e.g., mapping falls in 0 Surv Gold..20+ Surv while input had a different
+ *      non-"Created=0" status, or conflicting/blank/unmatched status), cross-check MSISDN against
+ *      "All City Cold" and return its "Lead Source".
+ *    - If not in "All City Cold", use current mapped status (Main Cohort) if present, else fallback ('created = 0').
+ */
+export function resolveDailyCallDetailsFinalCustomerStatus(params: {
+  existingStatuses?: readonly (string | null | undefined)[];
+  hasConflict?: boolean;
+  hasMappedLookup: boolean;
+  lookupMapped?: () => PreservedStatusLookupResult;
+  lookupAllCityCold?: () => PreservedStatusLookupResult;
+  fallback?: string;
+  normalizeStatus?: (val: string) => string;
+}): PreservedCustomerStatusOutcome {
+  const {
+    existingStatuses = [],
+    hasConflict = false,
+    hasMappedLookup,
+    lookupMapped,
+    lookupAllCityCold,
+    fallback = 'created = 0',
+    normalizeStatus,
+  } = params;
+
+  let firstVal = '';
+  let firstKey = '';
+  let multiDistinct = Boolean(hasConflict);
+
+  for (let i = 0; i < existingStatuses.length; i++) {
+    const raw = (existingStatuses[i] ?? '').trim();
+    if (!raw || isNullLikeValue(raw)) continue;
+    const val = normalizeStatus ? normalizeStatus(raw).trim() : raw;
+    if (!val || isNullLikeValue(val)) continue;
+    const key = normalizeCustomerStatusCompareKey(val);
+    if (!key) continue;
+    if (!firstKey) {
+      firstVal = val;
+      firstKey = key;
+    } else if (key !== firstKey) {
+      multiDistinct = true;
+      break;
+    }
+  }
+
+  // 1a. Direct default: explicit "Created=0" is always set directly
+  if (!multiDistinct && firstVal && isExplicitCreateZeroStatus(firstVal)) {
+    return { status: firstVal, origin: 'preservedCreateZero' };
+  }
+
+  if (!hasMappedLookup) {
+    if (!multiDistinct && firstVal) {
+      return { status: firstVal, origin: 'preservedKnown' };
+    }
+    return { status: fallback, origin: 'fallback' };
+  }
+
+  const mappedRes = lookupMapped ? lookupMapped() : { found: false, status: '' };
+  const mappedNorm =
+    mappedRes.found && mappedRes.status
+      ? (normalizeStatus ? normalizeStatus(mappedRes.status) : mappedRes.status).trim()
+      : '';
+  const mappedKey =
+    mappedNorm && !isNullLikeValue(mappedNorm)
+      ? normalizeCustomerStatusCompareKey(mappedNorm)
+      : '';
+
+  // 1b & 2a. Identical match between file's existing status and current mapped file (incl. 0 Surv Gold .. 20+ Surv)
+  if (!multiDistinct && firstVal && mappedKey && firstKey === mappedKey) {
+    return { status: firstVal, origin: 'preservedKnown' };
+  }
+
+  // 2b & 2c. Not identical, conflicting, or blank/unmatched -> cross-check MSISDN against All City Cold (Lead Source)
+  if (lookupAllCityCold) {
+    const coldRes = lookupAllCityCold();
+    const coldNorm =
+      coldRes.found && coldRes.status
+        ? (normalizeStatus ? normalizeStatus(coldRes.status) : coldRes.status).trim()
+        : '';
+    if (coldRes.found) {
+      return {
+        status: coldNorm && !isNullLikeValue(coldNorm) ? coldNorm : fallback,
+        origin: 'allCityCold',
+      };
+    }
+  }
+
+  // Fallback to current mapped file (e.g., Main Cohort) if present, else fallback ('created = 0')
+  if (mappedNorm && !isNullLikeValue(mappedNorm)) {
+    return { status: mappedNorm, origin: 'reference' };
+  }
+  return { status: fallback, origin: 'fallback' };
+}
+
+/**
+ * Shared priority & preservation resolver for existing customer/final status values:
+ * 1. If existing status values are unambiguous (non-empty and non-conflicting):
+ *    - Explicit "Created=0" (and variants) is ALWAYS preserved (never overwritten by "0 Surv Gold" or other mappings).
+ *    - Known valid statuses/segments ("0 Surv Gold", "1 Surv", ..., "20+ Surv", active DEFAULT_LEAD_STATUS_MAP / customMap / AQN) are preserved.
+ *    - Legacy/unrecognized statuses cross-check MSISDN via All City Cold > Main Cohort (when reference files are available),
+ *      otherwise preserved if no reference lookup is loaded.
+ * 2. If blank or conflicting (multiple distinct statuses on the same row or across rows for an MSISDN):
+ *    - Cross-check MSISDN via All City Cold > Main Cohort > fallback ('created = 0').
+ */
+export function resolvePreservedOrMappedCustomerStatus(params: {
+  existingStatuses?: readonly (string | null | undefined)[];
+  hasConflict?: boolean;
+  hasReferenceLookup: boolean;
+  lookupFromRef?: () => PreservedStatusLookupResult;
+  customMap?: LeadStatusMapping;
+  fallback?: string;
+  normalizeStatus?: (val: string) => string;
+}): PreservedCustomerStatusOutcome {
+  const {
+    existingStatuses = [],
+    hasConflict = false,
+    hasReferenceLookup,
+    lookupFromRef,
+    customMap,
+    fallback = 'created = 0',
+    normalizeStatus,
+  } = params;
+
+  let firstVal = '';
+  let firstKey = '';
+  let multiDistinct = Boolean(hasConflict);
+
+  for (let i = 0; i < existingStatuses.length; i++) {
+    const raw = (existingStatuses[i] ?? '').trim();
+    if (!raw || isNullLikeValue(raw)) continue;
+    const val = normalizeStatus ? normalizeStatus(raw).trim() : raw;
+    if (!val || isNullLikeValue(val)) continue;
+    const key = normalizeCustomerStatusCompareKey(val);
+    if (!key) continue;
+    if (!firstKey) {
+      firstVal = val;
+      firstKey = key;
+    } else if (key !== firstKey) {
+      multiDistinct = true;
+      break;
+    }
+  }
+
+  if (!multiDistinct && firstVal) {
+    if (isExplicitCreateZeroStatus(firstVal)) {
+      return { status: firstVal, origin: 'preservedCreateZero' };
+    }
+    if (isKnownValidCustomerStatus(firstVal, customMap)) {
+      return { status: firstVal, origin: 'preservedKnown' };
+    }
+    // Legacy or unrecognized status not matching current mapping
+    if (hasReferenceLookup && lookupFromRef) {
+      const refRes = lookupFromRef();
+      const refClean = (refRes.status ?? '').trim();
+      if (refRes.found && refClean && !isNullLikeValue(refClean)) {
+        return { status: refClean, origin: 'reference' };
+      }
+      return { status: fallback, origin: 'fallback' };
+    }
+    return { status: firstVal, origin: 'preservedUnmatched' };
+  }
+
+  // Blank/null or conflicting statuses -> cross-check via MSISDN (All City Cold > Main Cohort > fallback)
+  if (hasReferenceLookup && lookupFromRef) {
+    const refRes = lookupFromRef();
+    const refClean = (refRes.status ?? '').trim();
+    if (refRes.found && refClean && !isNullLikeValue(refClean)) {
+      return { status: refClean, origin: 'reference' };
+    }
+  }
+  return { status: fallback, origin: 'fallback' };
+}
+
+/**
  * Custom business ordering for Customer Status Details & Lead Status Mapping:
  * Top Buckets / Cohorts:
  *   0 Served cold / 0 Served
@@ -677,6 +912,9 @@ export function loadSavedExtraFolderPaths(): ExtraFolderPathsMap {
     if (typeof parsed.metabaseDnd === 'string') out.metabaseDnd = parsed.metabaseDnd;
     if (typeof parsed.kamTagged === 'string') out.kamTagged = parsed.kamTagged;
     if (typeof parsed.manualExclude === 'string') out.manualExclude = parsed.manualExclude;
+    if (typeof parsed.only_telesales_and_kam_order === 'string') {
+      out.only_telesales_and_kam_order = parsed.only_telesales_and_kam_order;
+    }
     return out;
   } catch {
     return {};
@@ -723,6 +961,9 @@ export function classifyReferenceFileRole(fileName: string): ReferenceFileRole |
   if (/manual[\s_-]*exclude(?:[\s_-]*list)?/i.test(fileName)) {
     return 'manualExclude';
   }
+  if (/only[\s_-]*telesales[\s_-]*and[\s_-]*kam[\s_-]*order/i.test(fileName)) {
+    return 'only_telesales_and_kam_order';
+  }
   return null;
 }
 
@@ -737,6 +978,7 @@ export function pickThreeReferenceFilesFromList(
   metabaseDnd: File | null;
   kamTagged: File | null;
   manualExclude: File | null;
+  only_telesales_and_kam_order: File | null;
   matchedPaths: ExtraFolderPathsMap;
   otherFiles: File[];
 } {
@@ -748,6 +990,7 @@ export function pickThreeReferenceFilesFromList(
   let metabaseDnd: File | null = null;
   let kamTagged: File | null = null;
   let manualExclude: File | null = null;
+  let only_telesales_and_kam_order: File | null = null;
   const matchedPaths: ExtraFolderPathsMap = {};
   const otherFiles: File[] = [];
 
@@ -822,6 +1065,11 @@ export function pickThreeReferenceFilesFromList(
       }
       if (/manual[\s_-]*exclude[\s_-]*list/.test(lowerName)) score += 60;
       if (rel.split('/').length <= 2) score += 20;
+    } else if (role === 'only_telesales_and_kam_order') {
+      if (rel.endsWith('/telesales_lead/only_telesales_and_kam_order.csv')) score += 120;
+      if (lowerName === 'only_telesales_and_kam_order.csv') score += 100;
+      if (/only[\s_-]*telesales[\s_-]*and[\s_-]*kam[\s_-]*order/.test(lowerName)) score += 60;
+      if (rel.split('/').length <= 2) score += 20;
     }
     return score;
   };
@@ -876,6 +1124,15 @@ export function pickThreeReferenceFilesFromList(
         manualExclude = file;
         matchedPaths.manualExclude = relPath;
       }
+    } else if (role === 'only_telesales_and_kam_order') {
+      if (
+        !only_telesales_and_kam_order ||
+        scorePath('only_telesales_and_kam_order', file) >=
+          scorePath('only_telesales_and_kam_order', only_telesales_and_kam_order)
+      ) {
+        only_telesales_and_kam_order = file;
+        matchedPaths.only_telesales_and_kam_order = relPath;
+      }
     }
   }
 
@@ -887,6 +1144,7 @@ export function pickThreeReferenceFilesFromList(
     metabaseDnd,
     kamTagged,
     manualExclude,
+    only_telesales_and_kam_order,
     matchedPaths,
     otherFiles,
   };

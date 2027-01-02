@@ -20,7 +20,6 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatProgressPct, getTodayYmd, roundProgressPct } from '../utils/formatters';
 import {
-  CUSTOMER_STATUS_FALLBACK,
   buildCustomerSourceDataset,
   buildCustomerStatusLookup,
   detectCustomerSourceRoleFromFileName,
@@ -30,7 +29,7 @@ import {
   type CustomerSourceRow,
   type DiscoveredCustomerSourceFile,
 } from '../utils/customerSource';
-import { computeFinalCustomerStatusCategory } from '../utils/leadStatusMapping';
+import { isOnlyTelesalesAndKamOrderFileName } from '../utils/customerSourceShared';
 import {
   computeTsExportDefaultNames,
   countFileDataRowsFastOnly,
@@ -67,6 +66,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
 
 interface SharedCustomerStatusLookupPayload {
   entries: Array<[number, string]>;
+  allCityColdEntries?: Array<[number, string]>;
   allCityColdCount: number;
   mainCohortCount: number;
   sourceLabel: string;
@@ -81,6 +81,7 @@ interface TsCallDetailsCombineViewProps {
   sharedReferenceLoaded?: boolean;
   sharedReferenceSummary?: string;
   onRequestSharedCustomerStatusLookup?: () => Promise<SharedCustomerStatusLookupPayload>;
+  onWorkStateChange?: (hasWork: boolean) => void;
 }
 
 type TsSubTab = 'files' | 'combine';
@@ -118,6 +119,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   sharedReferenceLoaded = false,
   sharedReferenceSummary = '',
   onRequestSharedCustomerStatusLookup,
+  onWorkStateChange,
 }) => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -230,12 +232,26 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     }
   }, [resetSignal]);
 
+  const hasActiveWork =
+    rawFiles.length > 0 ||
+    selectedAllCityCold !== null ||
+    selectedMainCohort !== null ||
+    combinedSheets.length > 0 ||
+    isProcessing;
+
+  useEffect(() => {
+    onWorkStateChange?.(hasActiveWork);
+  }, [hasActiveWork, onWorkStateChange]);
+
   const callDetailsCandidateFiles = useMemo(() => {
     const extraFileRefs = new Set<File>();
     if (selectedAllCityCold?.file) extraFileRefs.add(selectedAllCityCold.file);
     if (selectedMainCohort?.file) extraFileRefs.add(selectedMainCohort.file);
     return rawFiles.filter(
-      (f) => !extraFileRefs.has(f) && detectCustomerSourceRoleFromFileName(f.name) === null
+      (f) =>
+        !extraFileRefs.has(f) &&
+        !isOnlyTelesalesAndKamOrderFileName(f.name) &&
+        detectCustomerSourceRoleFromFileName(f.name) === null
     );
   }, [rawFiles, selectedAllCityCold, selectedMainCohort]);
 
@@ -247,7 +263,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
   const inRangeFiles = discoverySummary.matchedFiles;
   const hasBothExtraFiles = selectedMainCohort !== null && selectedAllCityCold !== null;
-  const canProcess = inRangeFiles.length > 0 || hasBothExtraFiles || sharedReferenceLoaded;
+  const canProcess = inRangeFiles.length > 0;
 
   // Lightweight dry-run row counting (CSV LF / XLSX dimension metadata only; never full parse)
   useEffect(() => {
@@ -449,8 +465,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
   // Selection / Dry-Run Only on Folder or File Pick (no parsing, uploading, or pipeline run)
   const handleFilesAdded = (fileList: FileList | File[], isFolder: boolean) => {
-    const arr = Array.from(fileList);
-    if (arr.length === 0) return;
+    const rawArr = Array.from(fileList);
+    if (rawArr.length === 0) return;
+    // Strictly exclude only_telesales_and_kam_order.csv (reserved for File Organizer -> Required Data Folder)
+    const excludedKamOrderCount = rawArr.filter((f) => isOnlyTelesalesAndKamOrderFileName(f.name)).length;
+    const arr = rawArr.filter((f) => !isOnlyTelesalesAndKamOrderFileName(f.name));
+    if (arr.length === 0) {
+      if (excludedKamOrderCount > 0) {
+        onShowToast?.(
+          'only_telesales_and_kam_order.csv belongs exclusively in File Organizer → Required Data Folder.'
+        );
+      }
+      return;
+    }
     setError(null);
     setRawFiles(arr);
     setFileRowCounts({});
@@ -477,9 +504,17 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     if (nextAllCity?.file) extraFileRefs.add(nextAllCity.file);
     if (nextMainCohort?.file) extraFileRefs.add(nextMainCohort.file);
     const callCandidates = arr.filter(
-      (f) => !extraFileRefs.has(f) && detectCustomerSourceRoleFromFileName(f.name) === null
+      (f) =>
+        !extraFileRefs.has(f) &&
+        !isOnlyTelesalesAndKamOrderFileName(f.name) &&
+        detectCustomerSourceRoleFromFileName(f.name) === null
     );
     const summary = discoverTsCallDetailsFilesWithSummary(callCandidates, startDate, endDate, 5);
+    if (excludedKamOrderCount > 0) {
+      onShowToast?.(
+        'Skipped only_telesales_and_kam_order.csv (use it inside File Organizer → Required Data Folder).'
+      );
+    }
     if (summary.rangeError && summary.matchedCount === 0 && !(nextAllCity && nextMainCohort)) {
       setError(summary.rangeError);
     } else if (summary.matchedCount > 0) {
@@ -492,7 +527,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       );
     } else if (nextAllCity && nextMainCohort) {
       onShowToast?.(
-        'Dry-run ready: Main Cohort & All City Cold matched. Click Process to build customer_status table.'
+        'Main Cohort & All City Cold matched. Select Call Details files in range and click Process.'
       );
     }
   };
@@ -518,7 +553,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setError(discoverySummary.rangeError);
       return;
     }
-    if (inRangeFiles.length === 0 && !hasBothExtraFiles && !hasSharedSource) {
+    if (inRangeFiles.length === 0) {
+      setError('No matching Call Details files found in the selected date range.');
       return;
     }
 
@@ -729,7 +765,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         (allCityEntry?.validRowCount ?? 0) +
         (sharedPayload?.entries.length ?? 0);
       setProcessProgress({
-        phase: 'Building merged customer_status table…',
+        phase: 'Preparing Customer Mapping lookup…',
         fileIndex: stepIdx,
         totalFiles: totalSteps,
         fileName: '',
@@ -738,25 +774,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       });
       await new Promise((r) => setTimeout(r, 0));
 
-      let csDataset: {
-        rows: Array<[number, string]>;
-        totalInputRows: number;
-        allCityCount: number;
-        mainCohortCount: number;
-        sourceNames: string[];
-      };
       let csLookup: Map<number, string>;
+      let allCityColdLookup: Map<number, string>;
 
       if (allCityEntry && mainCohortEntry) {
         const built = buildCustomerSourceDataset(allCityEntry.rows, mainCohortEntry.rows);
         csLookup = buildCustomerStatusLookup(built);
-        csDataset = {
-          rows: built.rows,
-          totalInputRows: built.totalInputRows,
-          allCityCount: built.allCityCount,
-          mainCohortCount: built.mainCohortCount,
-          sourceNames: [allCityEntry.fileName, mainCohortEntry.fileName],
-        };
+        allCityColdLookup = buildCustomerStatusLookup(
+          buildCustomerSourceDataset(allCityEntry.rows, [])
+        );
       } else {
         const sharedAllCityRows: CustomerSourceRow[] = [];
         if (allCityEntry) {
@@ -778,111 +804,15 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         }
         const built = buildCustomerSourceDataset(sharedAllCityRows, sharedFallbackRows);
         csLookup = buildCustomerStatusLookup(built);
-        const names: string[] = [];
-        if (allCityEntry) names.push(allCityEntry.fileName);
-        if (mainCohortEntry) names.push(mainCohortEntry.fileName);
-        if (sharedPayload?.sourceLabel) names.push(`Shared: ${sharedPayload.sourceLabel}`);
-        csDataset = {
-          rows: built.rows,
-          totalInputRows: built.totalInputRows,
-          allCityCount: allCityEntry ? built.allCityCount : (sharedPayload?.allCityColdCount ?? 0),
-          mainCohortCount: allCityEntry ? built.mainCohortCount : (sharedPayload?.mainCohortCount ?? built.mainCohortCount),
-          sourceNames: names.length > 0 ? names : ['Customer Mapping Data'],
-        };
-      }
-
-      // Unified customer_status table:
-      // Col 0: Final ('Old Customer' vs 'Acquisition Customer')
-      // Col 1: Customer Status Details (immediately after Final, 'created = 0' fallback)
-      // Col 2: MSISDN
-      // Col 3: customer_status
-      const csRows: string[][] = csDataset.rows.map(([msisdn, rawStatus]) => {
-        const status = rawStatus && rawStatus.trim() ? rawStatus.trim() : CUSTOMER_STATUS_FALLBACK;
-        return [
-          computeFinalCustomerStatusCategory(status),
-          status,
-          String(msisdn),
-          status,
-        ];
-      });
-      const customerStatusSheet: CombinedSheetData = {
-        name: 'customer_status',
-        normalizedKey: 'customerstatus',
-        headers: ['Final', 'Customer Status Details', 'MSISDN', 'customer_status'],
-        rows: csRows,
-        rawRowCount: csDataset.totalInputRows,
-        skippedEmptyRows: 0,
-        parsedRowCount: csRows.length,
-        separatorRowCount: 0,
-        sourceFileCount: csDataset.sourceNames.length,
-        sourceFileNames: csDataset.sourceNames,
-        sourceFiles: [],
-        columns: [
-          {
-            name: 'Final',
-            normalizedKey: 'final',
-            inferredFormat: 'str',
-            overrideFormat: null,
-          },
-          {
-            name: 'Customer Status Details',
-            normalizedKey: 'customerstatusdetails',
-            inferredFormat: 'str',
-            overrideFormat: null,
-          },
-          {
-            name: 'MSISDN',
-            normalizedKey: 'msisdn',
-            inferredFormat: 'int',
-            overrideFormat: null,
-          },
-          {
-            name: 'customer_status',
-            normalizedKey: 'customerstatus',
-            inferredFormat: 'str',
-            overrideFormat: null,
-          },
-        ],
-        sampleValues: [
-          ['Old Customer', 'Acquisition Customer'],
-          csRows.slice(0, 300).map((r) => r[1]),
-          csRows.slice(0, 300).map((r) => r[2]),
-          csRows.slice(0, 300).map((r) => r[3]),
-        ],
-      };
-
-      // If no Call Details files matched, output the merged customer_status table directly
-      if (inRangeFiles.length === 0) {
-        setProcessProgress({
-          phase: 'Complete',
-          fileIndex: totalSteps,
-          totalFiles: totalSteps,
-          fileName: '',
-          percent: 100,
-          rowsLoaded: csRows.length,
-        });
-        const onlySourceSheets = [customerStatusSheet];
-        const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
-          onlySourceSheets,
-          globalFormats
-        );
-        if (globalsChanged) {
-          setGlobalFormats(syncedGlobals);
-          saveGlobalColumnFormats(syncedGlobals);
+        if (sharedAllCityRows.length > 0) {
+          allCityColdLookup = buildCustomerStatusLookup(
+            buildCustomerSourceDataset(sharedAllCityRows, [])
+          );
+        } else if (sharedPayload?.allCityColdEntries && sharedPayload.allCityColdEntries.length > 0) {
+          allCityColdLookup = new Map<number, string>(sharedPayload.allCityColdEntries);
+        } else {
+          allCityColdLookup = new Map<number, string>();
         }
-        setApplyGlobally(true);
-        setCombinedSheets(onlySourceSheets);
-        setCombineDiagnostics(null);
-        setSelectedSheetKey('customerstatus');
-        setColumnFilters({});
-        setOpenFilterColIdx(null);
-        setColumnSearch('');
-        setPage(1);
-        setSubTab('combine');
-        onShowToast?.(
-          `Built customer_status table: ${csRows.length.toLocaleString()} unique MSISDN rows (All City Cold: ${csDataset.allCityCount.toLocaleString()}, Main Cohort: ${csDataset.mainCohortCount.toLocaleString()}).`
-        );
-        return;
       }
 
       // Step 3..N: Process all matched Call Details workbooks with MSISDN cross-check
@@ -920,20 +850,24 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           liveCallStates[fileId] = st;
           setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
         },
-        csLookup
+        csLookup,
+        allCityColdLookup
       );
       if (sheets.length === 0) {
         setError('Matched files did not contain any readable sheets with data.');
         return;
       }
 
-      const allSheetsWithSource = [
-        ...sheets.filter((s) => s.normalizedKey !== 'customerstatus' && s.normalizedKey !== 'customersource'),
-        customerStatusSheet,
-      ];
+      const filteredSheets = sheets.filter(
+        (s) => s.normalizedKey !== 'customerstatus' && s.normalizedKey !== 'customersource'
+      );
+      if (filteredSheets.length === 0) {
+        setError('Matched files did not contain any readable sheets with data.');
+        return;
+      }
 
       const { formats: syncedGlobals, changed: globalsChanged } = ensureGlobalFormatsForSheets(
-        allSheetsWithSource,
+        filteredSheets,
         globalFormats
       );
       if (globalsChanged) {
@@ -942,18 +876,19 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       }
       setApplyGlobally(true);
       setFileRowCounts((prev) => ({ ...prev, ...exactCounts }));
-      setCombinedSheets(allSheetsWithSource);
+      setCombinedSheets(filteredSheets);
       setCombineDiagnostics(diagnostics);
-      setSelectedSheetKey(pickDefaultCombinedSheet(sheets));
+      setSelectedSheetKey(pickDefaultCombinedSheet(filteredSheets));
       setColumnFilters({});
       setOpenFilterColIdx(null);
       setColumnSearch('');
       setPage(1);
       setSubTab('combine');
-      const targetName = pickTargetStatusSheetName(sheets.map((s) => s.name)) ?? sheets[0].name;
-      const targetSheet = sheets.find((s) => s.name === targetName) ?? sheets[0];
+      const targetName =
+        pickTargetStatusSheetName(filteredSheets.map((s) => s.name)) ?? filteredSheets[0].name;
+      const targetSheet = filteredSheets.find((s) => s.name === targetName) ?? filteredSheets[0];
       onShowToast?.(
-        `Processed ${inRangeFiles.length} file(s) across ${allSheetsWithSource.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows · customer_status: ${csRows.length.toLocaleString()} rows.`
+        `Processed ${inRangeFiles.length} file(s) across ${filteredSheets.length} tabs · ${targetSheet.name}: ${targetSheet.rows.length.toLocaleString()} rows.`
       );
     } catch (err) {
       if (!isMountedRef.current || processRunIdRef.current !== currentRunId) return;
@@ -1459,7 +1394,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                 <CheckCircle2 className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
                 <span>
                   Shared Customer Mapping Data active
-                  {sharedReferenceSummary ? ` (${sharedReferenceSummary})` : ''} — will be applied first to Customer Status Details &amp; Final classification.
+                  {sharedReferenceSummary ? ` (${sharedReferenceSummary})` : ''} — will be applied first to Final Customer Status &amp; Final classification.
                 </span>
               </div>
             )}

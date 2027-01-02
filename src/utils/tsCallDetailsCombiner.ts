@@ -15,6 +15,9 @@ import { MSISDN_HEADER_KEYS } from './customerSourceShared';
 import {
   OLD_CUSTOMER_STATUS_SET,
   computeFinalCustomerStatusCategory,
+  isExplicitCreateZeroStatus,
+  isInternalCreateZeroStatus,
+  resolveDailyCallDetailsFinalCustomerStatus,
 } from './leadStatusMapping';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
 import { readSavedWrapupMapping } from './wrapupStorage';
@@ -164,8 +167,8 @@ export const DEFAULT_GLOBAL_COLUMN_FORMATS: Record<string, TsColumnFormat> = {
   ringtime: 'int',
   ringtimehis: 'int',
   ringtimehms: 'int',
-  talktimehis: 'int',
-  talktimehms: 'int',
+  talktimehis: 'duration',
+  talktimehms: 'duration',
   talktimemapping: 'str',
   timeperiod: 'str',
   status: 'str',
@@ -200,16 +203,19 @@ export function renameCustomerStatusDetailsHeader(rawHeader: string): string {
   const lower = trimmed.toLowerCase();
   const norm = normalizeHeaderKey(trimmed);
 
-  // 1. Final_customer_status -> Customer_Status
+  // 1. Final_customer_status / customer_status / customer_status_details -> Final Customer Status
   if (
     norm === 'finalcustomerstatus' ||
     norm === 'customerstatus' ||
+    norm === 'customerstatusdetails' ||
     lower === 'final_customer_status' ||
     lower === 'final customer status' ||
     lower === 'customer_status' ||
-    lower === 'customer status'
+    lower === 'customer status' ||
+    lower === 'customer_status_details' ||
+    lower === 'customer status details'
   ) {
-    return 'Customer_Status';
+    return 'Final Customer Status';
   }
 
   // 2. call_status -> Call Status
@@ -429,19 +435,136 @@ function findAllCustomerStatusColIndices(headers: string[]): number[] {
   return indices;
 }
 
-function findCustomerStatusDetailsColIndex(headers: string[]): number {
+const ENGLISH_MONTH_TOKEN =
+  '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const BANGLA_MONTH_TOKEN =
+  '(?:জানুয়ারি|জানুয়ারী|জানুয়ারী|ফেব্রুয়ারি|ফেব্রুয়ারী|ফেব্রুয়ারী|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|আগষ্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর|বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|অগ্রহায়ন|পৌষ|মাঘ|ফাল্গুন|চৈত্র)';
+const STATUS_MONTH_SUFFIX_RE = new RegExp(
+  `(?:^|[\\s\\-_/,\\(\\[])(?:${ENGLISH_MONTH_TOKEN}|${BANGLA_MONTH_TOKEN})(?:\\s*['’\\-_/]?\\s*(?:20\\d{2}|19\\d{2}|\\d{2}|[০-৯]{2,4}))?(?=$|[\\s\\-_/,\\)\\]])`,
+  'giu'
+);
+
+/**
+ * Removes embedded English or Bangla month names (and optional attached years)
+ * from status-wise labels/categories while preserving clean normalized text,
+ * fallback `'created = 0'`, and exact cohort/classification names.
+ */
+export function stripMonthNamesFromStatusLabel(raw: string): string {
+  const normalized = normalizeWhitespace(raw);
+  if (!normalized) return '';
+  const lower = normalized.toLowerCase();
+  if (
+    isInternalCreateZeroStatus(normalized) ||
+    lower === 'old customer' ||
+    lower === 'acquisition customer' ||
+    OLD_CUSTOMER_STATUS_SET.has(lower)
+  ) {
+    return normalized;
+  }
+
+  let cleaned = normalized;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = cleaned.replace(STATUS_MONTH_SUFFIX_RE, ' ');
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  cleaned = cleaned
+    .replace(/\(\s*\)|\[\s*\]/g, ' ')
+    .replace(/(?:^[\s\-_/,:]+|[\s\-_/,:]+$)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return cleaned || normalized;
+}
+
+function isDuplicateCustomerStatusHeader(rawHeader: string): boolean {
+  const norm = normalizeHeaderKey(rawHeader);
+  return (
+    norm === 'customerstatus' ||
+    norm === 'customerstatusdetails' ||
+    norm === 'finalcustomerstatus'
+  );
+}
+
+function isStatusWiseSheetNameOrKey(sheetName: string, sheetKey?: string): boolean {
+  const k = sheetKey ? normalizeHeaderKey(sheetKey) : normalizeHeaderKey(sheetName);
+  const n = normalizeHeaderKey(sheetName);
+  return (
+    k === 'customerstatuswisedetails' ||
+    k === 'customerstatuswiseorder' ||
+    k === 'previousdaycalldetails' ||
+    k === 'statuswisesummary' ||
+    k.includes('statuswise') ||
+    n.includes('statuswise')
+  );
+}
+
+function normalizeStatusWiseLabelsInSheet(
+  sheetName: string,
+  sheetKey: string,
+  headers: string[],
+  rows: string[][],
+  sampleValues: string[][]
+): void {
+  if (!isStatusWiseSheetNameOrKey(sheetName, sheetKey)) return;
+  const targetCols: number[] = [];
   for (let c = 0; c < headers.length; c++) {
-    const norm = normalizeHeaderKey(headers[c]);
-    const lower = headers[c].trim().toLowerCase();
+    const h = headers[c];
+    const norm = normalizeHeaderKey(h);
     if (
-      norm === 'customerstatusdetails' ||
-      lower === 'customer_status_details' ||
-      lower === 'customer status details'
+      isCustomerOrLeadStatusHeader(h) ||
+      norm === 'status' ||
+      norm === 'category' ||
+      norm === 'label' ||
+      norm === 'statusname' ||
+      norm === 'statuslabel' ||
+      norm === 'rowlabels'
     ) {
-      return c;
+      targetCols.push(c);
     }
   }
-  return -1;
+  if (targetCols.length === 0) return;
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || isBlankRow(row)) continue;
+    for (let i = 0; i < targetCols.length; i++) {
+      const c = targetCols[i];
+      const cur = row[c] ?? '';
+      if (!cur) continue;
+      const stripped = stripMonthNamesFromStatusLabel(cur);
+      if (stripped !== cur) {
+        row[c] = stripped;
+      }
+    }
+  }
+
+  for (let i = 0; i < targetCols.length; i++) {
+    const c = targetCols[i];
+    const samples: string[] = [];
+    for (let r = 0; r < rows.length && samples.length < 300; r++) {
+      const v = (rows[r]?.[c] ?? '').trim();
+      if (v) samples.push(v);
+    }
+    sampleValues[c] = samples;
+  }
+}
+
+function findFinalCustomerStatusColIndex(headers: string[]): number {
+  const exactIdx = headers.findIndex((h) => {
+    const norm = normalizeHeaderKey(h);
+    return norm === 'finalcustomerstatus';
+  });
+  if (exactIdx >= 0) return exactIdx;
+  const detailsIdx = headers.findIndex((h) => {
+    const norm = normalizeHeaderKey(h);
+    return norm === 'customerstatusdetails';
+  });
+  if (detailsIdx >= 0) return detailsIdx;
+  return headers.findIndex((h) => {
+    const norm = normalizeHeaderKey(h);
+    return norm === 'customerstatus';
+  });
 }
 
 /**
@@ -470,6 +593,7 @@ function syncFinalClassificationColumns(
     const effective = rawStatus || fallback;
     const classified = computeFinalCustomerStatusCategory(effective);
     for (let i = 0; i < finalCols.length; i++) {
+      if (isExplicitCreateZeroStatus(row[finalCols[i]] ?? '')) continue;
       row[finalCols[i]] = classified;
     }
   }
@@ -491,10 +615,31 @@ export function applyCustomerStatusCrossCheck(
   sampleValues: string[][],
   lookup: Map<number, string>,
   fallback = CUSTOMER_STATUS_FALLBACK,
-  createIfMissing = false
+  createIfMissing = false,
+  allCityColdLookup?: Map<number, string> | null
 ): number {
   const msisdnColIdx = headers.findIndex(isMsisdnHeader);
   if (msisdnColIdx < 0) return -1;
+
+  const hasColdLookup = Boolean(allCityColdLookup && allCityColdLookup.size > 0);
+  const hasMappedLookup = Boolean((lookup && lookup.size > 0) || hasColdLookup);
+  const lookupRowMapped = (rawMsisdn: string) => {
+    const mInt = normalizeValidMsisdn(rawMsisdn);
+    if (mInt !== null && lookup && lookup.has(mInt)) {
+      const mapped = normalizeWhitespace(lookup.get(mInt) ?? '');
+      return { found: Boolean(mapped), status: mapped || fallback };
+    }
+    return { found: false, status: fallback };
+  };
+  const lookupRowAllCityCold = (rawMsisdn: string) => {
+    if (!hasColdLookup) return { found: false, status: '' };
+    const mInt = normalizeValidMsisdn(rawMsisdn);
+    if (mInt !== null && allCityColdLookup!.has(mInt)) {
+      const lead = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '');
+      return { found: true, status: lead || fallback };
+    }
+    return { found: false, status: '' };
+  };
 
   let statusColIdxs = findAllCustomerStatusColIndices(headers);
   if (statusColIdxs.length === 0) {
@@ -508,7 +653,13 @@ export function applyCustomerStatusCrossCheck(
         for (let r = 0; r < rows.length; r++) {
           const row = rows[r];
           if (!row || isBlankRow(row)) continue;
-          const nextStatus = resolveCustomerStatusFromLookup(row[msisdnColIdx] ?? '', lookup, fallback);
+          const finalHasCreateZero = finalCols.some((fc) => isExplicitCreateZeroStatus(row[fc] ?? ''));
+          if (finalHasCreateZero) continue;
+          const coldRes = lookupRowAllCityCold(row[msisdnColIdx] ?? '');
+          const rawStatus = coldRes.found
+            ? coldRes.status
+            : resolveCustomerStatusFromLookup(row[msisdnColIdx] ?? '', lookup, fallback);
+          const nextStatus = stripMonthNamesFromStatusLabel(rawStatus) || fallback;
           const classified = computeFinalCustomerStatusCategory(nextStatus);
           for (let i = 0; i < finalCols.length; i++) {
             row[finalCols[i]] = classified;
@@ -521,7 +672,7 @@ export function applyCustomerStatusCrossCheck(
       return -1;
     }
     const newIdx = headers.length;
-    headers.push('Customer Status Details');
+    headers.push('Final Customer Status');
     sampleValues.push([]);
     for (let r = 0; r < rows.length; r++) {
       rows[r].push('');
@@ -537,14 +688,31 @@ export function applyCustomerStatusCrossCheck(
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
     if (!row || isBlankRow(row)) continue;
-    const nextStatus = resolveCustomerStatusFromLookup(row[msisdnColIdx] ?? '', lookup, fallback);
+    const existingStatuses: string[] = [];
+    for (let i = 0; i < statusColIdxs.length; i++) {
+      existingStatuses.push(row[statusColIdxs[i]] ?? '');
+    }
+    const outcome = resolveDailyCallDetailsFinalCustomerStatus({
+      existingStatuses,
+      hasMappedLookup,
+      lookupMapped: hasMappedLookup ? () => lookupRowMapped(row[msisdnColIdx] ?? '') : undefined,
+      lookupAllCityCold: hasColdLookup
+        ? () => lookupRowAllCityCold(row[msisdnColIdx] ?? '')
+        : undefined,
+      fallback,
+      normalizeStatus: stripMonthNamesFromStatusLabel,
+    });
+    const nextStatus = stripMonthNamesFromStatusLabel(outcome.status) || fallback;
     for (let i = 0; i < statusColIdxs.length; i++) {
       row[statusColIdxs[i]] = nextStatus;
     }
     if (finalCols.length > 0) {
-      const classified = computeFinalCustomerStatusCategory(nextStatus);
-      for (let i = 0; i < finalCols.length; i++) {
-        row[finalCols[i]] = classified;
+      const finalHasCreateZero = finalCols.some((fc) => isExplicitCreateZeroStatus(row[fc] ?? ''));
+      if (!finalHasCreateZero) {
+        const classified = computeFinalCustomerStatusCategory(nextStatus);
+        for (let i = 0; i < finalCols.length; i++) {
+          row[finalCols[i]] = classified;
+        }
       }
     }
     if (samples.length < 300) samples.push(nextStatus);
@@ -562,16 +730,17 @@ export function applyCustomerStatusCrossCheck(
 
 /**
  * Ensures column 0 is `'Final'` (`'Old Customer'` vs `'Acquisition Customer'`)
- * and column 1 (immediately after `'Final'`) is `'Customer Status Details'`,
- * populated first from the shared Customer Mapping Data lookup (`'created = 0'` fallback),
- * while synchronizing any remaining customer/lead status and final classification columns.
+ * and column 1 (immediately after `'Final'`) is the single `'Final Customer Status'` column,
+ * populated from the shared Customer Mapping Data lookup (`All City Cold` > `Main Cohort` > `'created = 0'`),
+ * removing any duplicate `'Customer Status Details'`, `'Customer Status'`, or extra `'Final Customer Status'` columns.
  */
 export function ensureFinalColumnFirstInCustomerStatusDetails(
   headers: string[],
   rows: string[][],
   sampleValues: string[][],
   lookup?: Map<number, string> | null,
-  fallback = CUSTOMER_STATUS_FALLBACK
+  fallback = CUSTOMER_STATUS_FALLBACK,
+  allCityColdLookup?: Map<number, string> | null
 ): void {
   const moveColumn = (fromIdx: number, toIdx: number): void => {
     if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
@@ -589,6 +758,23 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
     }
   };
 
+  // Capture all pre-consolidation status values per row (so conflicts across duplicate columns
+  // are detected even after duplicate columns are removed, and explicit "Created=0" in Final is preserved).
+  const preStatusCols = findAllCustomerStatusColIndices(headers);
+  const preFinalIdx = headers.findIndex((h) => h.trim().toLowerCase() === 'final');
+  const preExistingStatusesPerRow: string[][] = rows.map((row) => {
+    const vals: string[] = [];
+    for (let i = 0; i < preStatusCols.length; i++) {
+      const v = normalizeWhitespace(row?.[preStatusCols[i]] ?? '');
+      if (v) vals.push(v);
+    }
+    if (preFinalIdx >= 0 && vals.length === 0) {
+      const fv = normalizeWhitespace(row?.[preFinalIdx] ?? '');
+      if (isExplicitCreateZeroStatus(fv)) vals.push(fv);
+    }
+    return vals;
+  });
+
   // 1. Place 'Final' at column 0
   const existingFinalIdx = headers.findIndex((h) => h.trim().toLowerCase() === 'final');
   if (existingFinalIdx === -1) {
@@ -604,32 +790,70 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
     }
   }
 
-  // 2. Place 'Customer Status Details' immediately after 'Final' (column 1)
-  let detailsIdx = findCustomerStatusDetailsColIndex(headers);
-  if (detailsIdx === -1) {
-    // Check if another matching customer/lead status column exists (e.g., Customer_Status)
+  // 2. Consolidate all duplicate customer status columns into a single 'Final Customer Status' at index 1
+  const statusCandidateIndices = headers
+    .map((h, i) => (i > 0 && isDuplicateCustomerStatusHeader(h) ? i : -1))
+    .filter((i) => i >= 0);
+
+  let finalStatusIdx = findFinalCustomerStatusColIndex(headers);
+  if (finalStatusIdx <= 0) {
     const fallbackStatusIdxs = findAllCustomerStatusColIndices(headers).filter((i) => i > 0);
     const copyFromIdx = fallbackStatusIdxs.length > 0 ? fallbackStatusIdxs[0] : -1;
-    headers.splice(1, 0, 'Customer Status Details');
+    headers.splice(1, 0, 'Final Customer Status');
     sampleValues.splice(1, 0, []);
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r];
       const seedVal = copyFromIdx >= 0 ? (row[copyFromIdx] ?? '') : '';
       row.splice(1, 0, seedVal);
     }
-    detailsIdx = 1;
+    finalStatusIdx = 1;
   } else {
-    headers[detailsIdx] = 'Customer Status Details';
-    if (detailsIdx !== 1) {
-      moveColumn(detailsIdx, 1);
-      detailsIdx = 1;
+    // Seed blank cells in the winning column from any duplicate status column before removing duplicates
+    if (statusCandidateIndices.length > 1) {
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (!row || isBlankRow(row)) continue;
+        if (!normalizeWhitespace(row[finalStatusIdx] ?? '')) {
+          for (let i = 0; i < statusCandidateIndices.length; i++) {
+            const idx = statusCandidateIndices[i];
+            if (idx === finalStatusIdx) continue;
+            const cand = normalizeWhitespace(row[idx] ?? '');
+            if (cand) {
+              row[finalStatusIdx] = cand;
+              break;
+            }
+          }
+        }
+      }
+    }
+    headers[finalStatusIdx] = 'Final Customer Status';
+    if (finalStatusIdx !== 1) {
+      moveColumn(finalStatusIdx, 1);
+      finalStatusIdx = 1;
     }
   }
 
-  // 3. Populate 'Customer Status Details' (col 1), sync all matching status columns,
+  // Remove any remaining duplicate 'Customer Status', 'Customer Status Details', or extra 'Final Customer Status' columns (> 1)
+  for (let c = headers.length - 1; c >= 2; c--) {
+    if (isDuplicateCustomerStatusHeader(headers[c])) {
+      headers.splice(c, 1);
+      if (c < sampleValues.length) sampleValues.splice(c, 1);
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (row && c < row.length) {
+          row.splice(c, 1);
+        }
+      }
+    }
+  }
+
+  // 3. Populate 'Final Customer Status' (col 1), sync any remaining lead status columns,
   //    and compute 'Final' (col 0) + any other final classification columns.
   const msisdnColIdx = headers.findIndex(isMsisdnHeader);
-  const hasLookup = Boolean(lookup && lookup.size > 0 && msisdnColIdx >= 0);
+  const hasColdLookup = Boolean(allCityColdLookup && allCityColdLookup.size > 0 && msisdnColIdx >= 0);
+  const hasLookup = Boolean(
+    msisdnColIdx >= 0 && ((lookup && lookup.size > 0) || hasColdLookup)
+  );
   const allStatusCols = findAllCustomerStatusColIndices(headers).filter((i) => i > 0);
   const otherFinalCols = headers
     .map((h, i) => (i > 0 && isFinalClassificationHeader(h) ? i : -1))
@@ -640,29 +864,48 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
     const row = rows[r];
     if (!row || isBlankRow(row)) continue;
 
-    let resolvedStatus = '';
-    if (hasLookup) {
-      resolvedStatus = resolveCustomerStatusFromLookup(row[msisdnColIdx] ?? '', lookup, fallback);
-    } else {
-      resolvedStatus = normalizeWhitespace(row[detailsIdx] ?? '');
-      if (!resolvedStatus) {
-        for (let i = 0; i < allStatusCols.length; i++) {
-          const cand = normalizeWhitespace(row[allStatusCols[i]] ?? '');
-          if (cand) {
-            resolvedStatus = cand;
-            break;
-          }
-        }
-      }
-      if (!resolvedStatus) {
-        resolvedStatus = fallback;
+    const existingCandidates = preExistingStatusesPerRow[r] ?? [];
+    if (existingCandidates.length === 0) {
+      for (let i = 0; i < allStatusCols.length; i++) {
+        const cand = normalizeWhitespace(row[allStatusCols[i]] ?? '');
+        if (cand) existingCandidates.push(cand);
       }
     }
+
+    const outcome = resolveDailyCallDetailsFinalCustomerStatus({
+      existingStatuses: existingCandidates,
+      hasMappedLookup: hasLookup,
+      fallback,
+      normalizeStatus: stripMonthNamesFromStatusLabel,
+      lookupMapped:
+        hasLookup && lookup && lookup.size > 0
+          ? () => {
+              const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
+              if (mInt !== null && lookup.has(mInt)) {
+                const mapped = normalizeWhitespace(lookup.get(mInt) ?? '');
+                return { found: Boolean(mapped), status: mapped || fallback };
+              }
+              return { found: false, status: fallback };
+            }
+          : undefined,
+      lookupAllCityCold: hasColdLookup
+        ? () => {
+            const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
+            if (mInt !== null && allCityColdLookup!.has(mInt)) {
+              const lead = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '');
+              return { found: true, status: lead || fallback };
+            }
+            return { found: false, status: '' };
+          }
+        : undefined,
+    });
+
+    const resolvedStatus = stripMonthNamesFromStatusLabel(outcome.status) || fallback;
 
     for (let i = 0; i < allStatusCols.length; i++) {
       row[allStatusCols[i]] = resolvedStatus;
     }
-    row[detailsIdx] = resolvedStatus;
+    row[finalStatusIdx] = resolvedStatus;
 
     const finalCategory = computeFinalCustomerStatusCategory(resolvedStatus);
     row[0] = finalCategory;
@@ -677,7 +920,7 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
     for (let i = 0; i < allStatusCols.length; i++) {
       sampleValues[allStatusCols[i]] = detailSamples;
     }
-    sampleValues[detailsIdx] = detailSamples;
+    sampleValues[finalStatusIdx] = detailSamples;
   }
   for (let i = 0; i < otherFinalCols.length; i++) {
     sampleValues[otherFinalCols[i]] = ['Old Customer', 'Acquisition Customer'];
@@ -715,6 +958,8 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
           base[normKey] = 'percentage';
         } else if (normKey === 'msisdn' || normKey.includes('msisdn')) {
           base[normKey] = 'int';
+        } else if (isTalkTimeDurationHeader(normKey)) {
+          base[normKey] = 'duration';
         } else if (v === 'duration' && isTalkOrRingTimeHeader(normKey)) {
           base[normKey] = 'int';
         } else {
@@ -1528,6 +1773,11 @@ export function isMsisdnHeader(header: string): boolean {
   return k === 'msisdn' || k.includes('msisdn') || MSISDN_HEADER_KEYS.has(k);
 }
 
+export function isTalkTimeDurationHeader(header: string): boolean {
+  const k = normalizeHeaderKey(header);
+  return k === 'talktimehis' || k === 'talktimehms';
+}
+
 export function isTalkOrRingTimeHeader(header: string): boolean {
   const k = normalizeHeaderKey(header);
   return (
@@ -1552,6 +1802,9 @@ export function inferColumnFormat(
   const normKey = normalizeHeaderKey(header);
   if (isMsisdnHeader(header)) {
     return 'int';
+  }
+  if (isTalkTimeDurationHeader(header)) {
+    return 'duration';
   }
   if (globalFormats && Object.prototype.hasOwnProperty.call(globalFormats, normKey)) {
     if (globalFormats[normKey] === 'duration' && isTalkOrRingTimeHeader(normKey)) {
@@ -1699,6 +1952,9 @@ export function getEffectiveColumnFormat(
     return 'int';
   }
   if (col.overrideFormat !== null) return col.overrideFormat;
+  if (isTalkTimeDurationHeader(col.normalizedKey)) {
+    return 'duration';
+  }
   if (globalFormats && Object.prototype.hasOwnProperty.call(globalFormats, col.normalizedKey)) {
     return globalFormats[col.normalizedKey];
   }
@@ -2374,7 +2630,12 @@ export function formatCellForDisplay(
     return mInt === null ? '' : String(mInt);
   }
 
-  if (headerName && isTalkOrRingTimeHeader(headerName) && format === 'int') {
+  if (
+    headerName &&
+    isTalkOrRingTimeHeader(headerName) &&
+    !isTalkTimeDurationHeader(headerName) &&
+    format === 'int'
+  ) {
     const secs = parseDurationOrSecondsInt(trimmed);
     return secs === null ? '' : String(secs);
   }
@@ -2436,7 +2697,12 @@ export function formatCellForCsv(
     return mInt === null ? '' : String(mInt);
   }
 
-  if (headerName && isTalkOrRingTimeHeader(headerName) && format === 'int') {
+  if (
+    headerName &&
+    isTalkOrRingTimeHeader(headerName) &&
+    !isTalkTimeDurationHeader(headerName) &&
+    format === 'int'
+  ) {
     const secs = parseDurationOrSecondsInt(trimmed);
     return secs === null ? '' : String(secs);
   }
@@ -2570,7 +2836,8 @@ export async function processAndCombineTsWorkbooks(
   globalFormats: Record<string, TsColumnFormat>,
   onProgress?: (progress: TsProcessProgress) => void,
   onFileProgress?: (fileId: string, status: TsFileProcessStatus) => void,
-  customerStatusLookup?: Map<number, string>
+  customerStatusLookup?: Map<number, string>,
+  allCityColdLookup?: Map<number, string> | null
 ): Promise<{
   sheets: CombinedSheetData[];
   fileRowCounts: Record<string, number>;
@@ -3173,8 +3440,13 @@ export async function processAndCombineTsWorkbooks(
   const builtSheetMap = new Map<string, CombinedSheetData>();
   for (const key of sheetOrder) {
     const acc = sheetMap.get(key)!;
-    // Skip redundant Previous Call Details tab and deduplicate by normalized key
-    if (isRedundantPreviousCallDetailsSheet(acc.normalizedKey) || builtSheetMap.has(acc.normalizedKey)) {
+    // Skip redundant Previous Call Details tab, extra customer_status/customersource tabs, and deduplicate by normalized key
+    if (
+      isRedundantPreviousCallDetailsSheet(acc.normalizedKey) ||
+      acc.normalizedKey === 'customerstatus' ||
+      acc.normalizedKey === 'customersource' ||
+      builtSheetMap.has(acc.normalizedKey)
+    ) {
       continue;
     }
     if (isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey)) {
@@ -3196,16 +3468,30 @@ export async function processAndCombineTsWorkbooks(
     let sampleValues = acc.sampleValues;
 
     const isDetailsSheet = isCustomerStatusWiseDetailsSheet(acc.name, acc.normalizedKey);
-    if (customerStatusLookup && customerStatusLookup.size > 0) {
-      applyCustomerStatusCrossCheck(
+    const hasAnyLookup = Boolean(
+      (customerStatusLookup && customerStatusLookup.size > 0) ||
+        (allCityColdLookup && allCityColdLookup.size > 0)
+    );
+    if (isDetailsSheet) {
+      ensureFinalColumnFirstInCustomerStatusDetails(
         acc.headers,
         finalRows,
         sampleValues,
         customerStatusLookup,
         CUSTOMER_STATUS_FALLBACK,
-        isDetailsSheet
+        allCityColdLookup
       );
-    } else if (!isDetailsSheet) {
+    } else if (hasAnyLookup) {
+      applyCustomerStatusCrossCheck(
+        acc.headers,
+        finalRows,
+        sampleValues,
+        customerStatusLookup ?? new Map<number, string>(),
+        CUSTOMER_STATUS_FALLBACK,
+        false,
+        allCityColdLookup
+      );
+    } else {
       const statusCols = findAllCustomerStatusColIndices(acc.headers);
       if (statusCols.length > 0 && acc.headers.some(isFinalClassificationHeader)) {
         syncFinalClassificationColumns(
@@ -3218,15 +3504,13 @@ export async function processAndCombineTsWorkbooks(
       }
     }
 
-    if (isDetailsSheet) {
-      ensureFinalColumnFirstInCustomerStatusDetails(
-        acc.headers,
-        finalRows,
-        sampleValues,
-        customerStatusLookup,
-        CUSTOMER_STATUS_FALLBACK
-      );
-    }
+    normalizeStatusWiseLabelsInSheet(
+      acc.name,
+      acc.normalizedKey,
+      acc.headers,
+      finalRows,
+      sampleValues
+    );
 
     if (isSummarySheetName(acc.name)) {
       const before = finalRows.length;

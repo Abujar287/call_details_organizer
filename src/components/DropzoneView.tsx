@@ -214,7 +214,7 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
                 ? folderInputRef.current?.click()
                 : folderFallbackRef.current?.click()
             }
-            title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, and Manual Exclude List"
+            title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <FolderOpen className="h-3.5 w-3.5" />

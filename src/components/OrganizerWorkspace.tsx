@@ -84,7 +84,8 @@ export type OrganizerCohortRole =
   | 'allCityCold'
   | 'metabaseDnd'
   | 'kamTagged'
-  | 'manualExclude';
+  | 'manualExclude'
+  | 'only_telesales_and_kam_order';
 
 export interface OrganizerFolderScanStatus {
   kind: 'success' | 'warning' | 'error';
@@ -782,7 +783,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                       ? refFolderInputRef.current?.click()
                       : refMultiFileFallbackRef.current?.click()
                   }
-                  title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, and Manual Exclude List"
+                  title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />

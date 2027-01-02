@@ -306,6 +306,9 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('tsCallCombine');
   const [tsCombineResetSignal, setTsCombineResetSignal] = useState(0);
+  const [tsCombineHasWork, setTsCombineHasWork] = useState(false);
+  const [switchedWithActiveWork, setSwitchedWithActiveWork] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [organizerSubTab, setOrganizerSubTab] = useState<OrganizerSubTab>('filesFolders');
   const [lastOrganizerExport, setLastOrganizerExport] =
     useState<OrganizerExportBannerInfo | null>(null);
@@ -498,6 +501,7 @@ export default function App() {
       number,
       (payload: {
         entries: Array<[number, string]>;
+        allCityColdEntries?: Array<[number, string]>;
         allCityColdCount: number;
         mainCohortCount: number;
         sourceLabel: string;
@@ -1673,6 +1677,9 @@ export default function App() {
             customerStatusLookupPendingRef.current.delete(msg.requestId);
             resolve({
               entries: Array.isArray(msg.entries) ? msg.entries : [],
+              allCityColdEntries: Array.isArray(msg.allCityColdEntries)
+                ? msg.allCityColdEntries
+                : [],
               allCityColdCount: Number(msg.allCityColdCount) || 0,
               mainCohortCount: Number(msg.mainCohortCount) || 0,
               sourceLabel: typeof msg.sourceLabel === 'string' ? msg.sourceLabel : '',
@@ -2613,7 +2620,14 @@ export default function App() {
           kind: 'warning',
           folderName: null,
           message: 'No files were returned from the folder selection.',
-          missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+          missingRoles: [
+            'mainCohort',
+            'allCityCold',
+            'metabaseDnd',
+            'kamTagged',
+            'manualExclude',
+            'only_telesales_and_kam_order',
+          ],
           scannedSpreadsheetCount: 0,
         });
         return;
@@ -2665,6 +2679,19 @@ export default function App() {
           updatedPaths.manualExclude = picked.matchedPaths.manualExclude;
         }
       }
+      if (picked.only_telesales_and_kam_order) {
+        handleLoadReferenceFile(
+          'only_telesales_and_kam_order',
+          picked.only_telesales_and_kam_order
+        );
+        loadedNames.push(
+          `Only Telesales & KAM Order: ${picked.only_telesales_and_kam_order.name}`
+        );
+        if (picked.matchedPaths.only_telesales_and_kam_order) {
+          updatedPaths.only_telesales_and_kam_order =
+            picked.matchedPaths.only_telesales_and_kam_order;
+        }
+      }
 
       if (Object.keys(updatedPaths).length > 0) {
         setExtraFolderPaths((prev) => ({ ...prev, ...updatedPaths }));
@@ -2686,6 +2713,12 @@ export default function App() {
       if (!picked.manualExclude && !referenceFilesRef.current.manualExclude) {
         missingRoles.push('manualExclude');
       }
+      if (
+        !picked.only_telesales_and_kam_order &&
+        !referenceFilesRef.current.only_telesales_and_kam_order
+      ) {
+        missingRoles.push('only_telesales_and_kam_order');
+      }
 
       const folderPrefix = picked.folderName ? `[${picked.folderName}] ` : '';
       const roleLabelMap: Record<OrganizerCohortRole, string> = {
@@ -2694,6 +2727,7 @@ export default function App() {
         metabaseDnd: 'Metabase DND List',
         kamTagged: 'KAM Tagged Customer List',
         manualExclude: 'Manual Exclude List',
+        only_telesales_and_kam_order: 'Only Telesales & KAM Order',
       };
       const missingLabels = missingRoles.map((r) => roleLabelMap[r]);
 
@@ -2738,7 +2772,14 @@ export default function App() {
           kind: 'error',
           folderName: picked.folderName,
           message,
-          missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+          missingRoles: [
+            'mainCohort',
+            'allCityCold',
+            'metabaseDnd',
+            'kamTagged',
+            'manualExclude',
+            'only_telesales_and_kam_order',
+          ],
           scannedSpreadsheetCount: spreadsheetCount,
         });
         showToast(message);
@@ -3008,7 +3049,7 @@ export default function App() {
 
       if (validEntries.length === 0) {
         const message = opts?.referenceOnly
-          ? 'Invalid Required Data Folder selection: no .xlsx, .xls, or .csv files found. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.'
+          ? 'Invalid Required Data Folder selection: no .xlsx, .xls, or .csv files found. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, Only Telesales & KAM Order.'
           : 'Please select .xlsx, .xls, .csv, or .zip files.';
         setCombineError(message);
         if (opts?.referenceOnly) {
@@ -3017,7 +3058,14 @@ export default function App() {
             kind: 'error',
             folderName: null,
             message,
-            missingRoles: ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+            missingRoles: [
+              'mainCohort',
+              'allCityCold',
+              'metabaseDnd',
+              'kamTagged',
+              'manualExclude',
+              'only_telesales_and_kam_order',
+            ],
             scannedSpreadsheetCount: 0,
           });
           showToast(message);
@@ -3081,16 +3129,29 @@ export default function App() {
             .map((f) => f.name)
             .join(', ');
           const message = keepFixed
-            ? `Invalid Required Data Folder selection${sampleBad ? ` (${sampleBad})` : ''}. No matching files found (kept fixed All City Cohort). Expected: Main Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.`
-            : `Invalid Required Data Folder selection${sampleBad ? ` (${sampleBad})` : ''}. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List.`;
+            ? `Invalid Required Data Folder selection${sampleBad ? ` (${sampleBad})` : ''}. No matching files found (kept fixed All City Cohort). Expected: Main Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, Only Telesales & KAM Order.`
+            : `Invalid Required Data Folder selection${sampleBad ? ` (${sampleBad})` : ''}. Expected: Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, Only Telesales & KAM Order.`;
           setCombineError(message);
           setExtraFolderStatus({
             kind: 'error',
             folderName: picked.folderName,
             message,
             missingRoles: keepFixed
-              ? ['mainCohort', 'metabaseDnd', 'kamTagged', 'manualExclude']
-              : ['mainCohort', 'allCityCold', 'metabaseDnd', 'kamTagged', 'manualExclude'],
+              ? [
+                  'mainCohort',
+                  'metabaseDnd',
+                  'kamTagged',
+                  'manualExclude',
+                  'only_telesales_and_kam_order',
+                ]
+              : [
+                  'mainCohort',
+                  'allCityCold',
+                  'metabaseDnd',
+                  'kamTagged',
+                  'manualExclude',
+                  'only_telesales_and_kam_order',
+                ],
             scannedSpreadsheetCount: validEntries.length,
           });
           showToast(message);
@@ -3395,35 +3456,124 @@ export default function App() {
     showToast,
   ]);
 
+  const handleClearAllTabs = useCallback(() => {
+    terminateAllWorkersAndPools();
+    clearOrganizerOnlyState();
+    clearCombinerOnlyState();
+    clearReferenceAndCustomerMappingState();
+    setWrapupModal({
+      isOpen: false,
+      scope: 'organizer',
+      columnName: 'Disposition',
+      totalRows: 0,
+      items: [],
+      isLoading: false,
+      progress: null,
+    });
+    showCompactExportToast(null);
+    setOpenErrorsSignal(0);
+    setTsCombineResetSignal((s) => s + 1);
+    setTsCombineHasWork(false);
+    setSwitchedWithActiveWork(false);
+    setResetConfirmOpen(false);
+    showToast('All tabs cleared');
+  }, [
+    terminateAllWorkersAndPools,
+    clearOrganizerOnlyState,
+    clearCombinerOnlyState,
+    clearReferenceAndCustomerMappingState,
+    showCompactExportToast,
+    showToast,
+  ]);
+
+  const handleConfirmResetCurrentTab = useCallback(() => {
+    const cur = activeTabRef.current;
+    if (cur === 'tsCallCombine') {
+      setTsCombineResetSignal((s) => s + 1);
+      setTsCombineHasWork(false);
+      showToast('Telesales Daily Call Details Organizer reset');
+    } else if (cur === 'organizer') {
+      handleReset();
+    } else {
+      handleClearCombinerFiles();
+    }
+    setResetConfirmOpen(false);
+  }, [handleReset, handleClearCombinerFiles, showToast]);
+
+  const hasStagedSelections =
+    Object.values(pendingRequiredFiles).some(Boolean) || pendingCallDetailsFiles.length > 0;
+
+  const hasOrganizerWork =
+    Boolean(meta) ||
+    isParsing ||
+    Boolean(parseError) ||
+    hasStagedSelections ||
+    hasAnyReferenceFileLoaded(referenceFiles) ||
+    hasAnyReferenceFileLoaded(referenceLoading) ||
+    Boolean(extraFolderStatus);
+
+  const hasCombinerWork =
+    combinerFiles.length > 0 ||
+    hasStagedSelections ||
+    hasAnyReferenceFileLoaded(referenceFiles) ||
+    hasAnyReferenceFileLoaded(referenceLoading) ||
+    Boolean(extraFolderStatus) ||
+    Boolean(combineError) ||
+    isCombining ||
+    isCombiningAll ||
+    isScanningErrors ||
+    isBuildingCustomerMapping ||
+    Boolean(activeAllExportKey);
+
+  const hasAnyActiveWork = tsCombineHasWork || hasOrganizerWork || hasCombinerWork;
+
+  const hasOtherTabWork =
+    (activeTab !== 'tsCallCombine' && tsCombineHasWork) ||
+    (activeTab !== 'organizer' && hasOrganizerWork) ||
+    (activeTab !== 'combiner' && hasCombinerWork);
+
+  const isResetGuardBlinking = switchedWithActiveWork && hasAnyActiveWork;
+
+  useEffect(() => {
+    if (!hasAnyActiveWork && switchedWithActiveWork) {
+      setSwitchedWithActiveWork(false);
+    }
+  }, [hasAnyActiveWork, switchedWithActiveWork]);
+
   const handleSwitchTab = useCallback(
     (nextTab: AppTab) => {
       if (nextTab === activeTabRef.current) return;
+      const hadActiveWork =
+        tsCombineHasWork ||
+        Boolean(meta) ||
+        isParsing ||
+        Boolean(parseError) ||
+        combinerFiles.length > 0 ||
+        hasStagedSelections ||
+        hasAnyReferenceFileLoaded(referenceFilesRef.current) ||
+        Boolean(extraFolderStatus) ||
+        isCombining ||
+        isCombiningAll ||
+        isScanningErrors ||
+        isBuildingCustomerMapping;
       activeTabRef.current = nextTab;
-      terminateAllWorkersAndPools();
-      clearOrganizerOnlyState();
-      clearCombinerOnlyState();
-      clearReferenceAndCustomerMappingState();
-      setWrapupModal({
-        isOpen: false,
-        scope: 'organizer',
-        columnName: 'Disposition',
-        totalRows: 0,
-        items: [],
-        isLoading: false,
-        progress: null,
-      });
-      showCompactExportToast(null);
-      setToastMessage(null);
-      setOpenErrorsSignal(0);
-      setTsCombineResetSignal((s) => s + 1);
+      if (hadActiveWork) {
+        setSwitchedWithActiveWork(true);
+      }
       setActiveTab(nextTab);
     },
     [
-      terminateAllWorkersAndPools,
-      clearOrganizerOnlyState,
-      clearCombinerOnlyState,
-      clearReferenceAndCustomerMappingState,
-      showCompactExportToast,
+      tsCombineHasWork,
+      meta,
+      isParsing,
+      parseError,
+      combinerFiles.length,
+      hasStagedSelections,
+      extraFolderStatus,
+      isCombining,
+      isCombiningAll,
+      isScanningErrors,
+      isBuildingCustomerMapping,
     ]
   );
 
@@ -4733,6 +4883,7 @@ export default function App() {
     if (!worker) {
       return {
         entries: [] as Array<[number, string]>,
+        allCityColdEntries: [] as Array<[number, string]>,
         allCityColdCount: 0,
         mainCohortCount: 0,
         sourceLabel: '',
@@ -4741,6 +4892,7 @@ export default function App() {
     const reqId = ++customerStatusLookupReqIdRef.current;
     return new Promise<{
       entries: Array<[number, string]>;
+      allCityColdEntries?: Array<[number, string]>;
       allCityColdCount: number;
       mainCohortCount: number;
       sourceLabel: string;
@@ -5182,65 +5334,38 @@ export default function App() {
             );
           })()}
 
-          {activeTab === 'tsCallCombine' ? (
-            <button
-              type="button"
-              onClick={() => setTsCombineResetSignal((s) => s + 1)}
-              title="Reset Telesales Daily Call Details Organizer tab"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset</span>
-            </button>
-          ) : activeTab === 'organizer' ? (
-            <button
-              type="button"
-              disabled={
-                isTabErrorBlocked ||
-                (!meta &&
-                  !isParsing &&
-                  !parseError &&
-                  !hasPendingSelections &&
-                  !hasAnyReferenceFileLoaded(referenceFiles) &&
-                  !hasAnyReferenceFileLoaded(referenceLoading) &&
-                  !extraFolderStatus)
-              }
-              onClick={handleReset}
-              title="Reset tab & remove uploaded file"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[#e2e8f0] disabled:text-[#94a3b8] disabled:hover:bg-white"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={
-                isTabErrorBlocked ||
-                (combinerFiles.length === 0 &&
-                  !hasPendingSelections &&
-                  !hasAnyReferenceFileLoaded(referenceFiles) &&
-                  !hasAnyReferenceFileLoaded(referenceLoading) &&
-                  !extraFolderStatus &&
-                  !combineError &&
-                  !isCombining &&
-                  !isCombiningAll &&
-                  !isScanningErrors &&
-                  !isBuildingCustomerMapping &&
-                  !activeAllExportKey)
-              }
-              onClick={handleClearCombinerFiles}
-              title="Reset tab & remove all uploaded and reference files"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[#e2e8f0] disabled:text-[#94a3b8] disabled:hover:bg-white"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset</span>
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={isTabErrorBlocked || !hasAnyActiveWork}
+            onClick={() => setResetConfirmOpen(true)}
+            title={
+              isResetGuardBlinking
+                ? 'Preserved data from a previous tab is still loaded — click to confirm Reset / Clear All'
+                : activeTab === 'tsCallCombine'
+                  ? 'Reset Telesales Daily Call Details Organizer tab'
+                  : activeTab === 'organizer'
+                    ? 'Reset tab & remove uploaded file'
+                    : 'Reset tab & remove all uploaded and reference files'
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:border-[#e2e8f0] disabled:text-[#94a3b8] disabled:hover:bg-white ${
+              isResetGuardBlinking
+                ? 'btn-reset-guard-blink'
+                : 'border-[#fecaca] bg-white hover:bg-[#fef2f2] text-[#dc2626]'
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>{isResetGuardBlinking && hasOtherTabWork ? 'Clear All' : 'Reset'}</span>
+          </button>
         </div>
       </header>
 
-      {activeTab === 'tsCallCombine' ? (
+      <div
+        className={
+          activeTab === 'tsCallCombine'
+            ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+            : 'hidden'
+        }
+      >
         <Suspense
           fallback={
             <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
@@ -5262,9 +5387,12 @@ export default function App() {
               .filter(Boolean)
               .join(' + ')}
             onRequestSharedCustomerStatusLookup={handleRequestSharedCustomerStatusLookup}
+            onWorkStateChange={setTsCombineHasWork}
           />
         </Suspense>
-      ) : activeTab === 'combiner' ? (
+      </div>
+
+      {activeTab === 'tsCallCombine' ? null : activeTab === 'combiner' ? (
         <Suspense
           fallback={
             <div className="flex-1 flex items-center justify-center text-xs text-[#64748b]">
@@ -5669,6 +5797,87 @@ export default function App() {
             onClose={() => setShowLeadStatusModal(false)}
           />
         </Suspense>
+      )}
+
+      {resetConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
+          onClick={() => setResetConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-[#cbd5e1] bg-white p-5 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="h-9 w-9 rounded-full bg-[#fef2f2] border border-[#fecaca] flex items-center justify-center shrink-0">
+                <AlertTriangle className="h-4.5 w-4.5 text-[#dc2626]" />
+              </div>
+              <div className="min-w-0">
+                <h2
+                  id="reset-confirm-title"
+                  className="text-sm font-bold text-[#0f172a]"
+                >
+                  Confirm Reset / Clear All
+                </h2>
+                <p className="mt-1 text-xs text-[#475569]">
+                  Loaded or in-progress data is preserved across tab switches. Confirm which workspace data you want to clear:
+                </p>
+                <ul className="mt-2 space-y-1 text-xs text-[#0f172a] font-medium">
+                  {tsCombineHasWork && (
+                    <li className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#dc2626]" />
+                      <span>Telesales Daily Call Details Organizer</span>
+                    </li>
+                  )}
+                  {hasOrganizerWork && (
+                    <li className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#dc2626]" />
+                      <span>File Organizer</span>
+                    </li>
+                  )}
+                  {hasCombinerWork && (
+                    <li className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#dc2626]" />
+                      <span>Combined &amp; Organized File</span>
+                    </li>
+                  )}
+                </ul>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#e2e8f0]">
+              <button
+                type="button"
+                onClick={() => setResetConfirmOpen(false)}
+                className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#334155] cursor-pointer"
+              >
+                Cancel
+              </button>
+              {hasOtherTabWork &&
+                ((activeTab === 'tsCallCombine' && tsCombineHasWork) ||
+                  (activeTab === 'organizer' && hasOrganizerWork) ||
+                  (activeTab === 'combiner' && hasCombinerWork)) && (
+                  <button
+                    type="button"
+                    onClick={handleConfirmResetCurrentTab}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#fecaca] bg-[#fef2f2] hover:bg-[#fee2e2] text-[#b91c1c] cursor-pointer"
+                  >
+                    Reset Current Tab
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={handleClearAllTabs}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-white cursor-pointer"
+              >
+                Clear All Tabs
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {toastMessage && (

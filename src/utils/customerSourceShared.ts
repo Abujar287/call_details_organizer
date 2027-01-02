@@ -28,11 +28,26 @@ export const CUSTOMER_STATUS_DETAILS_KEYS = new Set([
 
 const EXT_SUFFIX_RE = /\.(xlsx|xls|csv)$/i;
 
+export function isOnlyTelesalesAndKamOrderFileName(fileName: string): boolean {
+  const norm = normalizeWhitespace(fileName).toLowerCase();
+  if (!norm) return false;
+  return (
+    norm.includes('only_telesales_and_kam_order') ||
+    norm.includes('only telesales and kam order') ||
+    /only[\s_-]*telesales[\s_-]*and[\s_-]*kam[\s_-]*order/i.test(fileName)
+  );
+}
+
 export function detectCustomerSourceRoleFromFileName(
   fileName: string
 ): CustomerSourceRole | null {
   const norm = normalizeWhitespace(fileName).toLowerCase();
   if (!norm || norm.startsWith('~$') || norm.startsWith('._') || norm.startsWith('.')) {
+    return null;
+  }
+
+  // Strictly reserved for File Organizer -> Required Data Folder
+  if (isOnlyTelesalesAndKamOrderFileName(fileName)) {
     return null;
   }
 

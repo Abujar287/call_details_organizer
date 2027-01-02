@@ -403,7 +403,8 @@ export interface OrderedCustomerRefMeta {
     | 'allCityCold'
     | 'metabaseDnd'
     | 'kamTagged'
-    | 'manualExclude';
+    | 'manualExclude'
+    | 'only_telesales_and_kam_order';
   detectedColumns?: string[];
   uniqueLeadStatuses?: number;
   orderCountHeader?: string;
@@ -424,6 +425,7 @@ export interface ReferenceFilesMetaMap {
   metabaseDnd: OrderedCustomerRefMeta | null;
   kamTagged: OrderedCustomerRefMeta | null;
   manualExclude: OrderedCustomerRefMeta | null;
+  only_telesales_and_kam_order: OrderedCustomerRefMeta | null;
 }
 
 export interface UniqueLeadStatusItem {
@@ -510,7 +512,14 @@ export interface StagedImportFile {
   file: File;
   relativePath: string;
   fileExt: 'xlsx' | 'xls' | 'csv';
-  role: 'main' | 'mainCohort' | 'allCityCold' | 'metabaseDnd' | 'kamTagged' | 'manualExclude';
+  role:
+    | 'main'
+    | 'mainCohort'
+    | 'allCityCold'
+    | 'metabaseDnd'
+    | 'kamTagged'
+    | 'manualExclude'
+    | 'only_telesales_and_kam_order';
 }
 
 export type AllExportFileKey =

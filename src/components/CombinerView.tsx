@@ -1871,6 +1871,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     metabaseDnd: null,
     kamTagged: null,
     manualExclude: null,
+    only_telesales_and_kam_order: null,
   };
   const effectiveRefLoading: Record<ReferenceFileRole, boolean> = referenceLoading ?? {
     ordered: Boolean(isLoadingOrderedCustomer),
@@ -1879,6 +1880,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     metabaseDnd: false,
     kamTagged: false,
     manualExclude: false,
+    only_telesales_and_kam_order: false,
   };
   const effectiveRefErrors: Record<ReferenceFileRole, string | null> = referenceErrors ?? {
     ordered: orderedCustomerError ?? null,
@@ -1887,6 +1889,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
     metabaseDnd: null,
     kamTagged: null,
     manualExclude: null,
+    only_telesales_and_kam_order: null,
   };
 
   const pendingRequiredCount = useMemo(
@@ -2242,7 +2245,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           ? 'Fix all validation errors before selecting new files'
                           : isExtraLocked
                             ? 'Required Data Folder already selected/loaded for this session'
-                            : 'Select Required Data Folder (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List)'
+                            : 'Select Required Data Folder (Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, Only Telesales & KAM Order)'
                       }
                       className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                         isExtraLocked

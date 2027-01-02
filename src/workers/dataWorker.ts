@@ -42,10 +42,14 @@ import {
   deriveCustomerCategorySuffix,
   getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
+  isExplicitCreateZeroStatus,
   isInternalCreateZeroStatus,
+  isKnownValidCustomerStatus,
   isZeroServeColdCohort,
+  normalizeCustomerStatusCompareKey,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
+  resolvePreservedOrMappedCustomerStatus,
   type LeadStatusMapping,
   type ReferenceFileRole,
 } from '../utils/leadStatusMapping';
@@ -263,6 +267,7 @@ const referencePreviewCache: Record<ReferenceFileRole, ReferencePreviewCacheEntr
   metabaseDnd: null,
   kamTagged: null,
   manualExclude: null,
+  only_telesales_and_kam_order: null,
 };
 
 let lastExcelCombinerCache: {
@@ -6414,6 +6419,8 @@ interface CustomerMappingStore {
   totalTalkSec: Float64Array;
   recentTotalTalkSec: Float64Array;
   recentRangeLabel: string | null;
+  inputStatusIdArr?: Uint32Array; // 0=blank, 1=__CONFLICT__, >=2=inputStatusStrTable index
+  inputStatusStrTable?: string[];
 }
 
 const ORIGIN_LABELS: readonly ('allCityCold' | 'mainCohort' | 'notFound')[] = [
@@ -6625,6 +6632,7 @@ const referenceLookups: Record<ReferenceFileRole, ReferenceFileLookup | null> = 
   metabaseDnd: null,
   kamTagged: null,
   manualExclude: null,
+  only_telesales_and_kam_order: null,
 };
 
 let activeCustomLeadStatusMap: LeadStatusMapping = {};
@@ -6777,33 +6785,81 @@ function applyCustomerMappingToRowArrays(
   const hasMappingRef =
     referenceLookups.allCityCold !== null || referenceLookups.mainCohort !== null;
 
-  let effectiveLeadStatus = '';
-  for (let i = 0; i < cols.leadStatusIdxs.length; i++) {
-    const v = (row[cols.leadStatusIdxs[i]] ?? '').trim();
-    if (v) {
-      effectiveLeadStatus = v;
-      break;
+  if (cols.leadStatusIdxs.length === 0) {
+    // Only Final classification columns exist: preserve explicit "Created=0" if present
+    let hasExplicitCreateZeroInFinal = false;
+    let firstFinalVal = '';
+    for (let i = 0; i < cols.finalIdxs.length; i++) {
+      const v = (row[cols.finalIdxs[i]] ?? '').trim();
+      if (!v) continue;
+      if (!firstFinalVal) firstFinalVal = v;
+      if (isExplicitCreateZeroStatus(v)) {
+        hasExplicitCreateZeroInFinal = true;
+        break;
+      }
     }
+    if (hasExplicitCreateZeroInFinal) {
+      return;
+    }
+    if (hasMappingRef && cols.msisdnIdx >= 0) {
+      const resolved = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
+      const classified = computeFinalCustomerStatusCategory(resolved.status);
+      for (let i = 0; i < cols.finalIdxs.length; i++) {
+        row[cols.finalIdxs[i]] = classified;
+      }
+    }
+    return;
   }
 
-  if (hasMappingRef && cols.msisdnIdx >= 0) {
-    const resolved = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
-    effectiveLeadStatus = resolved.status;
+  const existingStatuses: string[] = [];
+  for (let i = 0; i < cols.leadStatusIdxs.length; i++) {
+    existingStatuses.push(row[cols.leadStatusIdxs[i]] ?? '');
+  }
+
+  const canLookup = hasMappingRef && cols.msisdnIdx >= 0;
+  const outcome = resolvePreservedOrMappedCustomerStatus({
+    existingStatuses,
+    hasReferenceLookup: canLookup,
+    lookupFromRef: canLookup
+      ? () => {
+          const r = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
+          return { found: r.inRef, status: r.status };
+        }
+      : undefined,
+    customMap: activeCustomLeadStatusMap,
+    fallback: 'created = 0',
+  });
+
+  const hasAnyNonBlankInput = existingStatuses.some((s) => {
+    const t = s.trim();
+    return Boolean(t && !isNullLikeValue(t));
+  });
+  const effectiveLeadStatus =
+    canLookup || hasAnyNonBlankInput || outcome.origin !== 'fallback' ? outcome.status : '';
+
+  if (effectiveLeadStatus) {
     for (let i = 0; i < cols.leadStatusIdxs.length; i++) {
       row[cols.leadStatusIdxs[i]] = effectiveLeadStatus;
     }
   }
 
   if (cols.finalIdxs.length > 0) {
-    const classified = computeFinalCustomerStatusCategory(effectiveLeadStatus);
-    for (let i = 0; i < cols.finalIdxs.length; i++) {
-      row[cols.finalIdxs[i]] = classified;
+    // Do not overwrite an explicit "Created=0" already placed in a final status column
+    const finalHasCreateZero = cols.finalIdxs.some((idx) =>
+      isExplicitCreateZeroStatus(row[idx] ?? '')
+    );
+    if (!finalHasCreateZero) {
+      const classified = computeFinalCustomerStatusCategory(effectiveLeadStatus);
+      for (let i = 0; i < cols.finalIdxs.length; i++) {
+        row[cols.finalIdxs[i]] = classified;
+      }
     }
   }
 }
 
 function buildSharedCustomerStatusLookupPayload(): {
   entries: Array<[number, string]>;
+  allCityColdEntries: Array<[number, string]>;
   allCityColdCount: number;
   mainCohortCount: number;
   sourceLabel: string;
@@ -6811,10 +6867,17 @@ function buildSharedCustomerStatusLookupPayload(): {
   const accRef = referenceLookups.allCityCold;
   const mcRef = referenceLookups.mainCohort;
   if (!accRef && !mcRef) {
-    return { entries: [], allCityColdCount: 0, mainCohortCount: 0, sourceLabel: '' };
+    return {
+      entries: [],
+      allCityColdEntries: [],
+      allCityColdCount: 0,
+      mainCohortCount: 0,
+      sourceLabel: '',
+    };
   }
 
   const map = new Map<number, string>();
+  const accMap = new Map<number, string>();
   let allCityColdCount = 0;
   let mainCohortCount = 0;
 
@@ -6839,9 +6902,11 @@ function buildSharedCustomerStatusLookupPayload(): {
       const resolved = clean && !isNullLikeValue(clean) ? clean : 'created = 0';
       if (!map.has(mInt)) {
         map.set(mInt, resolved);
+        accMap.set(mInt, resolved);
         allCityColdCount++;
       } else if (map.get(mInt) === 'created = 0' && resolved !== 'created = 0') {
         map.set(mInt, resolved);
+        accMap.set(mInt, resolved);
       }
     };
     accRef.seenNums.forEach((n) => addAccKey(n));
@@ -6887,6 +6952,7 @@ function buildSharedCustomerStatusLookupPayload(): {
 
   return {
     entries: Array.from(map.entries()),
+    allCityColdEntries: Array.from(accMap.entries()),
     allCityColdCount,
     mainCohortCount,
     sourceLabel: labelParts.join(' + '),
@@ -7121,27 +7187,37 @@ function resolveJoinedFieldsForRow(
     }
 
     const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, keys);
+    const hasPriorityRef = accRef !== null || mcRef !== null;
+    const inId = store.inputStatusIdArr?.[idx] ?? 0;
+    const inConflict = inId === 1;
+    const inVal = inId >= 2 ? (store.inputStatusStrTable?.[inId] ?? '') : '';
 
-    // Customer_Status_Details column:
-    // Strict deduplication priority:
-    // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
-    // 2nd: Main Cohort status/details fallback
-    // Otherwise 'created = 0'
-    if (inAllCityCold) {
-      const cleanCold = coldLeadSource.trim();
-      customerStatusDetails =
-        cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0';
-    } else {
-      const cleanMcStatus = mcStatusDetails.trim();
-      const cleanMcLead = mcLeadSource.trim();
-      if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
-        customerStatusDetails = cleanMcStatus;
-      } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
-        customerStatusDetails = cleanMcLead;
-      } else {
-        customerStatusDetails = 'created = 0';
-      }
-    }
+    const resolvedOutcome = resolvePreservedOrMappedCustomerStatus({
+      existingStatuses: inVal ? [inVal] : [],
+      hasConflict: inConflict,
+      hasReferenceLookup: hasPriorityRef,
+      customMap: activeCustomLeadStatusMap,
+      fallback: 'created = 0',
+      lookupFromRef: () => {
+        if (inAllCityCold) {
+          const cleanCold = coldLeadSource.trim();
+          return {
+            found: true,
+            status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0',
+          };
+        }
+        const cleanMcStatus = mcStatusDetails.trim();
+        const cleanMcLead = mcLeadSource.trim();
+        if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
+          return { found: true, status: cleanMcStatus };
+        }
+        if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
+          return { found: true, status: cleanMcLead };
+        }
+        return { found: false, status: 'created = 0' };
+      },
+    });
+    customerStatusDetails = resolvedOutcome.status;
 
     // DND fallback from reference files
     const dndPriority = [mcRef, ordRef, accRef];
@@ -7152,6 +7228,14 @@ function resolveJoinedFieldsForRow(
       if (s && s.toLowerCase() !== 'non dnd') {
         refDndStatus = s;
         break;
+      }
+    }
+  } else {
+    const inId = store.inputStatusIdArr?.[idx] ?? 0;
+    if (inId >= 2) {
+      const inVal = (store.inputStatusStrTable?.[inId] ?? '').trim();
+      if (inVal && !isNullLikeValue(inVal)) {
+        customerStatusDetails = inVal;
       }
     }
   }
@@ -7513,11 +7597,29 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   const categoryIdMap = new Map<number, number>();
   const rCategoryIdMap = new Map<number, number>();
 
+  // Precompute per-unique-input-status preservation decisions (zero heap/regex work inside N-row loop)
+  const inStatusArr = store.inputStatusIdArr;
+  const inStatusTable = store.inputStatusStrTable;
+  const hasPriorityRef = accRef !== null || mcRef !== null;
+  const inStatusKeepStrings: (string | undefined)[] = [];
+  if (inStatusArr && inStatusTable && inStatusTable.length > 2) {
+    for (let id = 2; id < inStatusTable.length; id++) {
+      const raw = (inStatusTable[id] ?? '').trim();
+      if (!raw || isNullLikeValue(raw)) continue;
+      if (isExplicitCreateZeroStatus(raw) || isKnownValidCustomerStatus(raw, activeCustomLeadStatusMap) || !hasPriorityRef) {
+        inStatusKeepStrings[id] = raw;
+      }
+    }
+  }
+
   for (let i = 0; i < n; i++) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
     let lifetimeServedNum: number | null = null;
-    let customerStatusDetails = 'created = 0';
+    const inId = inStatusArr ? inStatusArr[i] : 0;
+    const preservedStatus =
+      inId >= 2 && inId < inStatusKeepStrings.length ? inStatusKeepStrings[inId] : undefined;
+    let customerStatusDetails = preservedStatus ?? 'created = 0';
     let mcStatusDetails = '';
     let mcLeadSource = '';
     let coldLeadSource = '';
@@ -7611,22 +7713,21 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
 
       const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, rowKeys);
 
-      // Customer_Status_Details:
-      // Strict deduplication priority:
-      // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
-      // 2nd: Main Cohort (Status Details or Lead Source) fallback
-      // Otherwise 'created = 0'
-      if (inAllCityCold) {
-        const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
-        customerStatusDetails = cleanCold || 'created = 0';
-      } else {
-        const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
-        if (cleanMcStatus) {
-          customerStatusDetails = cleanMcStatus;
+      // Preserve explicit Created=0 or known valid statuses from input files;
+      // only cross-check blank, conflicting, or legacy/unrecognized statuses against All City Cold > Main Cohort.
+      if (preservedStatus === undefined) {
+        if (inAllCityCold) {
+          const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
+          customerStatusDetails = cleanCold || 'created = 0';
         } else {
-          const cleanMcLead = mcLeadSource ? getCleanNonNull(mcLeadSource) : '';
-          if (cleanMcLead) {
-            customerStatusDetails = cleanMcLead;
+          const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
+          if (cleanMcStatus) {
+            customerStatusDetails = cleanMcStatus;
+          } else {
+            const cleanMcLead = mcLeadSource ? getCleanNonNull(mcLeadSource) : '';
+            if (cleanMcLead) {
+              customerStatusDetails = cleanMcLead;
+            }
           }
         }
       }
@@ -8633,6 +8734,10 @@ interface MutableCustomerBuckets {
   fileMaskLo: Uint32Array<ArrayBuffer>; // files 0..31 (zero-alloc bitmask)
   fileMaskHi: Uint32Array<ArrayBuffer>; // files 32..63 (zero-alloc bitmask)
   fileSets: (Set<number> | undefined)[]; // overflow only for fileIndex >= 64
+  inputStatusId: Uint32Array<ArrayBuffer>; // 0=none, 1=conflict, >=2=index in inputStatusStrTable
+  inputStatusStrTable: string[];
+  inputStatusNormById: string[];
+  inputStatusStrToId: Map<string, number>;
 }
 
 function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBuckets {
@@ -8683,6 +8788,10 @@ function createMutableCustomerBuckets(initialCap = 65_536): MutableCustomerBucke
     fileMaskLo: new Uint32Array(initialCap),
     fileMaskHi: new Uint32Array(initialCap),
     fileSets: [],
+    inputStatusId: new Uint32Array(initialCap),
+    inputStatusStrTable: ['', '__CONFLICT__'],
+    inputStatusNormById: ['', '__CONFLICT__'],
+    inputStatusStrToId: new Map<string, number>(),
   };
 }
 
@@ -8731,6 +8840,32 @@ function growBucketsCapacity(b: MutableCustomerBuckets) {
   b.recentTotalTalkSec = growFloat64(b.recentTotalTalkSec, nextCap);
   b.fileMaskLo = growUint32(b.fileMaskLo, nextCap);
   b.fileMaskHi = growUint32(b.fileMaskHi, nextCap);
+  b.inputStatusId = growUint32(b.inputStatusId, nextCap);
+}
+
+function recordCustomerInputStatus(
+  b: MutableCustomerBuckets,
+  slot: number,
+  raw: string
+): void {
+  const trimmed = raw.trim();
+  if (!trimmed || isNullLikeValue(trimmed)) return;
+  const cur = b.inputStatusId[slot];
+  if (cur === 1) return;
+  let id = b.inputStatusStrToId.get(trimmed);
+  if (id === undefined) {
+    const norm = normalizeCustomerStatusCompareKey(trimmed);
+    if (!norm) return;
+    id = b.inputStatusStrTable.length;
+    b.inputStatusStrTable.push(trimmed);
+    b.inputStatusNormById.push(norm);
+    b.inputStatusStrToId.set(trimmed, id);
+  }
+  if (cur === 0) {
+    b.inputStatusId[slot] = id;
+  } else if (cur !== id && b.inputStatusNormById[cur] !== b.inputStatusNormById[id]) {
+    b.inputStatusId[slot] = 1;
+  }
 }
 
 function markCustomerFile(b: MutableCustomerBuckets, slot: number, fileIdx: number): void {
@@ -9399,9 +9534,20 @@ async function accumulateCustomerMappingSingleFile(params: {
     let talkSecCol = -1;
     let talkSecPluralCol = -1;
     let durationCol = -1;
+    const inputStatusCols: number[] = [];
 
     fileHeaders.forEach((h, i) => {
       const k = normKey(h);
+      if (
+        k === 'leadstatus' ||
+        k === 'customerstatusdetails' ||
+        k === 'customerstatusdetail' ||
+        k === 'finalcustomerstatus' ||
+        k === 'customerstatus' ||
+        k === 'statusdetails'
+      ) {
+        inputStatusCols.push(i);
+      }
       if (
         msisdnCol === -1 &&
         (k === 'msisdn' ||
@@ -9568,6 +9714,7 @@ async function accumulateCustomerMappingSingleFile(params: {
       wrapCol,
       talkSecCol,
       talkTimeCol,
+      ...inputStatusCols,
     ];
     const neededMask = new Uint8Array(fileHeaders.length);
     let maxNeededCol = -1;
@@ -9597,6 +9744,7 @@ async function accumulateCustomerMappingSingleFile(params: {
       wrapCol,
       talkSecCol,
       talkTimeCol,
+      inputStatusCols,
       unifiedToFileCol,
       unifiedColMap,
       fileColCount: fileHeaders.length,
@@ -9841,6 +9989,14 @@ async function accumulateCustomerMappingSingleFile(params: {
         if (action >= 0) incrementWrapupAction(buckets, slot, action);
       }
     }
+
+    // Preserve explicit/known customer/lead status values present in uploaded files
+    if (idxInfo.inputStatusCols.length > 0) {
+      for (let k = 0; k < idxInfo.inputStatusCols.length; k++) {
+        const rawInStat = rawRow[idxInfo.inputStatusCols[k]];
+        if (rawInStat) recordCustomerInputStatus(buckets, slot, rawInStat);
+      }
+    }
   };
 
   const isCsv = file.name.toLowerCase().endsWith('.csv');
@@ -9877,6 +10033,8 @@ async function accumulateCustomerMappingSingleFile(params: {
       const wrapC = idxInfo.wrapCol;
       const talkSecC = idxInfo.talkSecCol;
       const talkTimeC = idxInfo.talkTimeCol;
+      const inStatCols = idxInfo.inputStatusCols;
+      const inStatLen = inStatCols.length;
       const maxCol = rowHashes ? Math.max(idxInfo.maxNeededCol, fileColCount - 1) : idxInfo.maxNeededCol;
       const uColMap = idxInfo.unifiedColMap;
       const uColLen = uColMap.length;
@@ -10163,6 +10321,22 @@ async function accumulateCustomerMappingSingleFile(params: {
           } else {
             const action = matchDirectWrapupBytes(bytes, wS, wE);
             if (action >= 0) incrementWrapupAction(buckets, slot, action);
+          }
+        }
+
+        // Preserve explicit/known customer/lead status values present in uploaded files
+        if (inStatLen > 0) {
+          for (let k = 0; k < inStatLen; k++) {
+            const cIdx = inStatCols[k];
+            const iS = colStarts[cIdx];
+            const iE = colEnds[cIdx];
+            if (hasNonWhitespaceBytes(bytes, iS, iE)) {
+              recordCustomerInputStatus(
+                buckets,
+                slot,
+                decodeByteSlice(utf8Decoder, bytes, iS, iE)
+              );
+            }
           }
         }
 
@@ -10476,6 +10650,8 @@ function finalizeCustomerStoreFromBuckets(
     fileMaskHi?: Uint32Array<ArrayBuffer>;
     fileSets?: (Set<number> | undefined)[];
     monthBitmask?: Uint32Array<ArrayBuffer>;
+    inputStatusId?: Uint32Array<ArrayBuffer>;
+    inputStatusStrTable?: string[];
   },
   options?: {
     recentRangeConfig?: CustomerMappingRecentRangeConfig | null;
@@ -10644,6 +10820,8 @@ function finalizeCustomerStoreFromBuckets(
     totalTalkSec: buckets.totalTalkSec ? buckets.totalTalkSec.subarray(0, count) : new Float64Array(count),
     recentTotalTalkSec: buckets.recentTotalTalkSec ? buckets.recentTotalTalkSec.subarray(0, count) : new Float64Array(count),
     recentRangeLabel,
+    inputStatusIdArr: buckets.inputStatusId ? buckets.inputStatusId.subarray(0, count) : undefined,
+    inputStatusStrTable: buckets.inputStatusStrTable,
   };
 
   syncOrderedStatsOnStore(store);
@@ -11540,7 +11718,10 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     let mIdx = findOrderedMsisdnColumn(cleanHeaders);
     if (
       mIdx < 0 &&
-      (role === 'metabaseDnd' || role === 'kamTagged' || role === 'manualExclude') &&
+      (role === 'metabaseDnd' ||
+        role === 'kamTagged' ||
+        role === 'manualExclude' ||
+        role === 'only_telesales_and_kam_order') &&
       cleanHeaders.length === 1
     ) {
       mIdx = 0;
@@ -15410,6 +15591,10 @@ self.onmessage = async (e: MessageEvent) => {
         const chunkRecentTotalTalkSec = msg.recentTotalTalkSecBuf
           ? new Float64Array(msg.recentTotalTalkSecBuf as ArrayBuffer)
           : null;
+        const chunkInputStatusIds = msg.inputStatusIdsBuf
+          ? new Uint32Array(msg.inputStatusIdsBuf as ArrayBuffer)
+          : null;
+        const chunkInputStatusTable = (msg.inputStatusTable as string[] | undefined) ?? null;
         let ovPtr = 0;
 
         for (let i = 0; i < chunkCount; i++) {
@@ -15437,6 +15622,15 @@ self.onmessage = async (e: MessageEvent) => {
             const tMs = talkingDates[i];
             if (Number.isFinite(tMs) && tMs > b.maxTalkingDateMs[slot]) {
               b.maxTalkingDateMs[slot] = tMs;
+            }
+          }
+          if (chunkInputStatusIds) {
+            const sid = chunkInputStatusIds[i];
+            if (sid === 1) {
+              b.inputStatusId[slot] = 1;
+            } else if (sid >= 2 && chunkInputStatusTable) {
+              const str = chunkInputStatusTable[sid];
+              if (str) recordCustomerInputStatus(b, slot, str);
             }
           }
           const off = i * 31;
@@ -15682,6 +15876,10 @@ self.onmessage = async (e: MessageEvent) => {
           }
 
           const uniqueRowHashes = new Uint32Array(rowHashes.uniquePairs);
+          const hasInputStatusData = buckets.inputStatusStrTable.length > 2;
+          const trimmedInputStatusIds = hasInputStatusData
+            ? buckets.inputStatusId.slice(0, c)
+            : null;
           const transfers: Transferable[] = [
             trimmedMsisdnNums.buffer,
             packed.buffer,
@@ -15691,6 +15889,9 @@ self.onmessage = async (e: MessageEvent) => {
             trimmedRecentTotalTalkSec.buffer,
             uniqueRowHashes.buffer,
           ];
+          if (trimmedInputStatusIds) {
+            transfers.push(trimmedInputStatusIds.buffer);
+          }
 
           self.postMessage(
             {
@@ -15715,6 +15916,8 @@ self.onmessage = async (e: MessageEvent) => {
                 : null,
               localDuplicates: rowHashes.duplicates,
               uniqueRowHashesBuf: uniqueRowHashes.buffer,
+              inputStatusIdsBuf: trimmedInputStatusIds?.buffer,
+              inputStatusTable: hasInputStatusData ? buckets.inputStatusStrTable : undefined,
             },
             transfers
           );
@@ -16585,6 +16788,7 @@ self.onmessage = async (e: MessageEvent) => {
         try {
           activeCustomLeadStatusMap = (msg.mapping as LeadStatusMapping) ?? {};
           clearLeadStatusResolveCache();
+          allOutputPrecomputedCache = null;
           if (customerMappingCache) {
             syncOrderedStatsOnStore(customerMappingCache);
           }
@@ -16761,6 +16965,7 @@ self.onmessage = async (e: MessageEvent) => {
         referencePreviewCache.metabaseDnd = null;
         referencePreviewCache.kamTagged = null;
         referencePreviewCache.manualExclude = null;
+        referencePreviewCache.only_telesales_and_kam_order = null;
         streamingCustomerBuckets = null;
         break;
       }
