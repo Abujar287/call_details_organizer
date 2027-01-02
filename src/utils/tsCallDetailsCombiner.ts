@@ -631,6 +631,140 @@ function normalizeStatusWiseLabelsInSheet(
   }
 }
 
+/**
+ * Aggregates status_wise_summary rows by `${normalizedDate}__${normalizedStatus}`:
+ * - Sums all numeric count columns.
+ * - Recomputes derived ratios (Ans_Ratio, Conversion_Ratio, Dialed_Per_Order, Ans_Per_Order) after summation.
+ */
+function aggregateStatusWiseSummaryRows(headers: string[], rows: string[][]): string[][] {
+  const dateColIdx = headers.findIndex((h) => {
+    const norm = normalizeHeaderKey(h);
+    return norm === 'date' || norm === 'calldate' || norm.includes('date');
+  });
+
+  const statusColIdx = headers.findIndex((h) => {
+    const norm = normalizeHeaderKey(h);
+    return (
+      isCustomerOrLeadStatusHeader(h) ||
+      norm === 'customerstatusdetails' ||
+      norm === 'customerstatus' ||
+      norm === 'finalcustomerstatus' ||
+      norm === 'status' ||
+      norm === 'statusname' ||
+      norm === 'statuslabel'
+    );
+  });
+
+  if (dateColIdx < 0 || statusColIdx < 0 || rows.length === 0) {
+    return rows;
+  }
+
+  let dialedIdx = -1;
+  let ansIdx = -1;
+  let orderIdx = -1;
+
+  for (let c = 0; c < headers.length; c++) {
+    const normH = normalizeHeaderKey(headers[c]);
+    if (normH === 'dialed' || normH === 'totaldialed' || normH === 'calls') dialedIdx = c;
+    if (normH === 'ans' || normH === 'answered' || normH === 'connected') ansIdx = c;
+    if (normH === 'totalordercount' || normH === 'ordercount' || normH === 'orders' || normH === 'totalorders') orderIdx = c;
+  }
+
+  const groupMap = new Map<string, {
+    firstRow: string[];
+    sums: Map<number, number>;
+    count: number;
+  }>();
+
+  const normalizeGroupDate = (raw: string): string => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return '';
+    const iso = normalizeIsoDateInput(trimmed);
+    if (iso) return iso;
+    const parts = parseDatePartsSmart(trimmed);
+    if (parts) {
+      return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+    }
+    return trimmed.toLowerCase();
+  };
+
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || isBlankRow(row)) continue;
+
+    const rawDate = row[dateColIdx] ?? '';
+    const rawStatus = row[statusColIdx] ?? '';
+    const normDate = normalizeGroupDate(rawDate);
+    const normStatus = stripMonthNamesFromStatusLabel(rawStatus).toLowerCase().replace(/\s+/g, ' ').trim();
+
+    const groupKey = `${normDate}__${normStatus}`;
+
+    let grp = groupMap.get(groupKey);
+    if (!grp) {
+      grp = {
+        firstRow: [...row],
+        sums: new Map<number, number>(),
+        count: 0,
+      };
+      groupMap.set(groupKey, grp);
+    }
+    grp.count++;
+
+    for (let c = 0; c < headers.length; c++) {
+      if (c === dateColIdx || c === statusColIdx) continue;
+      const val = row[c] ?? '';
+      const normH = normalizeHeaderKey(headers[c]);
+      const isRatioCol = /(ratio|percent|percentage|pct|perorder|dialedperorder|ansperorder)/i.test(normH);
+
+      if (!isRatioCol) {
+        const num = parseFloat(val.replace(/,/g, '')) || 0;
+        const curSum = grp.sums.get(c) ?? 0;
+        grp.sums.set(c, curSum + num);
+      }
+    }
+  }
+
+  const aggregatedRows: string[][] = [];
+
+  for (const grp of groupMap.values()) {
+    const outRow = [...grp.firstRow];
+
+    for (const [c, sumVal] of grp.sums.entries()) {
+      const orig = outRow[c] ?? '';
+      if (Number.isInteger(parseFloat(orig))) {
+        outRow[c] = String(Math.round(sumVal));
+      } else {
+        outRow[c] = String(sumVal);
+      }
+    }
+
+    const dialedVal = dialedIdx >= 0 ? (grp.sums.get(dialedIdx) ?? (parseFloat(outRow[dialedIdx]?.replace(/,/g, '')) || 0)) : 0;
+    const ansVal = ansIdx >= 0 ? (grp.sums.get(ansIdx) ?? (parseFloat(outRow[ansIdx]?.replace(/,/g, '')) || 0)) : 0;
+    const orderVal = orderIdx >= 0 ? (grp.sums.get(orderIdx) ?? (parseFloat(outRow[orderIdx]?.replace(/,/g, '')) || 0)) : 0;
+
+    for (let c = 0; c < headers.length; c++) {
+      const normH = normalizeHeaderKey(headers[c]);
+      if (normH.includes('ansratio') || normH.includes('answerratio') || normH.includes('ans_ratio')) {
+        const ratio = dialedVal > 0 ? ansVal / dialedVal : 0;
+        outRow[c] = ratio.toFixed(4);
+      } else if (normH.includes('conversionratio') || normH.includes('convratio') || normH.includes('conversion_ratio')) {
+        const ratio = ansVal > 0 ? orderVal / ansVal : 0;
+        outRow[c] = ratio.toFixed(4);
+      } else if (normH.includes('dialedperorder') || normH.includes('dialed_per_order')) {
+        const ratio = orderVal > 0 ? dialedVal / orderVal : 0;
+        outRow[c] = ratio.toFixed(2);
+      } else if (normH.includes('ansperorder') || normH.includes('ans_per_order')) {
+        const ratio = orderVal > 0 ? ansVal / orderVal : 0;
+        outRow[c] = ratio.toFixed(2);
+      }
+    }
+
+    aggregatedRows.push(outRow);
+  }
+
+  return aggregatedRows;
+}
+
 function findFinalCustomerStatusColIndex(headers: string[]): number {
   const exactIdx = headers.findIndex((h) => {
     const norm = normalizeHeaderKey(h);
@@ -4010,6 +4144,12 @@ export async function processAndCombineTsWorkbooks(
       finalRows,
       sampleValues
     );
+
+    if (acc.normalizedKey === 'statuswisesummary') {
+      finalRows = aggregateStatusWiseSummaryRows(acc.headers, finalRows);
+      parsedCount = finalRows.length;
+      sampleValues = makeSampleValues(acc.headers, finalRows);
+    }
 
     if (isSummarySheetName(acc.name)) {
       const before = finalRows.length;
