@@ -1,12 +1,15 @@
-import { escapeCsvCell, normalizeHeaderKey, normalizeWhitespace } from './formatters';
+import { escapeCsvCell, normalizeWhitespace } from './formatters';
 import { normalizeValidMsisdn } from './msisdn';
 import {
-  CUSTOMER_STATUS_DETAILS_KEYS,
+  cleanCustomerSourceHeader,
   detectCustomerSourceRoleFromFileName,
-  LEAD_SOURCE_HEADER_KEYS,
-  MSISDN_HEADER_KEYS,
+  getSheetDenseRows,
+  orderCustomerSourceSheetNames,
+  pickCustomerSourceHeaderRowIndex,
+  resolveCustomerSourceColumns,
   scoreCustomerSourceCandidate,
   type CustomerSourceRole,
+  type DenseOrSparseSheetCell,
 } from './customerSourceShared';
 
 export type { CustomerSourceRole };
@@ -149,26 +152,11 @@ export interface CustomerSourceDataset {
   overlapCount: number;
 }
 
-function findColumnIndexByKeys(headers: string[], keys: Set<string>): number {
-  for (let i = 0; i < headers.length; i++) {
-    if (keys.has(normalizeHeaderKey(headers[i]))) return i;
-  }
-  return -1;
-}
-
-function findMsisdnIndex(headers: string[]): number {
-  const exact = findColumnIndexByKeys(headers, MSISDN_HEADER_KEYS);
-  if (exact >= 0) return exact;
-  for (let i = 0; i < headers.length; i++) {
-    if (normalizeHeaderKey(headers[i]).includes('msisdn')) return i;
-  }
-  return -1;
-}
-
 function extractRawGridRows(
   grid: string[][],
   roleHint?: CustomerSourceRole,
-  fileName = ''
+  fileName = '',
+  sheetLabel?: string
 ): {
   role: CustomerSourceRole;
   sourceColumnName: string;
@@ -180,63 +168,17 @@ function extractRawGridRows(
     throw new Error(`File "${fileName}" is empty.`);
   }
 
-  let headerIdx = 0;
-  let bestCount = 0;
-  let matchedHeaderRow = -1;
-  const maxProbe = Math.min(10, grid.length);
-  for (let r = 0; r < maxProbe; r++) {
-    const rowCells = (grid[r] ?? []).map((cell) => normalizeWhitespace(cell));
-    if (
-      matchedHeaderRow < 0 &&
-      findMsisdnIndex(rowCells) >= 0 &&
-      (findColumnIndexByKeys(rowCells, LEAD_SOURCE_HEADER_KEYS) >= 0 ||
-        findColumnIndexByKeys(rowCells, CUSTOMER_STATUS_DETAILS_KEYS) >= 0)
-    ) {
-      matchedHeaderRow = r;
-      break;
-    }
-    const count = rowCells.reduce((acc, cell) => acc + (cell ? 1 : 0), 0);
-    if (count > bestCount) {
-      bestCount = count;
-      headerIdx = r;
-    }
-  }
-  if (matchedHeaderRow >= 0) {
-    headerIdx = matchedHeaderRow;
-  }
-
-  const headers = (grid[headerIdx] ?? []).map((h) => normalizeWhitespace(h));
-  const msisdnIdx = findMsisdnIndex(headers);
-  const leadSourceIdx = findColumnIndexByKeys(headers, LEAD_SOURCE_HEADER_KEYS);
-  const cohortStatusIdx = findColumnIndexByKeys(headers, CUSTOMER_STATUS_DETAILS_KEYS);
-
-  let role: CustomerSourceRole | null =
-    roleHint ?? detectCustomerSourceRoleFromFileName(fileName);
-  if (!role) {
-    if (leadSourceIdx >= 0 && cohortStatusIdx < 0) role = 'allCityCold';
-    else if (cohortStatusIdx >= 0 && leadSourceIdx < 0) role = 'mainCohort';
-    else if (leadSourceIdx >= 0) role = 'allCityCold';
-    else if (cohortStatusIdx >= 0) role = 'mainCohort';
-  }
-
-  if (!role) {
-    throw new Error(
-      `Could not identify "${fileName}". Expected All City Cold.csv (MSISDN, Lead_Source) or Main Cohort.xlsx (MSISDN, Customer_Status_Details).`
-    );
-  }
-
-  if (msisdnIdx < 0) {
-    throw new Error(`Missing required "MSISDN" column in "${fileName}".`);
-  }
-
-  const valueIdx = role === 'allCityCold' ? leadSourceIdx : cohortStatusIdx;
-  const expectedColName =
-    role === 'allCityCold' ? 'Lead_Source' : 'Customer_Status_Details';
-  if (valueIdx < 0) {
-    throw new Error(
-      `Missing required "${expectedColName}" column in "${fileName}".`
-    );
-  }
+  const headerIdx = pickCustomerSourceHeaderRowIndex(grid);
+  const headers = (grid[headerIdx] ?? []).map((h) => cleanCustomerSourceHeader(h));
+  const resolved = resolveCustomerSourceColumns(
+    headers,
+    roleHint,
+    fileName,
+    sheetLabel
+      ? `${sheetLabel} row ${headerIdx + 1}: ${headers.filter(Boolean).slice(0, 8).join(', ') || 'empty'}`
+      : undefined
+  );
+  const { role, msisdnIdx, valueIdx, sourceColumnName } = resolved;
 
   const rows: CustomerSourceRow[] = [];
   let rawRowCount = 0;
@@ -262,7 +204,7 @@ function extractRawGridRows(
 
   return {
     role,
-    sourceColumnName: headers[valueIdx] || expectedColName,
+    sourceColumnName,
     rawRowCount,
     droppedInvalidMsisdn,
     rows,
@@ -416,8 +358,9 @@ async function parseCustomerSourceFileFallback(
     const XLSX = (XLSXMod as unknown as { default?: typeof XLSXMod }).default ?? XLSXMod;
     const wb = XLSX.read(buf, {
       type: 'array',
+      dense: true,
       cellDates: false,
-      cellText: true,
+      cellText: false,
       cellNF: false,
       cellStyles: false,
     });
@@ -426,33 +369,62 @@ async function parseCustomerSourceFileFallback(
       throw new Error(`Workbook "${file.name}" has no sheets.`);
     }
 
+    const orderedSheets = orderCustomerSourceSheetNames(sheetNames, roleHint);
     let extractedResult: ReturnType<typeof extractRawGridRows> | null = null;
     let lastError: Error | null = null;
-    for (const sheetName of sheetNames) {
-      const ws = wb.Sheets[sheetName];
-      if (!ws || !ws['!ref']) continue;
-      const rawArr = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-        header: 1,
-        raw: true,
-        defval: '',
-      });
-      const candidateGrid = rawArr.map((row) =>
-        Array.isArray(row)
-          ? row.map((cell) => {
-              if (cell === null || cell === undefined) return '';
-              return normalizeWhitespace(String(cell));
-            })
-          : []
-      );
+    const sheetDiagReasons: string[] = [];
+
+    for (const sheetName of orderedSheets) {
+      const ws = wb.Sheets[sheetName] as Record<string, unknown> | undefined;
+      if (!ws) continue;
+      const denseData = getSheetDenseRows(ws);
+      if (!ws['!ref'] && (!denseData || denseData.length === 0)) continue;
+
+      let candidateGrid: string[][];
+      if (denseData) {
+        candidateGrid = denseData.map((row) =>
+          Array.isArray(row)
+            ? row.map((cell) => {
+                const c = cell as DenseOrSparseSheetCell | undefined;
+                if (!c || (c.v === undefined && !c.w)) return '';
+                const raw = c.v !== undefined && c.v !== null ? String(c.v) : c.w ?? '';
+                return cleanCustomerSourceHeader(raw);
+              })
+            : []
+        );
+      } else {
+        const rawArr = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+          header: 1,
+          raw: true,
+          defval: '',
+        });
+        candidateGrid = rawArr.map((row) =>
+          Array.isArray(row)
+            ? row.map((cell) => {
+                if (cell === null || cell === undefined) return '';
+                return cleanCustomerSourceHeader(String(cell));
+              })
+            : []
+        );
+      }
+
       try {
-        extractedResult = extractRawGridRows(candidateGrid, roleHint, file.name);
+        extractedResult = extractRawGridRows(candidateGrid, roleHint, file.name, sheetName);
         break;
       } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = err instanceof Error ? err : new Error(msg);
+        sheetDiagReasons.push(`${sheetName}: ${msg}`);
       }
     }
 
     if (!extractedResult) {
+      console.warn('[customerSource] Fallback workbook column validation failed', {
+        fileName: file.name,
+        roleHint,
+        sheetNames,
+        sheetDiagReasons,
+      });
       throw lastError ?? new Error(`Workbook "${file.name}" has no readable sheets.`);
     }
 

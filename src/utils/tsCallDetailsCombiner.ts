@@ -10,7 +10,7 @@ import {
 import {
   CUSTOMER_STATUS_FALLBACK,
 } from './customerSource';
-import { MSISDN_HEADER_KEYS } from './customerSourceShared';
+import { MSISDN_HEADER_KEYS, getSheetDenseRows } from './customerSourceShared';
 import {
   OLD_CUSTOMER_STATUS_SET,
   computeFinalCustomerStatusCategory,
@@ -2937,7 +2937,7 @@ export async function parseSingleTsWorkbookFile(
       const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
       if (colCount === 0 || rng.e.r < rng.s.r) continue;
 
-      const denseTable = ws['!data'] as Array<Array<SheetJsCell | undefined>> | undefined;
+      const denseTable = getSheetDenseRows(ws) as Array<Array<SheetJsCell | undefined>> | null;
       const readCell = (
         denseRow: Array<SheetJsCell | undefined> | undefined,
         r: number,

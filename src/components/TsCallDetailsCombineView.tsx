@@ -537,6 +537,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     setOpenFilterColIdx(null);
     setPage(1);
     countingActiveRef.current.clear();
+    parsedSourceCacheRef.current.clear();
 
     const discovered = discoverCustomerSourceFiles(arr);
     const nextAllCity = discovered.allCityCold ?? (isFolder ? null : selectedAllCityCold);
@@ -725,13 +726,32 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       // Step 1 & 2: Parse local Main Cohort.xlsx & All City Cold.csv CONCURRENTLY (with file-keyed cache)
       if (targetMainCohort || targetAllCity) {
         if (isRunStale()) return;
-        const getSourceCacheKey = (f: File) => `${f.name}::${f.size}::${f.lastModified}`;
-        const cachedMain = targetMainCohort
-          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetMainCohort.file)) ?? null
-          : null;
-        const cachedAllCity = targetAllCity
-          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetAllCity.file)) ?? null
-          : null;
+        const getSourceCacheKey = (f: File, role: 'mainCohort' | 'allCityCold') => {
+          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+          return `${role}::${rel}::${f.name}::${f.size}::${f.lastModified}`;
+        };
+        const isCacheEntryValid = (entry: CustomerSourceFileEntry | undefined, f: File) =>
+          Boolean(
+            entry &&
+              entry.fileName === f.name &&
+              entry.fileSize === f.size &&
+              entry.sourceColumnName &&
+              (f.size === 0 || entry.rawRowCount > 0)
+          );
+        const rawCachedMain = targetMainCohort
+          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetMainCohort.file, 'mainCohort'))
+          : undefined;
+        const cachedMain =
+          targetMainCohort && isCacheEntryValid(rawCachedMain, targetMainCohort.file)
+            ? rawCachedMain!
+            : null;
+        const rawCachedAllCity = targetAllCity
+          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetAllCity.file, 'allCityCold'))
+          : undefined;
+        const cachedAllCity =
+          targetAllCity && isCacheEntryValid(rawCachedAllCity, targetAllCity.file)
+            ? rawCachedAllCity!
+            : null;
 
         let mcFrac = cachedMain ? 1 : 0;
         let acFrac = cachedAllCity ? 1 : 0;
@@ -784,9 +804,14 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           });
         };
 
-        const putSourceCache = (f: File, entry: CustomerSourceFileEntry) => {
+        const putSourceCache = (
+          f: File,
+          role: 'mainCohort' | 'allCityCold',
+          entry: CustomerSourceFileEntry
+        ) => {
+          if (!isCacheEntryValid(entry, f)) return;
           const cache = parsedSourceCacheRef.current;
-          const key = getSourceCacheKey(f);
+          const key = getSourceCacheKey(f, role);
           if (cache.size >= 6 && !cache.has(key)) {
             const oldestKey = cache.keys().next().value;
             if (oldestKey !== undefined) cache.delete(oldestKey);
@@ -820,7 +845,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
               ).then(
                 (entry) => {
                   if (isRunStale()) return entry;
-                  putSourceCache(targetMainCohort!.file, entry);
+                  putSourceCache(targetMainCohort!.file, 'mainCohort', entry);
                   mcFrac = 1;
                   mcRows = entry.validRowCount;
                   mcState = { percent: 100, status: 'done', rows: entry.validRowCount };
@@ -863,7 +888,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
               ).then(
                 (entry) => {
                   if (isRunStale()) return entry;
-                  putSourceCache(targetAllCity!.file, entry);
+                  putSourceCache(targetAllCity!.file, 'allCityCold', entry);
                   acFrac = 1;
                   acRows = entry.validRowCount;
                   acState = { percent: 100, status: 'done', rows: entry.validRowCount };

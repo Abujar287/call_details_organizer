@@ -1,12 +1,18 @@
 /// <reference lib="webworker" />
-import { normalizeHeaderKey, normalizeWhitespace } from '../utils/formatters';
+import { normalizeWhitespace } from '../utils/formatters';
 import { normalizeValidMsisdn } from '../utils/msisdn';
 import {
-  CUSTOMER_STATUS_DETAILS_KEYS,
-  detectCustomerSourceRoleFromFileName,
-  LEAD_SOURCE_HEADER_KEYS,
-  MSISDN_HEADER_KEYS,
+  cleanCustomerSourceHeader,
+  findCustomerSourceLeadSourceIndex,
+  findCustomerSourceMsisdnIndex,
+  findCustomerSourceStatusDetailsIndex,
+  getSheetDenseRows,
+  MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS,
+  orderCustomerSourceSheetNames,
+  pickCustomerSourceHeaderRowIndex,
+  resolveCustomerSourceColumns,
   type CustomerSourceRole,
+  type DenseOrSparseSheetCell,
 } from '../utils/customerSourceShared';
 
 interface ParseRequestMsg {
@@ -14,91 +20,6 @@ interface ParseRequestMsg {
   requestId: number;
   file: File;
   roleHint?: CustomerSourceRole;
-}
-
-function findColumnIndexByKeys(headers: string[], keys: Set<string>): number {
-  for (let i = 0; i < headers.length; i++) {
-    if (keys.has(normalizeHeaderKey(headers[i]))) return i;
-  }
-  return -1;
-}
-
-function findMsisdnIndex(headers: string[]): number {
-  const exact = findColumnIndexByKeys(headers, MSISDN_HEADER_KEYS);
-  if (exact >= 0) return exact;
-  for (let i = 0; i < headers.length; i++) {
-    if (normalizeHeaderKey(headers[i]).includes('msisdn')) return i;
-  }
-  return -1;
-}
-
-function resolveColumnsFromHeaderRow(
-  headers: string[],
-  roleHint: CustomerSourceRole | undefined,
-  fileName: string
-): {
-  role: CustomerSourceRole;
-  msisdnIdx: number;
-  valueIdx: number;
-  sourceColumnName: string;
-} {
-  const msisdnIdx = findMsisdnIndex(headers);
-  const leadSourceIdx = findColumnIndexByKeys(headers, LEAD_SOURCE_HEADER_KEYS);
-  const cohortStatusIdx = findColumnIndexByKeys(headers, CUSTOMER_STATUS_DETAILS_KEYS);
-
-  let role: CustomerSourceRole | null =
-    roleHint ?? detectCustomerSourceRoleFromFileName(fileName);
-  if (!role) {
-    if (leadSourceIdx >= 0 && cohortStatusIdx < 0) role = 'allCityCold';
-    else if (cohortStatusIdx >= 0 && leadSourceIdx < 0) role = 'mainCohort';
-    else if (leadSourceIdx >= 0) role = 'allCityCold';
-    else if (cohortStatusIdx >= 0) role = 'mainCohort';
-  }
-
-  if (!role) {
-    throw new Error(
-      `Could not identify "${fileName}". Expected All City Cold.csv (MSISDN, Lead_Source) or Main Cohort.xlsx (MSISDN, Customer_Status_Details).`
-    );
-  }
-  if (msisdnIdx < 0) {
-    throw new Error(`Missing required "MSISDN" column in "${fileName}".`);
-  }
-
-  const valueIdx = role === 'allCityCold' ? leadSourceIdx : cohortStatusIdx;
-  const expectedColName =
-    role === 'allCityCold' ? 'Lead_Source' : 'Customer_Status_Details';
-  if (valueIdx < 0) {
-    throw new Error(`Missing required "${expectedColName}" column in "${fileName}".`);
-  }
-
-  return {
-    role,
-    msisdnIdx,
-    valueIdx,
-    sourceColumnName: headers[valueIdx] || expectedColName,
-  };
-}
-
-function pickBestHeaderRowIndex(grid: string[][]): number {
-  let headerIdx = 0;
-  let bestCount = 0;
-  const maxProbe = Math.min(10, grid.length);
-  for (let r = 0; r < maxProbe; r++) {
-    const rowCells = (grid[r] ?? []).map((cell) => normalizeWhitespace(cell));
-    if (
-      findMsisdnIndex(rowCells) >= 0 &&
-      (findColumnIndexByKeys(rowCells, LEAD_SOURCE_HEADER_KEYS) >= 0 ||
-        findColumnIndexByKeys(rowCells, CUSTOMER_STATUS_DETAILS_KEYS) >= 0)
-    ) {
-      return r;
-    }
-    const count = rowCells.reduce((acc, cell) => acc + (cell ? 1 : 0), 0);
-    if (count > bestCount) {
-      bestCount = count;
-      headerIdx = r;
-    }
-  }
-  return headerIdx;
 }
 
 async function parseCsvInWorker(
@@ -176,15 +97,15 @@ async function parseCsvInWorker(
         if (!resolvedMeta) {
           for (let i = 0; i < rows.length; i++) {
             const row = Array.isArray(rows[i])
-              ? rows[i].map((c) => normalizeWhitespace(c ?? ''))
+              ? rows[i].map((c) => cleanCustomerSourceHeader(c ?? ''))
               : [];
             headerBuffer.push(row);
             startIdx = i + 1;
             const hasPair =
-              findMsisdnIndex(row) >= 0 &&
-              (findColumnIndexByKeys(row, LEAD_SOURCE_HEADER_KEYS) >= 0 ||
-                findColumnIndexByKeys(row, CUSTOMER_STATUS_DETAILS_KEYS) >= 0);
-            if (hasPair || headerBuffer.length >= 10) {
+              findCustomerSourceMsisdnIndex(row) >= 0 &&
+              (findCustomerSourceLeadSourceIndex(row) >= 0 ||
+                findCustomerSourceStatusDetailsIndex(row) >= 0);
+            if (hasPair || headerBuffer.length >= MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS) {
               break;
             }
           }
@@ -194,13 +115,24 @@ async function parseCsvInWorker(
             return;
           }
 
-          const headerRowIdx = pickBestHeaderRowIndex(headerBuffer);
+          const headerRowIdx = pickCustomerSourceHeaderRowIndex(headerBuffer);
           const headers = (headerBuffer[headerRowIdx] ?? []).map((h) =>
-            normalizeWhitespace(h)
+            cleanCustomerSourceHeader(h)
           );
           try {
-            resolvedMeta = resolveColumnsFromHeaderRow(headers, roleHint, file.name);
+            resolvedMeta = resolveCustomerSourceColumns(
+              headers,
+              roleHint,
+              file.name,
+              `headers: ${headers.filter(Boolean).slice(0, 12).join(', ') || 'none'}`
+            );
           } catch (err) {
+            console.warn('[customerSourceWorker] CSV column validation failed', {
+              fileName: file.name,
+              roleHint,
+              headerRow: headerRowIdx + 1,
+              detectedHeaders: headers.filter(Boolean).slice(0, 20),
+            });
             fail(err instanceof Error ? err : new Error(String(err)), parser);
             return;
           }
@@ -236,13 +168,24 @@ async function parseCsvInWorker(
             fail(new Error(`File "${file.name}" is empty.`));
             return;
           }
-          const headerRowIdx = pickBestHeaderRowIndex(headerBuffer);
+          const headerRowIdx = pickCustomerSourceHeaderRowIndex(headerBuffer);
           const headers = (headerBuffer[headerRowIdx] ?? []).map((h) =>
-            normalizeWhitespace(h)
+            cleanCustomerSourceHeader(h)
           );
           try {
-            resolvedMeta = resolveColumnsFromHeaderRow(headers, roleHint, file.name);
+            resolvedMeta = resolveCustomerSourceColumns(
+              headers,
+              roleHint,
+              file.name,
+              `headers: ${headers.filter(Boolean).slice(0, 12).join(', ') || 'none'}`
+            );
           } catch (err) {
+            console.warn('[customerSourceWorker] CSV column validation failed on complete', {
+              fileName: file.name,
+              roleHint,
+              headerRow: headerRowIdx + 1,
+              detectedHeaders: headers.filter(Boolean).slice(0, 20),
+            });
             fail(err instanceof Error ? err : new Error(String(err)));
             return;
           }
@@ -338,41 +281,96 @@ async function parseExcelInWorker(
 
   postProgress(50, 0);
 
+  const orderedSheets = orderCustomerSourceSheetNames(wb.SheetNames, roleHint);
+  const sheetDiagnostics: Array<{
+    sheetName: string;
+    ref: string;
+    headerRow: number;
+    headers: string[];
+    reason: string;
+  }> = [];
   let lastError: Error | null = null;
-  for (const sheetName of wb.SheetNames) {
-    const ws = wb.Sheets[sheetName];
-    if (!ws || !ws['!ref']) continue;
 
-    const rng = XLSX.utils.decode_range(ws['!ref']);
-    const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
-    if (colCount === 0 || rng.e.r < rng.s.r) continue;
+  for (const sheetName of orderedSheets) {
+    const ws = wb.Sheets[sheetName] as Record<string, unknown> | undefined;
+    if (!ws) continue;
 
-    const denseData = (
-      ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> }
-    )['!data'];
-    const readCell = (r: number, c: number): { v?: unknown; w?: string } | undefined => {
+    const denseData = getSheetDenseRows(ws);
+    let startR = 0;
+    let endR = -1;
+    let startC = 0;
+    let endC = -1;
+
+    if (ws['!ref'] && typeof ws['!ref'] === 'string') {
+      const rng = XLSX.utils.decode_range(ws['!ref']);
+      startR = rng.s.r;
+      endR = rng.e.r;
+      startC = rng.s.c;
+      endC = rng.e.c;
+    } else if (denseData && denseData.length > 0) {
+      endR = denseData.length - 1;
+      for (let r = 0; r < Math.min(denseData.length, MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS); r++) {
+        const len = denseData[r]?.length ?? 0;
+        if (len - 1 > endC) endC = len - 1;
+      }
+    } else {
+      sheetDiagnostics.push({
+        sheetName,
+        ref: 'none',
+        headerRow: 0,
+        headers: [],
+        reason: 'Empty sheet / missing range',
+      });
+      continue;
+    }
+
+    if (denseData && denseData.length - 1 > endR) {
+      endR = denseData.length - 1;
+    }
+
+    const probeLimit = Math.min(endR, startR + MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS - 1);
+    let maxProbeCol = endC;
+    if (denseData) {
+      for (let r = startR; r <= probeLimit; r++) {
+        const rowLen = denseData[r]?.length ?? 0;
+        if (rowLen - 1 > maxProbeCol) maxProbeCol = rowLen - 1;
+      }
+    }
+
+    const colCount = Math.max(0, maxProbeCol - startC + 1);
+    if (colCount === 0 || endR < startR) {
+      sheetDiagnostics.push({
+        sheetName,
+        ref: typeof ws['!ref'] === 'string' ? ws['!ref'] : 'dense',
+        headerRow: 0,
+        headers: [],
+        reason: '0 columns or rows',
+      });
+      continue;
+    }
+
+    const readCell = (r: number, c: number): DenseOrSparseSheetCell | undefined => {
       if (denseData) {
         return denseData[r]?.[c];
       }
-      return ws[XLSX.utils.encode_cell({ r, c })];
+      return ws[XLSX.utils.encode_cell({ r, c })] as DenseOrSparseSheetCell | undefined;
     };
 
-    const probeLimit = Math.min(rng.e.r, rng.s.r + 9);
     const probeGrid: string[][] = [];
-    for (let r = rng.s.r; r <= probeLimit; r++) {
+    for (let r = startR; r <= probeLimit; r++) {
       const rowArr: string[] = [];
       for (let c = 0; c < colCount; c++) {
-        const cell = readCell(r, rng.s.c + c);
+        const cell = readCell(r, startC + c);
         const raw =
           cell && cell.v !== undefined && cell.v !== null
             ? String(cell.v)
             : cell?.w ?? '';
-        rowArr.push(normalizeWhitespace(raw));
+        rowArr.push(cleanCustomerSourceHeader(raw));
       }
       probeGrid.push(rowArr);
     }
 
-    const relHeaderIdx = pickBestHeaderRowIndex(probeGrid);
+    const relHeaderIdx = pickCustomerSourceHeaderRowIndex(probeGrid);
     const headers = probeGrid[relHeaderIdx] ?? [];
     let resolvedMeta: {
       role: CustomerSourceRole;
@@ -381,31 +379,39 @@ async function parseExcelInWorker(
       sourceColumnName: string;
     };
     try {
-      resolvedMeta = resolveColumnsFromHeaderRow(headers, roleHint, file.name);
+      resolvedMeta = resolveCustomerSourceColumns(headers, roleHint, file.name);
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = err instanceof Error ? err : new Error(msg);
+      sheetDiagnostics.push({
+        sheetName,
+        ref: typeof ws['!ref'] === 'string' ? ws['!ref'] : 'dense',
+        headerRow: startR + relHeaderIdx + 1,
+        headers: headers.filter(Boolean).slice(0, 15),
+        reason: msg,
+      });
       continue;
     }
 
-    const absHeaderRow = rng.s.r + relHeaderIdx;
-    const absMsisdnCol = rng.s.c + resolvedMeta.msisdnIdx;
-    const absValueCol = rng.s.c + resolvedMeta.valueIdx;
+    const absHeaderRow = startR + relHeaderIdx;
+    const absMsisdnCol = startC + resolvedMeta.msisdnIdx;
+    const absValueCol = startC + resolvedMeta.valueIdx;
 
     const msisdns: number[] = [];
     const values: string[] = [];
     let rawRowCount = 0;
     let droppedInvalidMsisdn = 0;
-    const totalRows = Math.max(1, rng.e.r - absHeaderRow);
+    const totalRows = Math.max(1, endR - absHeaderRow);
     let lastEmit = performance.now();
 
-    for (let r = absHeaderRow + 1; r <= rng.e.r; r++) {
+    for (let r = absHeaderRow + 1; r <= endR; r++) {
       const denseRow = denseData ? denseData[r] : undefined;
       const mCell = denseData
         ? denseRow?.[absMsisdnCol]
-        : ws[XLSX.utils.encode_cell({ r, c: absMsisdnCol })];
+        : (ws[XLSX.utils.encode_cell({ r, c: absMsisdnCol })] as DenseOrSparseSheetCell | undefined);
       const vCell = denseData
         ? denseRow?.[absValueCol]
-        : ws[XLSX.utils.encode_cell({ r, c: absValueCol })];
+        : (ws[XLSX.utils.encode_cell({ r, c: absValueCol })] as DenseOrSparseSheetCell | undefined);
 
       const rawMVal =
         mCell && mCell.v !== undefined && mCell.v !== null ? mCell.v : mCell?.w ?? '';
@@ -454,7 +460,27 @@ async function parseExcelInWorker(
     };
   }
 
-  throw lastError ?? new Error(`Workbook "${file.name}" has no matching columns.`);
+  console.warn('[customerSourceWorker] Failed to locate required columns in workbook', {
+    fileName: file.name,
+    roleHint,
+    sheetNames: wb.SheetNames,
+    sheetDiagnostics,
+  });
+
+  const diagSummary = sheetDiagnostics
+    .map(
+      (d) =>
+        `${d.sheetName} [row ${d.headerRow}]: ${d.headers.length > 0 ? d.headers.slice(0, 8).join(', ') : d.reason}`
+    )
+    .join(' | ');
+  if (lastError) {
+    throw new Error(
+      diagSummary ? `${lastError.message} (Sheets scanned: ${diagSummary})` : lastError.message
+    );
+  }
+  throw new Error(
+    `Workbook "${file.name}" has no matching columns.${diagSummary ? ` (Sheets scanned: ${diagSummary})` : ''}`
+  );
 }
 
 self.onmessage = async (e: MessageEvent<ParseRequestMsg>) => {

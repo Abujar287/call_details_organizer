@@ -1,30 +1,244 @@
-import { normalizeWhitespace } from './formatters';
+import { normalizeHeaderKey, normalizeWhitespace } from './formatters';
 
 export type CustomerSourceRole = 'allCityCold' | 'mainCohort';
 
 export const MSISDN_HEADER_KEYS = new Set([
   'msisdn',
-  'phonenumber',
-  'phone',
-  'mobile',
-  'mobileno',
-  'customernumber',
+  'msisdnno',
+  'msisdnnumber',
   'customermsisdn',
+  'customernumber',
+  'customerphone',
+  'customercontact',
+  'phonenumber',
+  'phoneno',
+  'phone',
+  'mobilenumber',
+  'mobileno',
+  'mobile',
+  'contactnumber',
+  'contactno',
+  'subscriberid',
+  'subscriberno',
 ]);
 
 export const LEAD_SOURCE_HEADER_KEYS = new Set([
   'leadsource',
+  'leadsourcefinal',
 ]);
 
 export const CUSTOMER_STATUS_DETAILS_KEYS = new Set([
   'customerstatusdetails',
   'customerstatusdetail',
+  'finalcustomerstatus',
   'leadstatusfinal',
   'leadstatus',
   'latestleadstatus',
   'lateststatus',
   'customerstatus',
+  'cohortstatus',
+  'statusdetails',
 ]);
+
+export const MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS = 30;
+
+export type DenseOrSparseSheetCell = { t?: string; v?: unknown; w?: string };
+
+/**
+ * Extracts dense row arrays from a SheetJS worksheet across both
+ * `xlsx@0.18.x` (where dense sheets ARE an array of rows `ws[r][c]`)
+ * and `xlsx@0.19+` (where dense sheets store rows under `ws['!data']`).
+ */
+export function getSheetDenseRows(
+  ws: Record<string, unknown> | undefined
+): Array<Array<DenseOrSparseSheetCell | undefined>> | null {
+  if (!ws) return null;
+  if (Array.isArray(ws)) {
+    return ws as unknown as Array<Array<DenseOrSparseSheetCell | undefined>>;
+  }
+  const bangData = ws['!data'];
+  if (Array.isArray(bangData)) {
+    return bangData as Array<Array<DenseOrSparseSheetCell | undefined>>;
+  }
+  return null;
+}
+
+/**
+ * Cleans BOM, invisible zero-width chars, NBSP, and repeated whitespace from raw header strings.
+ */
+export function cleanCustomerSourceHeader(raw: string | null | undefined): string {
+  return normalizeWhitespace(raw ?? '')
+    .replace(/^[\uFEFF\u200B-\u200D\u2060]+/, '')
+    .replace(/[\uFEFF\u200B-\u200D\u2060]+$/g, '')
+    .trim();
+}
+
+export function normalizeCustomerSourceHeaderKey(raw: string | null | undefined): string {
+  return normalizeHeaderKey(cleanCustomerSourceHeader(raw));
+}
+
+export function findCustomerSourceColumnIndexByKeys(
+  headers: string[],
+  keys: Set<string>
+): number {
+  for (let i = 0; i < headers.length; i++) {
+    if (keys.has(normalizeCustomerSourceHeaderKey(headers[i]))) return i;
+  }
+  return -1;
+}
+
+export function findCustomerSourceMsisdnIndex(headers: string[]): number {
+  const exact = findCustomerSourceColumnIndexByKeys(headers, MSISDN_HEADER_KEYS);
+  if (exact >= 0) return exact;
+  for (let i = 0; i < headers.length; i++) {
+    const key = normalizeCustomerSourceHeaderKey(headers[i]);
+    if (!key) continue;
+    if (key.includes('msisdn') || key.includes('mobilenum') || key.includes('phonenum')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function findCustomerSourceStatusDetailsIndex(headers: string[]): number {
+  const exact = findCustomerSourceColumnIndexByKeys(headers, CUSTOMER_STATUS_DETAILS_KEYS);
+  if (exact >= 0) return exact;
+  for (let i = 0; i < headers.length; i++) {
+    const key = normalizeCustomerSourceHeaderKey(headers[i]);
+    if (key && key.includes('customerstatus')) return i;
+  }
+  return -1;
+}
+
+export function findCustomerSourceLeadSourceIndex(headers: string[]): number {
+  const exact = findCustomerSourceColumnIndexByKeys(headers, LEAD_SOURCE_HEADER_KEYS);
+  if (exact >= 0) return exact;
+  for (let i = 0; i < headers.length; i++) {
+    const key = normalizeCustomerSourceHeaderKey(headers[i]);
+    if (key && key.includes('leadsource')) return i;
+  }
+  return -1;
+}
+
+export function pickCustomerSourceHeaderRowIndex(grid: string[][]): number {
+  const maxProbe = Math.min(MAX_CUSTOMER_SOURCE_HEADER_PROBE_ROWS, grid.length);
+  let firstMsisdnOnly = -1;
+  let firstValueOnly = -1;
+  let bestCount = 0;
+  let bestCountIdx = 0;
+
+  for (let r = 0; r < maxProbe; r++) {
+    const rowCells = (grid[r] ?? []).map((cell) => cleanCustomerSourceHeader(cell));
+    const hasMsisdn = findCustomerSourceMsisdnIndex(rowCells) >= 0;
+    const hasValue =
+      findCustomerSourceLeadSourceIndex(rowCells) >= 0 ||
+      findCustomerSourceStatusDetailsIndex(rowCells) >= 0;
+
+    if (hasMsisdn && hasValue) {
+      return r;
+    }
+    if (hasMsisdn && firstMsisdnOnly < 0) {
+      firstMsisdnOnly = r;
+    }
+    if (hasValue && firstValueOnly < 0) {
+      firstValueOnly = r;
+    }
+    let nonEmpty = 0;
+    for (let c = 0; c < rowCells.length; c++) {
+      if (rowCells[c]) nonEmpty++;
+    }
+    if (nonEmpty > bestCount) {
+      bestCount = nonEmpty;
+      bestCountIdx = r;
+    }
+  }
+
+  if (firstMsisdnOnly >= 0) return firstMsisdnOnly;
+  if (firstValueOnly >= 0) return firstValueOnly;
+  return bestCountIdx;
+}
+
+export function resolveCustomerSourceColumns(
+  headers: string[],
+  roleHint: CustomerSourceRole | undefined,
+  fileName: string,
+  diagnosticDetail?: string
+): {
+  role: CustomerSourceRole;
+  msisdnIdx: number;
+  valueIdx: number;
+  sourceColumnName: string;
+} {
+  const cleanedHeaders = headers.map((h) => cleanCustomerSourceHeader(h));
+  const msisdnIdx = findCustomerSourceMsisdnIndex(cleanedHeaders);
+  const leadSourceIdx = findCustomerSourceLeadSourceIndex(cleanedHeaders);
+  const cohortStatusIdx = findCustomerSourceStatusDetailsIndex(cleanedHeaders);
+
+  let role: CustomerSourceRole | null =
+    roleHint ?? detectCustomerSourceRoleFromFileName(fileName);
+  if (!role) {
+    if (leadSourceIdx >= 0 && cohortStatusIdx < 0) role = 'allCityCold';
+    else if (cohortStatusIdx >= 0 && leadSourceIdx < 0) role = 'mainCohort';
+    else if (leadSourceIdx >= 0) role = 'allCityCold';
+    else if (cohortStatusIdx >= 0) role = 'mainCohort';
+  }
+
+  const suffix = diagnosticDetail ? ` (${diagnosticDetail})` : '';
+
+  if (!role) {
+    throw new Error(
+      `Could not identify "${fileName}". Expected All City Cold.csv (MSISDN, Lead_Source) or Main Cohort.xlsx (MSISDN, Customer_Status_Details).${suffix}`
+    );
+  }
+  if (msisdnIdx < 0) {
+    throw new Error(`Missing required "MSISDN" column in "${fileName}".${suffix}`);
+  }
+
+  const valueIdx = role === 'allCityCold' ? leadSourceIdx : cohortStatusIdx;
+  const expectedColName =
+    role === 'allCityCold' ? 'Lead_Source' : 'Customer_Status_Details';
+  if (valueIdx < 0) {
+    throw new Error(`Missing required "${expectedColName}" column in "${fileName}".${suffix}`);
+  }
+
+  return {
+    role,
+    msisdnIdx,
+    valueIdx,
+    sourceColumnName: cleanedHeaders[valueIdx] || expectedColName,
+  };
+}
+
+export function orderCustomerSourceSheetNames(
+  sheetNames: string[],
+  roleHint?: CustomerSourceRole
+): string[] {
+  if (sheetNames.length <= 1) return [...sheetNames];
+  const scoreSheet = (name: string, idx: number): number => {
+    const n = normalizeCustomerSourceHeaderKey(name);
+    let score = 0;
+    if (roleHint === 'mainCohort') {
+      if (n.includes('maincohort') || n.includes('cohort')) score += 50;
+    } else if (roleHint === 'allCityCold') {
+      if (n.includes('allcitycold') || n.includes('allcity') || n.includes('cold')) score += 50;
+    }
+    if (n === 'sheet1' || n === 'data' || n === 'main') score += 10;
+    if (
+      n.includes('summary') ||
+      n.includes('readme') ||
+      n.includes('instruction') ||
+      n.includes('pivot') ||
+      n.includes('note')
+    ) {
+      score -= 30;
+    }
+    return score - idx * 0.01;
+  };
+  return sheetNames
+    .map((name, idx) => ({ name, idx, score: scoreSheet(name, idx) }))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((entry) => entry.name);
+}
 
 const EXT_SUFFIX_RE = /\.(xlsx|xls|csv)$/i;
 
