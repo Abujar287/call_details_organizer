@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   FolderOpen,
   Loader2,
+  Eye,
 } from 'lucide-react';
 import type {
   ReferenceFilesMetaMap,
@@ -31,10 +32,12 @@ export interface ExtraRequiredFilesSectionProps {
   referenceErrors: Partial<Record<ExtraRequiredRole, string | null>>;
   pendingReferenceFiles?: Partial<Record<ExtraRequiredRole, StagedImportFile>>;
   extraFolderPaths?: Partial<Record<ExtraRequiredRole, string>>;
+  rawReferenceFiles?: Partial<Record<ExtraRequiredRole, File>>;
   title?: string;
   folderName?: string | null;
   showAllSlots?: boolean;
   headerRight?: React.ReactNode;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
 }
 
 export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps> = ({
@@ -44,10 +47,12 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
   referenceErrors,
   pendingReferenceFiles,
   extraFolderPaths,
+  rawReferenceFiles,
   title = 'Required Data Folder',
   folderName,
   showAllSlots = false,
   headerRight,
+  onPreviewFile,
 }) => {
   const loadedCount = EXTRA_REQUIRED_FILE_SLOTS.filter((slot) =>
     Boolean(pendingReferenceFiles?.[slot.role] || referenceFiles[slot.role])
@@ -99,6 +104,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                 <th className="px-4 py-2 font-semibold text-right">File Size</th>
                 <th className="px-4 py-2 font-semibold">Format</th>
                 <th className="px-4 py-2 font-semibold text-right">Row Count</th>
+                <th className="w-20 px-4 py-2 font-semibold text-center">Preview</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#f1f5f9]">
@@ -113,7 +119,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                 if (loading) {
                   return (
                     <tr key={role} className="bg-[#f0fdf4]/50">
-                      <td colSpan={showAllSlots ? 6 : 4} className="px-4 py-2.5">
+                      <td colSpan={showAllSlots ? 7 : 5} className="px-4 py-2.5">
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2 text-xs text-[#15803d]">
                             <span className="inline-flex items-center gap-2 min-w-0 font-medium">
@@ -146,6 +152,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                   : refMeta
                     ? getFileExtensionLabel(refMeta.fileName)
                     : null;
+                const rawFile = pendingMeta?.file || rawReferenceFiles?.[role];
 
                 return (
                   <tr key={role} className="hover:bg-[#f8fafc]">
@@ -170,7 +177,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                           }`}
                         />
                         <span
-                          className={`truncate max-w-[420px] ${
+                          className={`truncate max-w-[380px] ${
                             pendingMeta || refMeta ? 'text-[#0f172a]' : 'text-[#94a3b8] font-normal'
                           }`}
                         >
@@ -194,7 +201,7 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                         ) : pendingMeta ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0369a1]">
                             <Clock className="h-3.5 w-3.5 shrink-0" />
-                            Matched (Pending Upload)
+                            Matched (Pending)
                           </span>
                         ) : refMeta ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#15803d]">
@@ -223,6 +230,21 @@ export const ExtraRequiredFilesSection: React.FC<ExtraRequiredFilesSectionProps>
                         '—'
                       )}
                     </td>
+                    <td className="px-4 py-3 text-center whitespace-nowrap">
+                      {rawFile ? (
+                        <button
+                          type="button"
+                          onClick={() => onPreviewFile?.(rawFile, slotTitle, EXTRA_REQUIRED_ROLE_LABELS[role])}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors"
+                          title={`Preview ${slotTitle}`}
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Preview</span>
+                        </button>
+                      ) : (
+                        <span className="text-[#cbd5e1]">—</span>
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -240,6 +262,7 @@ export interface PendingSelectionSectionProps {
   onDragOver?: (e: React.DragEvent) => void;
   onDragLeave?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
 }
 
 export const PendingSelectionSection: React.FC<PendingSelectionSectionProps> = ({
@@ -248,6 +271,7 @@ export const PendingSelectionSection: React.FC<PendingSelectionSectionProps> = (
   onDragOver,
   onDragLeave,
   onDrop,
+  onPreviewFile,
 }) => {
   if (stagedFiles.length === 0) return null;
 
@@ -291,50 +315,66 @@ export const PendingSelectionSection: React.FC<PendingSelectionSectionProps> = (
               <th className="w-40 px-4 py-2 font-semibold">Detected As</th>
               <th className="w-16 px-4 py-2 font-semibold">Format</th>
               <th className="w-24 px-4 py-2 font-semibold text-right">Size</th>
+              <th className="w-20 px-4 py-2 font-semibold text-center">Preview</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#f1f5f9]">
-            {stagedFiles.map((item, idx) => (
-              <tr key={item.id} className="hover:bg-[#f8fafc]">
-                <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
-                  {idx + 1}
-                </td>
-                <td className="px-4 py-2 min-w-0">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+            {stagedFiles.map((item, idx) => {
+              const roleLabel =
+                item.role === 'main'
+                  ? 'Call Details'
+                  : EXTRA_REQUIRED_ROLE_LABELS[item.role as ExtraRequiredRole] || item.role;
+              return (
+                <tr key={item.id} className="hover:bg-[#f8fafc]">
+                  <td className="px-4 py-2 font-mono text-[11px] tabular-nums text-[#64748b] text-right">
+                    {idx + 1}
+                  </td>
+                  <td className="px-4 py-2 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+                      <span
+                        className="font-semibold text-[#0f172a] truncate max-w-[260px]"
+                        title={item.file.name}
+                      >
+                        {item.file.name}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="px-4 py-2 font-mono text-[11px] text-[#475569]">
                     <span
-                      className="font-semibold text-[#0f172a] truncate max-w-[260px]"
-                      title={item.file.name}
+                      className="block truncate max-w-[380px]"
+                      title={item.relativePath}
                     >
-                      {item.file.name}
+                      {item.relativePath}
                     </span>
-                  </div>
-                </td>
-                <td className="px-4 py-2 font-mono text-[11px] text-[#475569]">
-                  <span
-                    className="block truncate max-w-[380px]"
-                    title={item.relativePath}
-                  >
-                    {item.relativePath}
-                  </span>
-                </td>
-                <td className="px-4 py-2 whitespace-nowrap text-[11px] font-semibold">
-                  {item.role === 'main' ? (
-                    <span className="text-[#15803d]">Call Details</span>
-                  ) : (
-                    <span className="text-[#0369a1]">
-                      {EXTRA_REQUIRED_ROLE_LABELS[item.role]}
-                    </span>
-                  )}
-                </td>
-                <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
-                  {item.fileExt}
-                </td>
-                <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b] whitespace-nowrap">
-                  {formatBytes(item.file.size)}
-                </td>
-              </tr>
-            ))}
+                  </td>
+                  <td className="px-4 py-2 whitespace-nowrap text-[11px] font-semibold">
+                    {item.role === 'main' ? (
+                      <span className="text-[#15803d]">Call Details</span>
+                    ) : (
+                      <span className="text-[#0369a1]">{roleLabel}</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-2 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                    {item.fileExt}
+                  </td>
+                  <td className="px-4 py-2 text-right font-mono tabular-nums text-[#64748b] whitespace-nowrap">
+                    {formatBytes(item.file.size)}
+                  </td>
+                  <td className="px-4 py-2 text-center whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => onPreviewFile?.(item.file, item.file.name, roleLabel)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors"
+                      title={`Preview ${item.file.name}`}
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>Preview</span>
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

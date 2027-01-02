@@ -8,6 +8,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Download,
+  Eye,
   FileSpreadsheet,
   Filter,
   FolderOpen,
@@ -82,6 +83,7 @@ interface TsCallDetailsCombineViewProps {
   sharedReferenceSummary?: string;
   onRequestSharedCustomerStatusLookup?: () => Promise<SharedCustomerStatusLookupPayload>;
   onWorkStateChange?: (hasWork: boolean) => void;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
 }
 
 type TsSubTab = 'files' | 'combine';
@@ -120,6 +122,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   sharedReferenceSummary = '',
   onRequestSharedCustomerStatusLookup,
   onWorkStateChange,
+  onPreviewFile,
 }) => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -1773,6 +1776,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       <th className="px-4 py-2 whitespace-nowrap text-right">Row Count</th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
                       <th className="px-4 py-2 whitespace-nowrap min-w-[160px]">Processed</th>
+                      <th className="px-4 py-2 whitespace-nowrap text-center w-24">Preview</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
@@ -1862,6 +1866,21 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                               <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
                                 {formatProgressPct(0)}
                               </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-center whitespace-nowrap">
+                            {entry?.file && onPreviewFile ? (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewFile(entry.file, entry.fileName, fallbackLabel)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                                title={`Preview ${entry.fileName}`}
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                <span>Preview</span>
+                              </button>
+                            ) : (
+                              <span className="text-[#cbd5e1]">—</span>
                             )}
                           </td>
                         </tr>
@@ -1967,6 +1986,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                       </th>
                       <th className="px-4 py-2 whitespace-nowrap text-right">Size</th>
                       <th className="px-4 py-2 whitespace-nowrap min-w-[160px]">Processed</th>
+                      <th className="px-4 py-2 whitespace-nowrap text-center w-24">Preview</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#f1f5f9]">
@@ -2045,6 +2065,21 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
                               <span className="text-[11px] text-[#64748b] font-mono tabular-nums">
                                 {formatProgressPct(0)}
                               </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-center whitespace-nowrap">
+                            {f.file && onPreviewFile ? (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewFile(f.file, f.fileName, 'Call Details')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                                title={`Preview ${f.fileName}`}
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                <span>Preview</span>
+                              </button>
+                            ) : (
+                              <span className="text-[#cbd5e1]">—</span>
                             )}
                           </td>
                         </tr>

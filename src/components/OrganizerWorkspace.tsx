@@ -209,6 +209,9 @@ export interface OrganizerWorkspaceProps {
   onUploadStagedFiles?: () => void;
   onClearStagedFiles?: () => void;
   extraFolderPaths?: Partial<Record<OrganizerCohortRole, string>>;
+  rawReferenceFiles?: Partial<Record<OrganizerCohortRole, File>>;
+  rawMainFile?: File | null;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
   uniqueLeadStatusItems: UniqueLeadStatusItem[];
   customLeadStatusMap: LeadStatusMapping;
   onApplyLeadStatusMapping: (nextMap: LeadStatusMapping) => void;
@@ -345,6 +348,9 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onUploadStagedFiles,
   onClearStagedFiles,
   extraFolderPaths,
+  rawReferenceFiles = {},
+  rawMainFile = null,
+  onPreviewFile,
   uniqueLeadStatusItems,
   customLeadStatusMap,
   onApplyLeadStatusMapping,
@@ -866,6 +872,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               referenceErrors={referenceErrors}
               pendingReferenceFiles={pendingRequiredFiles}
               extraFolderPaths={extraFolderPaths}
+              rawReferenceFiles={rawReferenceFiles}
+              onPreviewFile={onPreviewFile}
               headerRight={
                 <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
                   <input
@@ -907,6 +915,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                       <th className="px-4 py-2 font-semibold text-right">File Size</th>
                       <th className="px-4 py-2 font-semibold">Format</th>
                       <th className="px-4 py-2 font-semibold text-right">Row Count</th>
+                      <th className="w-24 px-4 py-2 font-semibold text-center">Preview</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -928,6 +937,21 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                       <td className="px-4 py-3 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
                         {meta.rowCount.toLocaleString()}
                         {meta.isCountingRows ? ' (indexing…)' : ''}
+                      </td>
+                      <td className="px-4 py-3 text-center whitespace-nowrap">
+                        {rawMainFile && onPreviewFile ? (
+                          <button
+                            type="button"
+                            onClick={() => onPreviewFile(rawMainFile, meta.fileName, 'Call Details')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                            title={`Preview ${meta.fileName}`}
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>Preview</span>
+                          </button>
+                        ) : (
+                          <span className="text-[#cbd5e1]">—</span>
+                        )}
                       </td>
                     </tr>
                     {pendingCallDetailsFiles.map((item) => (
@@ -961,6 +985,21 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                         </td>
                         <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#92400e] whitespace-nowrap">
                           Click Upload
+                        </td>
+                        <td className="px-4 py-3 text-center whitespace-nowrap">
+                          {onPreviewFile ? (
+                            <button
+                              type="button"
+                              onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                              title={`Preview ${item.file.name}`}
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>Preview</span>
+                            </button>
+                          ) : (
+                            <span className="text-[#cbd5e1]">—</span>
+                          )}
                         </td>
                       </tr>
                     ))}

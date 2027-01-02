@@ -17,6 +17,7 @@ import type {
   StagedFileInput,
 } from './components/CombinerView';
 import { DropzoneView } from './components/DropzoneView';
+import { FilePreviewModal } from './components/FilePreviewModal';
 import type { PreviewRowItem } from './components/PreviewTable';
 import type {
   OrganizerCohortRole,
@@ -309,6 +310,17 @@ export default function App() {
   const [tsCombineHasWork, setTsCombineHasWork] = useState(false);
   const [switchedWithActiveWork, setSwitchedWithActiveWork] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [referenceFilesRaw, setReferenceFilesRaw] = useState<Partial<Record<ReferenceFileRole, File>>>({});
+  const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{ file: File | null; title: string; roleLabel?: string }>({
+    file: null,
+    title: '',
+    roleLabel: undefined,
+  });
+  const handleOpenPreviewFile = useCallback((file: File, title: string, roleLabel?: string) => {
+    setPreviewTarget({ file, title, roleLabel });
+    setPreviewModalOpen(true);
+  }, []);
   const [organizerSubTab, setOrganizerSubTab] = useState<OrganizerSubTab>('filesFolders');
   const [lastOrganizerExport, setLastOrganizerExport] =
     useState<OrganizerExportBannerInfo | null>(null);
@@ -812,6 +824,23 @@ export default function App() {
     singleErrorScanIdRef.current++;
     singleFixAllReqIdRef.current++;
     resolveCombineAllWaiters();
+    if (customerStatusLookupPendingRef.current.size > 0) {
+      const emptyLookup = {
+        entries: [] as Array<[number, string]>,
+        allCityColdEntries: [] as Array<[number, string]>,
+        allCityColdCount: 0,
+        mainCohortCount: 0,
+        sourceLabel: '',
+      };
+      customerStatusLookupPendingRef.current.forEach((resolve) => {
+        try {
+          resolve(emptyLookup);
+        } catch {
+          // ignore
+        }
+      });
+      customerStatusLookupPendingRef.current.clear();
+    }
     if (rawZipWorkerRef.current) {
       rawZipWorkerRef.current.terminate();
       rawZipWorkerRef.current = null;
@@ -825,13 +854,14 @@ export default function App() {
       void combinerPoolModulePromise.then((pool) => {
         pool.destroyCombinerPool();
         pool.clearCombinerPoolCache();
-      });
+      }).catch(() => {});
     }
   }, [resolveCombineAllWaiters]);
 
   const clearReferenceAndCustomerMappingState = useCallback(() => {
     referenceFilesRef.current = createReferenceRoleRecord(null);
     setReferenceFiles(createReferenceRoleRecord(null));
+    setReferenceFilesRaw({});
     setReferenceLoading(createReferenceRoleRecord(false));
     setReferenceProgress(createReferenceRoleRecord(null));
     setReferenceErrors(createReferenceRoleRecord(null));
@@ -2200,85 +2230,133 @@ export default function App() {
 
   const handleFileSelected = useCallback(
     (file: File) => {
-      prefetchOrganizerChunks();
-      const worker = ensureWorker();
-      singleFileRef.current = file;
-      setIsParsing(true);
-      setParseError(null);
-      setParseProgress({ phase: 'Opening file…', rowsLoaded: 0, percent: 2 });
-      worker.postMessage({ type: 'PARSE_FILE', file });
+      try {
+        prefetchOrganizerChunks();
+        const worker = ensureWorker();
+        singleFileRef.current = file;
+        setIsParsing(true);
+        setParseError(null);
+        setParseProgress({ phase: 'Opening file…', rowsLoaded: 0, percent: 2 });
+        worker.postMessage({ type: 'PARSE_FILE', file });
+      } catch (err) {
+        setIsParsing(false);
+        setParseProgress(null);
+        setParseError(err instanceof Error ? err.message : 'Failed to start file parsing.');
+      }
     },
     [ensureWorker]
   );
 
   const handleLoadSample = useCallback(() => {
-    prefetchOrganizerChunks();
-    const worker = ensureWorker();
-    singleFileRef.current = null;
-    setIsParsing(true);
-    setParseError(null);
-    void import('./utils/sampleData').then(({ buildSamplePayload }) => {
-      if (workerRef.current !== worker) return;
-      const payload = buildSamplePayload();
-      worker.postMessage({
-        type: 'LOAD_SAMPLE',
-        meta: payload.meta,
-        headers: payload.headers,
-        rows: payload.rows,
-      });
-    });
+    try {
+      prefetchOrganizerChunks();
+      const worker = ensureWorker();
+      singleFileRef.current = null;
+      setIsParsing(true);
+      setParseError(null);
+      void import('./utils/sampleData')
+        .then(({ buildSamplePayload }) => {
+          if (workerRef.current !== worker) return;
+          const payload = buildSamplePayload();
+          worker.postMessage({
+            type: 'LOAD_SAMPLE',
+            meta: payload.meta,
+            headers: payload.headers,
+            rows: payload.rows,
+          });
+        })
+        .catch((err) => {
+          if (workerRef.current !== worker) return;
+          setIsParsing(false);
+          setParseProgress(null);
+          setParseError(err instanceof Error ? err.message : 'Failed to load sample dataset.');
+        });
+    } catch (err) {
+      setIsParsing(false);
+      setParseProgress(null);
+      setParseError(err instanceof Error ? err.message : 'Failed to load sample dataset.');
+    }
   }, [ensureWorker]);
 
   const handleSelectSheet = useCallback(
     (sheetName: string) => {
-      prefetchOrganizerChunks();
-      const worker = ensureWorker();
-      setShowSheetPicker(false);
-      setIsParsing(true);
-      setParseProgress({ phase: `Loading "${sheetName}"…`, rowsLoaded: 0 });
-      worker.postMessage({ type: 'SELECT_SHEET', sheetName });
+      try {
+        prefetchOrganizerChunks();
+        const worker = ensureWorker();
+        setShowSheetPicker(false);
+        setIsParsing(true);
+        setParseProgress({ phase: `Loading "${sheetName}"…`, rowsLoaded: 0 });
+        worker.postMessage({ type: 'SELECT_SHEET', sheetName });
+      } catch (err) {
+        setIsParsing(false);
+        setParseProgress(null);
+        setParseError(err instanceof Error ? err.message : `Failed to load sheet "${sheetName}".`);
+      }
     },
     [ensureWorker]
   );
 
-  const performExplicitResetAndReload = async () => {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.clear();
-      }
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.clear();
-      }
-      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        for (const reg of regs) {
-          await reg.unregister();
+  const performExplicitResetAndReload = useCallback(
+    (opts?: { scope?: 'all' | 'organizer' | 'combiner' | 'tsCallCombine'; toastMessage?: string }) => {
+      const scope = opts?.scope ?? 'all';
+      try {
+        terminateAllWorkersAndPools();
+        if (scope === 'all' || scope === 'organizer') {
+          clearOrganizerOnlyState();
         }
-      }
-      if (typeof caches !== 'undefined') {
-        const keys = await caches.keys();
-        for (const k of keys) {
-          await caches.delete(k);
+        if (scope === 'all' || scope === 'combiner') {
+          clearCombinerOnlyState();
         }
+        if (scope === 'all' || scope === 'tsCallCombine') {
+          setTsCombineResetSignal((s) => s + 1);
+          setTsCombineHasWork(false);
+        }
+        clearReferenceAndCustomerMappingState();
+        setPreviewModalOpen(false);
+        setPreviewTarget({ file: null, title: '', roleLabel: undefined });
+        setSwitchedWithActiveWork(false);
+        setResetConfirmOpen(false);
+        if (opts?.toastMessage) {
+          showToast(opts.toastMessage);
+        }
+      } catch (err) {
+        console.error('Error during clear all:', err);
+        setParseError(err instanceof Error ? err.message : 'Failed to clear workspace state.');
+      } finally {
+        // Ensure no loading flag stays stuck after clearing
+        setIsParsing(false);
+        setIsExporting(false);
+        setIsCombining(false);
+        setIsCombiningAll(false);
+        setIsScanningErrors(false);
+        setIsScanningSingleErrors(false);
+        setIsFixingErrors(false);
+        setIsFixingSingleErrors(false);
+        setIsBuildingCustomerMapping(false);
+        setIsExportingCustomerMapping(false);
+        setIsLoadingPage(false);
+        setIsLoadingCombinerPreview(false);
+        setIsLoadingCustomerMappingPage(false);
+        setIsLoadingOrderedCustomer(false);
+        setIsLoadingAllExportPreview(false);
+        setResetConfirmOpen(false);
       }
-    } catch {
-      // ignore
-    } finally {
-      const sep = window.location.href.includes('?') ? '&' : '?';
-      window.location.replace(`${window.location.href}${sep}_r=${Date.now()}`);
-    }
-  };
+    },
+    [
+      terminateAllWorkersAndPools,
+      clearOrganizerOnlyState,
+      clearCombinerOnlyState,
+      clearReferenceAndCustomerMappingState,
+      showToast,
+    ]
+  );
 
   const handleReset = useCallback(() => {
-    terminateAllWorkersAndPools();
-    clearOrganizerOnlyState();
-    clearReferenceAndCustomerMappingState();
-    void performExplicitResetAndReload();
-  }, [
-    terminateAllWorkersAndPools,
-    clearOrganizerOnlyState,
-    clearReferenceAndCustomerMappingState,
-  ]);
+    performExplicitResetAndReload({
+      scope: 'all',
+      toastMessage: 'All uploaded files and results cleared.',
+    });
+  }, [performExplicitResetAndReload]);
 
   const handleUpdateColumn = useCallback(
     (colId: string, patch: Partial<ColumnConfig>) => {
@@ -2575,6 +2653,7 @@ export default function App() {
 
   const handleLoadReferenceFile = useCallback(
     (role: ReferenceFileRole, file: File) => {
+      setReferenceFilesRaw((prev) => ({ ...prev, [role]: file }));
       const worker = ensureWorker();
       setReferenceLoading((prev) => ({ ...prev, [role]: true }));
       setReferenceProgress((prev) => ({
@@ -2604,6 +2683,12 @@ export default function App() {
   );
 
   const handleClearReferenceFile = useCallback((role: ReferenceFileRole) => {
+    setReferenceFilesRaw((prev) => {
+      if (!(role in prev)) return prev;
+      const next = { ...prev };
+      delete next[role];
+      return next;
+    });
     setReferenceErrors((prev) => ({ ...prev, [role]: null }));
     setExtraFolderPaths((prev) => {
       if (!(role in prev)) return prev;
@@ -3466,48 +3551,38 @@ export default function App() {
   }, []);
 
   const handleClearCombinerFiles = useCallback(() => {
-    terminateAllWorkersAndPools();
-    clearCombinerOnlyState();
-    clearReferenceAndCustomerMappingState();
-    void performExplicitResetAndReload();
-  }, [
-    terminateAllWorkersAndPools,
-    clearCombinerOnlyState,
-    clearReferenceAndCustomerMappingState,
-  ]);
+    performExplicitResetAndReload({
+      scope: 'combiner',
+      toastMessage: 'Cleared combiner files and results.',
+    });
+  }, [performExplicitResetAndReload]);
 
   const handleClearAllTabs = useCallback(() => {
-    terminateAllWorkersAndPools();
-    clearOrganizerOnlyState();
-    clearCombinerOnlyState();
-    clearReferenceAndCustomerMappingState();
-    void performExplicitResetAndReload();
-  }, [
-    terminateAllWorkersAndPools,
-    clearOrganizerOnlyState,
-    clearCombinerOnlyState,
-    clearReferenceAndCustomerMappingState,
-  ]);
+    performExplicitResetAndReload({
+      scope: 'all',
+      toastMessage: 'All uploaded files and results cleared.',
+    });
+  }, [performExplicitResetAndReload]);
 
   const handleConfirmResetCurrentTab = useCallback(() => {
     const cur = activeTabRef.current;
-    terminateAllWorkersAndPools();
     if (cur === 'tsCallCombine') {
-      clearCombinerOnlyState();
+      performExplicitResetAndReload({
+        scope: 'tsCallCombine',
+        toastMessage: 'Cleared current tab files.',
+      });
     } else if (cur === 'organizer') {
-      clearOrganizerOnlyState();
+      performExplicitResetAndReload({
+        scope: 'organizer',
+        toastMessage: 'Cleared File Organizer files.',
+      });
     } else {
-      clearOrganizerOnlyState();
-      clearCombinerOnlyState();
+      performExplicitResetAndReload({
+        scope: 'combiner',
+        toastMessage: 'Cleared Combined & Organized files.',
+      });
     }
-    clearReferenceAndCustomerMappingState();
-    void performExplicitResetAndReload();
-  }, [
-    terminateAllWorkersAndPools,
-    clearOrganizerOnlyState,
-    clearCombinerOnlyState,
-    clearReferenceAndCustomerMappingState,
-  ]);
+  }, [performExplicitResetAndReload]);
 
   const hasStagedSelections =
     Object.values(pendingRequiredFiles).some(Boolean) || pendingCallDetailsFiles.length > 0;
@@ -4888,15 +4963,16 @@ export default function App() {
   );
 
   const handleRequestSharedCustomerStatusLookup = useCallback(async () => {
+    const emptyLookup = {
+      entries: [] as Array<[number, string]>,
+      allCityColdEntries: [] as Array<[number, string]>,
+      allCityColdCount: 0,
+      mainCohortCount: 0,
+      sourceLabel: '',
+    };
     const worker = workerRef.current;
     if (!worker) {
-      return {
-        entries: [] as Array<[number, string]>,
-        allCityColdEntries: [] as Array<[number, string]>,
-        allCityColdCount: 0,
-        mainCohortCount: 0,
-        sourceLabel: '',
-      };
+      return emptyLookup;
     }
     const reqId = ++customerStatusLookupReqIdRef.current;
     return new Promise<{
@@ -4906,8 +4982,23 @@ export default function App() {
       mainCohortCount: number;
       sourceLabel: string;
     }>((resolve) => {
-      customerStatusLookupPendingRef.current.set(reqId, resolve);
-      worker.postMessage({ type: 'GET_CUSTOMER_STATUS_LOOKUP', requestId: reqId });
+      const timeoutId = window.setTimeout(() => {
+        if (customerStatusLookupPendingRef.current.has(reqId)) {
+          customerStatusLookupPendingRef.current.delete(reqId);
+          resolve(emptyLookup);
+        }
+      }, 30000);
+      customerStatusLookupPendingRef.current.set(reqId, (payload) => {
+        window.clearTimeout(timeoutId);
+        resolve(payload);
+      });
+      try {
+        worker.postMessage({ type: 'GET_CUSTOMER_STATUS_LOOKUP', requestId: reqId });
+      } catch {
+        window.clearTimeout(timeoutId);
+        customerStatusLookupPendingRef.current.delete(reqId);
+        resolve(emptyLookup);
+      }
     });
   }, []);
 
@@ -5397,6 +5488,7 @@ export default function App() {
               .join(' + ')}
             onRequestSharedCustomerStatusLookup={handleRequestSharedCustomerStatusLookup}
             onWorkStateChange={setTsCombineHasWork}
+            onPreviewFile={handleOpenPreviewFile}
           />
         </Suspense>
       </div>
@@ -5523,6 +5615,8 @@ export default function App() {
             allCityColdFixed={allCityColdFixed}
             extraFolderName={extraFolderName}
             extraFolderPaths={extraFolderPaths}
+            rawReferenceFiles={referenceFilesRaw}
+            onPreviewFile={handleOpenPreviewFile}
             extraFolderStatus={extraFolderStatus}
             resetVersion={combinerResetVersion}
             openErrorsSignal={openErrorsSignal}
@@ -5580,6 +5674,8 @@ export default function App() {
             referenceErrors={referenceErrors}
             extraFolderName={extraFolderName}
             extraFolderPaths={extraFolderPaths}
+            rawReferenceFiles={referenceFilesRaw}
+            onPreviewFile={handleOpenPreviewFile}
             extraFolderStatus={extraFolderStatus}
             allCityColdFixed={allCityColdFixed}
             onToggleAllCityColdFixed={handleToggleAllCityColdFixed}
@@ -5685,6 +5781,9 @@ export default function App() {
             onUploadStagedFiles={handleUploadStagedFiles}
             onClearStagedFiles={handleClearStagedFiles}
             extraFolderPaths={extraFolderPaths}
+            rawReferenceFiles={referenceFilesRaw}
+            rawMainFile={singleFileRef.current}
+            onPreviewFile={handleOpenPreviewFile}
             uniqueLeadStatusItems={uniqueLeadStatuses}
             customLeadStatusMap={customLeadStatusMap}
             onApplyLeadStatusMapping={handleApplyLeadStatusMapping}
@@ -5888,6 +5987,17 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <FilePreviewModal
+        isOpen={previewModalOpen}
+        onClose={() => {
+          setPreviewModalOpen(false);
+          setPreviewTarget({ file: null, title: '', roleLabel: undefined });
+        }}
+        file={previewTarget.file}
+        title={previewTarget.title}
+        roleLabel={previewTarget.roleLabel}
+      />
 
       {toastMessage && (
         <div

@@ -226,6 +226,8 @@ interface CombinerViewProps {
     opts?: { referenceOnly?: boolean; mainOnly?: boolean }
   ) => void;
   onRemoveStagedFile?: (id: string) => void;
+  rawReferenceFiles?: Partial<Record<ExtraRequiredRole, File>>;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
   onClearPendingRequiredFiles?: () => void;
   onClearPendingCallDetailsFiles?: () => void;
   onClearStagedFiles?: () => void;
@@ -651,6 +653,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
   pendingCallDetailsFiles = [],
   onStageFiles,
   onRemoveStagedFile,
+  rawReferenceFiles = {},
+  onPreviewFile,
   onClearPendingRequiredFiles,
   onClearPendingCallDetailsFiles,
   onClearStagedFiles,
@@ -1945,6 +1949,8 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
       referenceErrors={effectiveRefErrors}
       pendingReferenceFiles={pendingRequiredFiles}
       extraFolderPaths={extraFolderPaths}
+      rawReferenceFiles={rawReferenceFiles}
+      onPreviewFile={onPreviewFile}
       headerRight={
         <div className="flex items-center gap-2 shrink-0">
           {extraFolderName && (
@@ -2484,6 +2490,7 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                           <th className="w-24 px-4 py-2 font-semibold">Format</th>
                           <th className="w-28 px-4 py-2 font-semibold text-right">File Size</th>
                           <th className="w-28 px-4 py-2 font-semibold">Status</th>
+                          <th className="w-24 px-4 py-2 font-semibold text-center">Preview</th>
                           <th className="w-16 px-4 py-2 font-semibold text-right">Action</th>
                         </tr>
                       </thead>
@@ -2509,6 +2516,21 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-2 py-0.5 text-[10.5px] font-semibold text-[#92400e]">
                                 Pending
                               </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                              {onPreviewFile ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                                  title={`Preview ${item.file.name}`}
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                  <span>Preview</span>
+                                </button>
+                              ) : (
+                                <span className="text-[#cbd5e1]">—</span>
+                              )}
                             </td>
                             <td className="px-4 py-2.5 text-right">
                               {onRemoveStagedFile && (
@@ -2881,7 +2903,18 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                               </div>
                             </td>
                             <td className="px-4 py-2 text-right">
-                              <div className="inline-flex items-center gap-0.5">
+                              <div className="inline-flex items-center gap-1">
+                                {onPreviewFile && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors"
+                                    title={`Preview ${item.file.name}`}
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                    <span>Preview</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={isErrorBlocked || isCombining || idx === 0}
@@ -2937,17 +2970,30 @@ export const CombinerView: React.FC<CombinerViewProps> = ({
                             Click Upload
                           </td>
                           <td className="px-4 py-2 text-right">
-                            {onRemoveStagedFile && (
-                              <button
-                                type="button"
-                                disabled={isErrorBlocked}
-                                onClick={() => onRemoveStagedFile(item.id)}
-                                aria-label={`Remove ${item.file.name}`}
-                                className="rounded p-1.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer disabled:opacity-40"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                              </button>
-                            )}
+                            <div className="inline-flex items-center gap-1.5 justify-end">
+                              {onPreviewFile && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors"
+                                  title={`Preview ${item.file.name}`}
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                  <span>Preview</span>
+                                </button>
+                              )}
+                              {onRemoveStagedFile && (
+                                <button
+                                  type="button"
+                                  disabled={isErrorBlocked}
+                                  onClick={() => onRemoveStagedFile(item.id)}
+                                  aria-label={`Remove ${item.file.name}`}
+                                  className="rounded p-1.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer disabled:opacity-40"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}

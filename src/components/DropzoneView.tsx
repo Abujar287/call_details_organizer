@@ -1,19 +1,25 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  AlertCircle,
+  Upload,
+  FolderOpen,
+  FileSpreadsheet,
   AlertTriangle,
   CheckCircle2,
-  FileSpreadsheet,
-  FolderOpen,
-  Upload,
+  Clock,
+  ArrowRight,
+  Sparkles,
+  Trash2,
   X,
+  Eye,
+  Loader2,
 } from 'lucide-react';
-import type { ParseProgress, ReferenceFilesMetaMap, StagedImportFile } from '../types/schema';
-import {
-  createReferenceRoleRecord,
-  type ExtraRequiredRole,
-} from '../utils/customerMappingConstants';
-import { formatProgressPct } from '../utils/formatters';
+import type {
+  ParseProgress,
+  ReferenceFilesMetaMap,
+  StagedImportFile,
+} from '../types/schema';
+import type { ExtraRequiredRole } from '../utils/customerMappingConstants';
+import { formatBytes } from '../utils/formatters';
 import {
   ExtraRequiredFilesSection,
   type ExtraRequiredProgressLike,
@@ -43,12 +49,22 @@ interface DropzoneViewProps {
   referenceErrors?: Partial<Record<ExtraRequiredRole, string | null>>;
   extraFolderName?: string | null;
   extraFolderPaths?: Partial<Record<ExtraRequiredRole, string>>;
+  rawReferenceFiles?: Partial<Record<ExtraRequiredRole, File>>;
   extraFolderStatus?: OrganizerFolderScanStatus | null;
   allCityColdFixed?: boolean;
   onToggleAllCityColdFixed?: (fixed: boolean) => void;
+  onPreviewFile?: (file: File, title: string, roleLabel?: string) => void;
 }
 
-const EMPTY_REF_FILES: ReferenceFilesMetaMap = createReferenceRoleRecord(null);
+const EMPTY_REF_FILES: ReferenceFilesMetaMap = {
+  ordered: null,
+  mainCohort: null,
+  allCityCold: null,
+  metabaseDnd: null,
+  kamTagged: null,
+  manualExclude: null,
+  only_telesales_and_kam_order: null,
+};
 
 export const DropzoneView: React.FC<DropzoneViewProps> = ({
   onFileSelected,
@@ -66,207 +82,155 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
   referenceLoading = {},
   referenceProgress = {},
   referenceErrors = {},
-  extraFolderName = null,
-  extraFolderPaths,
-  extraFolderStatus = null,
-  allCityColdFixed = true,
+  extraFolderName,
+  extraFolderPaths = {},
+  rawReferenceFiles = {},
+  extraFolderStatus,
+  allCityColdFixed = false,
   onToggleAllCityColdFixed,
+  onPreviewFile,
 }) => {
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const folderFallbackRef = useRef<HTMLInputElement | null>(null);
-  const [localSelectedFile, setLocalSelectedFile] = useState<File | null>(null);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
 
-  const isDirectoryPickerSupported = useMemo(() => {
-    if (typeof document === 'undefined') return false;
-    const probe = document.createElement('input');
-    return 'webkitdirectory' in probe;
-  }, []);
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  };
 
-  const stagedMainFile = pendingCallDetailsFiles[0]?.file ?? null;
-  const pendingRequiredCount = useMemo(
-    () => Object.values(pendingRequiredFiles).filter(Boolean).length,
-    [pendingRequiredFiles]
-  );
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  };
 
-  const effectiveMainFile = stagedMainFile ?? localSelectedFile;
-  const hasStagedRefFiles = pendingRequiredCount > 0;
-  const totalPendingCount = pendingRequiredCount + pendingCallDetailsFiles.length;
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
 
-  const handleChooseFiles = (incoming: File[]) => {
-    if (isParsing || incoming.length === 0) return;
-
-    const valid = incoming.filter(
-      (f) => !f.name.startsWith('~$') && VALID_SPREADSHEET_RE.test(f.name)
+    const droppedFiles = Array.from(e.dataTransfer.files || []).filter((f) =>
+      VALID_SPREADSHEET_RE.test(f.name)
     );
+    if (droppedFiles.length === 0) return;
 
-    if (valid.length === 0) {
-      setLocalError('Please choose a valid XLSX, XLS, or CSV file.');
-      return;
-    }
-
-    setLocalError(null);
     if (onStageFiles) {
-      onStageFiles([valid[0]], { mainOnly: true });
-    } else {
-      setLocalSelectedFile(valid[0]);
+      onStageFiles(droppedFiles);
+    } else if (droppedFiles[0]) {
+      onFileSelected(droppedFiles[0]);
     }
   };
 
-  const handleUploadClick = () => {
-    if (isParsing || (!effectiveMainFile && !hasStagedRefFiles)) return;
-    setLocalError(null);
-    if (onUploadStagedFiles && (stagedMainFile || hasStagedRefFiles)) {
-      if (!stagedMainFile && localSelectedFile && onStageFiles) {
-        onStageFiles([localSelectedFile], { mainOnly: true });
-      }
-      setLocalSelectedFile(null);
-      onUploadStagedFiles();
-      return;
-    }
-    const fileToUpload = localSelectedFile;
-    if (!fileToUpload) return;
-    setLocalSelectedFile(null);
-    onFileSelected(fileToUpload);
-  };
-
-  const handleClearClick = () => {
-    setLocalSelectedFile(null);
-    setLocalError(null);
-    onClearStagedFiles?.();
-  };
-
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).filter((f) =>
+      VALID_SPREADSHEET_RE.test(f.name)
+    );
     e.target.value = '';
-    if (files.length > 0 && !isParsing) {
-      handleChooseFiles(files);
+    if (files.length === 0) return;
+
+    if (onStageFiles) {
+      onStageFiles(files);
+    } else if (files[0]) {
+      onFileSelected(files[0]);
     }
   };
 
-  const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
+  const handleFolderInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (files.length > 0 && !isParsing) {
-      setLocalError(null);
-      if (onSelectRequiredDataFolder) {
-        onSelectRequiredDataFolder(files);
-      } else if (onStageFiles) {
-        onStageFiles(files, { referenceOnly: true });
-      }
+    if (files.length === 0) return;
+    if (onSelectRequiredDataFolder) {
+      onSelectRequiredDataFolder(files);
+    } else if (onStageFiles) {
+      onStageFiles(files);
     }
   };
 
-  const activeError = localError || error;
-  const hasAnyRefState = Boolean(
-    extraFolderStatus ||
-      extraFolderName ||
-      hasStagedRefFiles ||
-      referenceFiles.mainCohort ||
-      referenceFiles.allCityCold ||
-      referenceFiles.metabaseDnd ||
-      referenceFiles.kamTagged ||
-      referenceFiles.manualExclude ||
-      referenceLoading.mainCohort ||
-      referenceLoading.allCityCold ||
-      referenceLoading.metabaseDnd ||
-      referenceLoading.kamTagged ||
-      referenceLoading.manualExclude
-  );
+  const hasAnyRefState =
+    Object.keys(referenceFiles).some((k) => referenceFiles[k as ExtraRequiredRole] !== null) ||
+    Object.keys(pendingRequiredFiles).length > 0 ||
+    Boolean(extraFolderName) ||
+    Boolean(extraFolderStatus);
 
-  const hasAnyPending = Boolean(effectiveMainFile) || hasStagedRefFiles;
-  const canUpload = hasAnyPending && !isParsing;
+  const hasStaged = pendingCallDetailsFiles.length > 0 || Object.keys(pendingRequiredFiles).length > 0;
 
   return (
-    <main className="flex-1 w-full flex flex-col px-6 py-5 space-y-4 bg-[#f6f8fa] overflow-auto">
-      <input
-        ref={inputRef}
-        type="file"
-        accept=".xlsx,.xls,.csv"
-        onChange={handleInputChange}
-        className="hidden"
-      />
-      <input
-        ref={folderInputRef}
-        type="file"
-        multiple
-        {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
-        onChange={handleFolderInputChange}
-        className="hidden"
-      />
-      <input
-        ref={folderFallbackRef}
-        type="file"
-        multiple
-        accept=".xlsx,.xls,.csv"
-        onChange={handleFolderInputChange}
-        className="hidden"
-      />
-
-      <div className="w-full flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <button
-            type="button"
-            disabled={isParsing}
-            onClick={() =>
-              isDirectoryPickerSupported
-                ? folderInputRef.current?.click()
-                : folderFallbackRef.current?.click()
-            }
-            title="Select Required Data Folder to auto-detect Main Cohort, All City Cohort, Metabase DND List, KAM Tagged Customer List, Manual Exclude List, and Only Telesales & KAM Order"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            <span>Required Data Folder</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={isParsing}
-            onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-            <span>Choose File</span>
-          </button>
-
-          {effectiveMainFile && !isParsing && (
-            <span
-              className="text-xs font-mono text-[#475569] truncate max-w-[280px]"
-              title={effectiveMainFile.name}
-            >
-              {effectiveMainFile.name}
-            </span>
-          )}
+    <main
+      className="max-w-4xl mx-auto px-4 py-8 flex flex-col items-center justify-center min-h-[80vh] animate-fadeIn"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <div className="w-full text-center mb-8">
+        <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-[#ecfdf5] border border-[#bbf7d0] text-[#15803d] mb-4 shadow-xs">
+          <FileSpreadsheet className="h-7 w-7" />
         </div>
+        <h1 className="text-xl sm:text-2xl font-bold text-[#0f172a] tracking-tight mb-2">
+          Call Details & Data Organizer
+        </h1>
+        <p className="text-xs sm:text-sm text-[#475569] max-w-xl mx-auto">
+          Import Call Details, Telesales Orders, and reference data folders to automatically combine, validate, and export organized reports.
+        </p>
+      </div>
 
-        <div className="flex items-center gap-2 ml-auto shrink-0">
-          <button
-            type="button"
-            disabled={!canUpload}
-            onClick={handleUploadClick}
-            title={
-              canUpload
-                ? 'Upload each section\'s pending items to its matching destination'
-                : 'Select a Required Data Folder or Call Details file before clicking Upload'
-            }
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-[#15803d] hover:bg-[#166534] text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>
-              {totalPendingCount > 0 ? `Upload (${totalPendingCount})` : 'Upload'}
-            </span>
-          </button>
+      <div
+        className={`w-full rounded-2xl border-2 border-dashed p-8 text-center transition-all duration-200 bg-white shadow-sm mb-6 ${
+          isDragging
+            ? 'border-[#15803d] bg-[#ecfdf5]/50 scale-[1.01]'
+            : 'border-[#cbd5e1] hover:border-[#15803d]/50'
+        }`}
+      >
+        <Upload className="h-10 w-10 text-[#15803d] mx-auto mb-3" />
+        <h3 className="text-sm font-semibold text-[#0f172a] mb-1">
+          Drag &amp; drop your Excel (.xlsx, .xls) or CSV files here
+        </h3>
+        <p className="text-xs text-[#64748b] mb-6">
+          Supports Call Details files, Telesales orders, or complete folder structures
+        </p>
 
-          {hasAnyPending && !isParsing && (
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <label className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#15803d] text-white text-xs font-semibold shadow-sm hover:bg-[#166534] transition-colors cursor-pointer">
+            <FileSpreadsheet className="h-4 w-4" />
+            <span>Select Files</span>
+            <input
+              type="file"
+              accept=".csv,.xlsx,.xls"
+              multiple
+              onChange={handleFileInputChange}
+              className="hidden"
+            />
+          </label>
+
+          <label className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-[#334155] border border-[#cbd5e1] text-xs font-semibold shadow-xs hover:bg-[#f8fafc] transition-colors cursor-pointer">
+            <FolderOpen className="h-4 w-4 text-[#15803d]" />
+            <span>Select Data Folder</span>
+            <input
+              type="file"
+              {...({ webkitdirectory: '', directory: '' } as any)}
+              onChange={handleFolderInput}
+              className="hidden"
+            />
+          </label>
+
+          {hasStaged && (
             <button
               type="button"
-              onClick={handleClearClick}
-              title="Clear selected file and pending folder selection"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onUploadStagedFiles}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#0369a1] text-white text-xs font-semibold shadow-sm hover:bg-[#0284c7] transition-colors cursor-pointer animate-pulse"
             >
-              <X className="h-3.5 w-3.5" />
+              <ArrowRight className="h-4 w-4" />
+              <span>Upload Staged Files</span>
+            </button>
+          )}
+
+          {hasStaged && onClearStagedFiles && (
+            <button
+              type="button"
+              onClick={onClearStagedFiles}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#fef2f2] text-[#dc2626] border border-[#fecaca] text-xs font-semibold hover:bg-[#fee2e2] transition-colors cursor-pointer"
+              title="Clear staged files"
+            >
+              <Trash2 className="h-4 w-4" />
               <span>Clear</span>
             </button>
           )}
@@ -274,54 +238,47 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
       </div>
 
       {isParsing && (
-        <div className="max-w-md rounded-xl border border-[#cbd5e1] bg-white px-4 py-3">
-          <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
-            <span className="font-semibold text-[#0f172a] truncate">
-              {progress?.phase || 'Reading…'}
-            </span>
-            <span className="font-mono tabular-nums text-[#15803d] whitespace-nowrap shrink-0">
-              {progress
-                ? `${progress.rowsLoaded.toLocaleString()} rows${
-                    progress.percent !== undefined
-                      ? ` · ${formatProgressPct(progress.percent)}`
-                      : ''
-                  }`
-                : 'Starting…'}
-            </span>
-          </div>
-          <div className="h-2 w-full rounded-full bg-[#e2e8f0] overflow-hidden">
-            <div
-              className="h-full bg-[#15803d] transition-all duration-150"
-              style={{
-                width:
-                  progress?.percent !== undefined
-                    ? `${Math.max(4, progress.percent)}%`
-                    : '35%',
-              }}
-            />
+        <div className="w-full mb-6 rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] p-4 flex items-center gap-3 text-xs text-[#14532d]">
+          <Loader2 className="h-4 w-4 animate-spin text-[#15803d] shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2 font-semibold">
+              <span className="truncate">{progress?.phase || 'Parsing file…'}</span>
+              {progress?.rowsLoaded ? (
+                <span className="font-mono tabular-nums shrink-0">
+                  {progress.rowsLoaded.toLocaleString()} rows
+                </span>
+              ) : null}
+            </div>
+            {progress?.percent !== undefined && (
+              <div className="mt-1.5 h-1.5 w-full rounded-full bg-[#dcfce7] overflow-hidden">
+                <div
+                  className="h-full bg-[#15803d] transition-all duration-150"
+                  style={{ width: `${Math.min(100, Math.max(4, progress.percent))}%` }}
+                />
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {activeError && (
+      {error && (
         <div
           role="alert"
-          className="max-w-xl flex items-start gap-2.5 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]"
+          className="w-full mb-6 rounded-xl border border-[#fecaca] bg-[#fef2f2] p-3.5 text-xs text-[#7f1d1d] flex items-start gap-2.5"
         >
-          <AlertCircle className="h-4 w-4 mt-0.5 shrink-0 text-[#dc2626]" />
-          <span>{activeError}</span>
+          <AlertTriangle className="h-4 w-4 text-[#dc2626] shrink-0 mt-0.5" />
+          <span className="leading-[1.45]">{error}</span>
         </div>
       )}
 
       {extraFolderStatus && (
         <div
-          role={extraFolderStatus.kind === 'error' ? 'alert' : 'status'}
-          className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+          className={`w-full mb-6 rounded-xl border p-3.5 text-xs flex items-start gap-2.5 ${
             extraFolderStatus.kind === 'success'
-              ? 'border-[#bbf7d0] bg-[#f0fdf4] text-[#14532d]'
-              : extraFolderStatus.kind === 'warning'
-                ? 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]'
-                : 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
+              ? 'bg-[#f0fdf4] border-[#bbf7d0] text-[#14532d]'
+              : extraFolderStatus.kind === 'error'
+                ? 'bg-[#fef2f2] border-[#fecaca] text-[#7f1d1d]'
+                : 'bg-[#fffbeb] border-[#fde68a] text-[#92400e]'
           }`}
         >
           {extraFolderStatus.kind === 'success' ? (
@@ -348,6 +305,8 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
           referenceErrors={referenceErrors}
           pendingReferenceFiles={pendingRequiredFiles}
           extraFolderPaths={extraFolderPaths}
+          rawReferenceFiles={rawReferenceFiles}
+          onPreviewFile={onPreviewFile}
           headerRight={
             onToggleAllCityColdFixed ? (
               <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
@@ -365,12 +324,12 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
       )}
 
       {pendingCallDetailsFiles.length > 0 && (
-        <section className="w-full rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+        <section className="w-full mt-6 rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
           <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
             <div className="flex items-center gap-2 min-w-0">
               <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
               <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
-                Call Details
+                Call Details (Pending Upload)
               </h3>
               <span className="text-xs font-numeric tabular-nums text-[#64748b] whitespace-nowrap">
                 · {pendingCallDetailsFiles.length} pending
@@ -382,23 +341,36 @@ export const DropzoneView: React.FC<DropzoneViewProps> = ({
               <div key={item.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
                   <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                  <span className="font-medium text-[#0f172a] truncate" title={item.relativePath}>
+                  <span className="font-medium text-[#0f172a] truncate max-w-[360px]" title={item.relativePath}>
                     {item.file.name}
                   </span>
                   <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-1.5 py-0.5 text-[10px] font-semibold text-[#92400e]">
                     Pending
                   </span>
                 </div>
-                {onRemoveStagedFile && (
-                  <button
-                    type="button"
-                    onClick={() => onRemoveStagedFile(item.id)}
-                    aria-label={`Remove ${item.file.name}`}
-                    className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer shrink-0"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {onPreviewFile && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors"
+                      title={`Preview ${item.file.name}`}
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>Preview</span>
+                    </button>
+                  )}
+                  {onRemoveStagedFile && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveStagedFile(item.id)}
+                      aria-label={`Remove ${item.file.name}`}
+                      className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
