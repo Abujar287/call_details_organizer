@@ -1383,12 +1383,12 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                     customerMappingStats?.recentRangeMinDate
                 );
                 const acqRetTitle = monthLabel
-                  ? `${monthLabel} — Customer Acquisition vs Retention Customer Performance Summary`
-                  : 'Customer Acquisition vs Retention Customer Performance Summary';
+                  ? `Acquisition vs Retention Customer Performance Summary ${monthLabel}`
+                  : 'Acquisition vs Retention Customer Performance Summary';
 
                 const formatCount = (rowCount: number, val: number) =>
                   rowCount > 0 ? val.toLocaleString() : '';
-                const formatNcaOoa = (rowCount: number, val: number) =>
+                const formatFlagCount = (rowCount: number, val: number) =>
                   rowCount > 0 && val > 0 ? val.toLocaleString() : '';
                 const formatAnsRatio = (rowCount: number, dial: number, answer: number) =>
                   rowCount > 0 && dial > 0 ? `${((answer / dial) * 100).toFixed(2)}%` : '';
@@ -1424,10 +1424,14 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                     (lt.internalAcquisition.tsOrder ?? 0) +
                     (lt.externalAcquisition.tsOrder ?? 0)
                   : null;
-                const grandNcaOoa =
-                  lt.regularCustomer.neverCallAgainOutOfArea +
-                  lt.internalAcquisition.neverCallAgainOutOfArea +
-                  lt.externalAcquisition.neverCallAgainOutOfArea;
+                const grandNca =
+                  lt.regularCustomer.neverCallAgain +
+                  lt.internalAcquisition.neverCallAgain +
+                  lt.externalAcquisition.neverCallAgain;
+                const grandOoa =
+                  lt.regularCustomer.outOfArea +
+                  lt.internalAcquisition.outOfArea +
+                  lt.externalAcquisition.outOfArea;
 
                 const handleCopyAcqRetSummary = async () => {
                   const rowToTsv = (
@@ -1437,7 +1441,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                     dial: number,
                     answer: number,
                     tsOrder: number | null,
-                    ncaOoa: number
+                    neverCallAgain: number,
+                    outOfArea: number
                   ) =>
                     [
                       category,
@@ -1447,7 +1452,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       formatAnsRatio(rowCount, dial, answer),
                       formatTsOrder(rowCount, tsOrder),
                       formatConvRatio(rowCount, answer, tsOrder),
-                      formatNcaOoa(rowCount, ncaOoa),
+                      formatFlagCount(rowCount, neverCallAgain),
+                      formatFlagCount(rowCount, outOfArea),
                     ].join('\t');
 
                   const lines: string[] = [
@@ -1460,7 +1466,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       'Answer Ratio',
                       'TS Order',
                       'Conversion Ratio',
-                      'Never Call Again / Out of Area',
+                      'Never Call Again',
+                      'Out of Area',
                     ].join('\t'),
                     ...lt.regularSubBuckets.map((b) =>
                       rowToTsv(
@@ -1470,17 +1477,9 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                         b.dial,
                         b.answer,
                         b.tsOrder,
-                        b.neverCallAgainOutOfArea
+                        b.neverCallAgain,
+                        b.outOfArea
                       )
-                    ),
-                    rowToTsv(
-                      'Retention Customer',
-                      'Subtotal',
-                      lt.regularCustomer.rowCount,
-                      lt.regularCustomer.dial,
-                      lt.regularCustomer.answer,
-                      lt.regularCustomer.tsOrder,
-                      lt.regularCustomer.neverCallAgainOutOfArea
                     ),
                     rowToTsv(
                       'Internal Acquisition Customer',
@@ -1489,7 +1488,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       lt.internalAcquisition.dial,
                       lt.internalAcquisition.answer,
                       lt.internalAcquisition.tsOrder,
-                      lt.internalAcquisition.neverCallAgainOutOfArea
+                      lt.internalAcquisition.neverCallAgain,
+                      lt.internalAcquisition.outOfArea
                     ),
                     ...extBuckets.map((b) =>
                       rowToTsv(
@@ -1499,22 +1499,10 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                         b.dial,
                         b.answer,
                         b.tsOrder,
-                        b.neverCallAgainOutOfArea
+                        b.neverCallAgain,
+                        b.outOfArea
                       )
                     ),
-                    ...(extBuckets.length > 0
-                      ? [
-                          rowToTsv(
-                            'External Acquisition Customer',
-                            'Subtotal',
-                            lt.externalAcquisition.rowCount,
-                            lt.externalAcquisition.dial,
-                            lt.externalAcquisition.answer,
-                            lt.externalAcquisition.tsOrder,
-                            lt.externalAcquisition.neverCallAgainOutOfArea
-                          ),
-                        ]
-                      : []),
                     rowToTsv(
                       'Grand Total',
                       'All Customers',
@@ -1522,7 +1510,8 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       grandDial,
                       grandAnswer,
                       grandTsOrder,
-                      grandNcaOoa
+                      grandNca,
+                      grandOoa
                     ),
                   ];
                   const tsv = lines.join('\n');
@@ -1551,13 +1540,14 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                   dial: number,
                   answer: number,
                   tsOrder: number | null,
-                  ncaOoa: number,
+                  neverCallAgain: number,
+                  outOfArea: number,
                   bold = false
                 ) => {
-                  const numCls = `border-b border-r border-[#e2e8f0] px-3 py-1.5 text-right font-numeric tabular-nums whitespace-nowrap ${
+                  const numCls = `w-px border-b border-r border-[#e2e8f0] px-2.5 py-1.5 text-right font-numeric tabular-nums whitespace-nowrap ${
                     bold ? 'font-bold text-[#0f172a]' : 'text-[#334155]'
                   }`;
-                  const lastCls = `border-b border-[#e2e8f0] px-3 py-1.5 text-right font-numeric tabular-nums whitespace-nowrap ${
+                  const lastCls = `w-px border-b border-[#e2e8f0] px-2.5 py-1.5 text-right font-numeric tabular-nums whitespace-nowrap ${
                     bold ? 'font-bold text-[#0f172a]' : 'text-[#334155]'
                   }`;
                   return (
@@ -1567,15 +1557,16 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       <td className={numCls}>{formatAnsRatio(rowCount, dial, answer)}</td>
                       <td className={numCls}>{formatTsOrder(rowCount, tsOrder)}</td>
                       <td className={numCls}>{formatConvRatio(rowCount, answer, tsOrder)}</td>
-                      <td className={lastCls}>{formatNcaOoa(rowCount, ncaOoa)}</td>
+                      <td className={numCls}>{formatFlagCount(rowCount, neverCallAgain)}</td>
+                      <td className={lastCls}>{formatFlagCount(rowCount, outOfArea)}</td>
                     </>
                   );
                 };
 
                 return (
                   <div className="w-full pt-2">
-                    <div className="w-full rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#cbd5e1] bg-[#f1f5f9]">
+                    <div className="w-fit max-w-full rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#cbd5e1] bg-[#f1f5f9]">
                         <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-bold text-[#0f172a]">
                           <span>{acqRetTitle}</span>
                           {customerMappingStats?.recentRangeMinDate &&
@@ -1607,32 +1598,35 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                       </div>
 
                       <div className="overflow-x-auto">
-                        <table className="w-full border-collapse text-xs">
+                        <table className="w-auto border-collapse text-xs">
                           <thead className="bg-[#e2e8f0] text-[#0f172a]">
                             <tr>
                               <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-left font-semibold whitespace-nowrap">
                                 Category
                               </th>
-                              <th className="border-b border-r border-[#cbd5e1] px-3 py-2 text-left font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-left font-semibold whitespace-nowrap">
                                 Segment
                               </th>
-                              <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
                                 Dial
                               </th>
-                              <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
                                 Answer
                               </th>
-                              <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
                                 Answer Ratio
                               </th>
-                              <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
                                 TS Order
                               </th>
-                              <th className="w-px border-b border-r border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
                                 Conversion Ratio
                               </th>
-                              <th className="w-px border-b border-[#cbd5e1] px-3 py-2 text-right font-semibold whitespace-nowrap">
-                                Never Call Again / Out of Area
+                              <th className="w-px border-b border-r border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
+                                Never Call Again
+                              </th>
+                              <th className="w-px border-b border-[#cbd5e1] px-2.5 py-2 text-right font-semibold whitespace-nowrap">
+                                Out of Area
                               </th>
                             </tr>
                           </thead>
@@ -1643,12 +1637,12 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                                 {idx === 0 && (
                                   <td
                                     rowSpan={lt.regularSubBuckets.length}
-                                    className="border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 align-middle font-bold text-[#0f172a] whitespace-nowrap"
+                                    className="w-px border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 align-middle font-bold text-[#0f172a] whitespace-nowrap"
                                   >
                                     Retention Customer
                                   </td>
                                 )}
-                                <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 text-[#334155] whitespace-nowrap">
+                                <td className="w-px border-b border-r border-[#e2e8f0] px-2.5 py-1.5 text-[#334155] whitespace-nowrap">
                                   {bucket.label}
                                 </td>
                                 {renderMetricCells(
@@ -1656,35 +1650,18 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                                   bucket.dial,
                                   bucket.answer,
                                   bucket.tsOrder,
-                                  bucket.neverCallAgainOutOfArea
+                                  bucket.neverCallAgain,
+                                  bucket.outOfArea
                                 )}
                               </tr>
                             ))}
 
-                            {/* Retention Customer Subtotal */}
-                            <tr className="bg-[#f1f5f9]/80">
-                              <td className="border-b border-r border-[#cbd5e1] px-3 py-1.5 font-semibold text-[#0f172a] whitespace-nowrap">
-                                Retention Customer
-                              </td>
-                              <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 font-semibold text-[#475569] whitespace-nowrap">
-                                Subtotal
-                              </td>
-                              {renderMetricCells(
-                                lt.regularCustomer.rowCount,
-                                lt.regularCustomer.dial,
-                                lt.regularCustomer.answer,
-                                lt.regularCustomer.tsOrder,
-                                lt.regularCustomer.neverCallAgainOutOfArea,
-                                true
-                              )}
-                            </tr>
-
                             {/* Internal Acquisition Customer (Created=0 only) */}
                             <tr className="bg-[#eff6ff]/40 hover:bg-[#eff6ff]/70">
-                              <td className="border-b border-r border-[#cbd5e1] px-3 py-1.5 font-bold text-[#0f172a] whitespace-nowrap">
+                              <td className="w-px border-b border-r border-[#cbd5e1] px-3 py-1.5 font-bold text-[#0f172a] whitespace-nowrap">
                                 Internal Acquisition Customer
                               </td>
-                              <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 font-medium text-[#334155] whitespace-nowrap">
+                              <td className="w-px border-b border-r border-[#e2e8f0] px-2.5 py-1.5 font-medium text-[#334155] whitespace-nowrap">
                                 Created=0
                               </td>
                               {renderMetricCells(
@@ -1692,90 +1669,76 @@ export const CombinedSummaryPanel: React.FC<CombinedSummaryPanelProps> = ({
                                 lt.internalAcquisition.dial,
                                 lt.internalAcquisition.answer,
                                 lt.internalAcquisition.tsOrder,
-                                lt.internalAcquisition.neverCallAgainOutOfArea,
-                                true
+                                lt.internalAcquisition.neverCallAgain,
+                                lt.internalAcquisition.outOfArea
                               )}
                             </tr>
 
                             {/* External Acquisition Customer — dynamically populated from remaining unique Lead_Status values */}
                             {extBuckets.length === 0 ? (
                               <tr className="hover:bg-[#f8fafc]">
-                                <td className="border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 font-bold text-[#0f172a] whitespace-nowrap">
+                                <td className="w-px border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 font-bold text-[#0f172a] whitespace-nowrap">
                                   External Acquisition Customer
                                 </td>
-                                <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 text-[#94a3b8] italic whitespace-nowrap">
+                                <td className="w-px border-b border-r border-[#e2e8f0] px-2.5 py-1.5 text-[#94a3b8] italic whitespace-nowrap">
                                   No external Lead_Status values
                                 </td>
-                                {renderMetricCells(0, 0, 0, null, 0)}
+                                {renderMetricCells(0, 0, 0, null, 0, 0)}
                               </tr>
                             ) : (
-                              <>
-                                {extBuckets.map((bucket, idx) => (
-                                  <tr key={bucket.key} className="hover:bg-[#f8fafc]">
-                                    {idx === 0 && (
-                                      <td
-                                        rowSpan={extBuckets.length}
-                                        className="border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 align-middle font-bold text-[#0f172a] whitespace-nowrap"
-                                      >
-                                        External Acquisition Customer
-                                      </td>
-                                    )}
-                                    <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 text-[#334155] whitespace-nowrap">
-                                      {bucket.label}
+                              extBuckets.map((bucket, idx) => (
+                                <tr key={bucket.key} className="hover:bg-[#f8fafc]">
+                                  {idx === 0 && (
+                                    <td
+                                      rowSpan={extBuckets.length}
+                                      className="w-px border-b border-r border-[#cbd5e1] bg-[#f8fafc] px-3 py-1.5 align-middle font-bold text-[#0f172a] whitespace-nowrap"
+                                    >
+                                      External Acquisition Customer
                                     </td>
-                                    {renderMetricCells(
-                                      bucket.rowCount,
-                                      bucket.dial,
-                                      bucket.answer,
-                                      bucket.tsOrder,
-                                      bucket.neverCallAgainOutOfArea
-                                    )}
-                                  </tr>
-                                ))}
-                                <tr className="bg-[#f1f5f9]/80">
-                                  <td className="border-b border-r border-[#cbd5e1] px-3 py-1.5 font-semibold text-[#0f172a] whitespace-nowrap">
-                                    External Acquisition Customer
-                                  </td>
-                                  <td className="border-b border-r border-[#e2e8f0] px-3 py-1.5 font-semibold text-[#475569] whitespace-nowrap">
-                                    Subtotal
+                                  )}
+                                  <td className="w-px border-b border-r border-[#e2e8f0] px-2.5 py-1.5 text-[#334155] whitespace-nowrap">
+                                    {bucket.label}
                                   </td>
                                   {renderMetricCells(
-                                    lt.externalAcquisition.rowCount,
-                                    lt.externalAcquisition.dial,
-                                    lt.externalAcquisition.answer,
-                                    lt.externalAcquisition.tsOrder,
-                                    lt.externalAcquisition.neverCallAgainOutOfArea,
-                                    true
+                                    bucket.rowCount,
+                                    bucket.dial,
+                                    bucket.answer,
+                                    bucket.tsOrder,
+                                    bucket.neverCallAgain,
+                                    bucket.outOfArea
                                   )}
                                 </tr>
-                              </>
+                              ))
                             )}
                           </tbody>
                           <tfoot className="bg-[#ecfdf5] text-[#064e3b]">
                             <tr>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-3 py-2 font-bold whitespace-nowrap">
                                 Grand Total
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 font-semibold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 font-semibold whitespace-nowrap">
                                 All Customers
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
                                 {formatCount(grandRowCount, grandDial)}
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
                                 {formatCount(grandRowCount, grandAnswer)}
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
                                 {formatAnsRatio(grandRowCount, grandDial, grandAnswer)}
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
                                 {formatTsOrder(grandRowCount, grandTsOrder)}
                               </td>
-                              <td className="border-t-2 border-r border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
                                 {formatConvRatio(grandRowCount, grandAnswer, grandTsOrder)}
                               </td>
-                              <td className="border-t-2 border-[#6ee7b7] px-3 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
-                                {formatNcaOoa(grandRowCount, grandNcaOoa)}
+                              <td className="w-px border-t-2 border-r border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                                {formatFlagCount(grandRowCount, grandNca)}
+                              </td>
+                              <td className="w-px border-t-2 border-[#6ee7b7] px-2.5 py-2 text-right font-numeric tabular-nums font-bold whitespace-nowrap">
+                                {formatFlagCount(grandRowCount, grandOoa)}
                               </td>
                             </tr>
                           </tfoot>

@@ -7485,7 +7485,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     answer: number;
     tsOrderSum: number;
     hasTsOrder: boolean;
-    neverCallAgainOutOfArea: number;
+    neverCallAgain: number;
+    outOfArea: number;
   }
   const makeLifetimeAcc = (): LifetimeAcc => ({
     rowCount: 0,
@@ -7493,7 +7494,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     answer: 0,
     tsOrderSum: 0,
     hasTsOrder: false,
-    neverCallAgainOutOfArea: 0,
+    neverCallAgain: 0,
+    outOfArea: 0,
   });
   const addToLifetimeAcc = (
     acc: LifetimeAcc,
@@ -7501,7 +7503,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     ans: number,
     tsVal: number,
     hasTs: boolean,
-    isNcaOrOoa: boolean
+    isNca: boolean,
+    isOoa: boolean
   ) => {
     acc.rowCount++;
     if (Number.isFinite(dial)) acc.dial += dial;
@@ -7510,7 +7513,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       acc.tsOrderSum += tsVal;
       acc.hasTsOrder = true;
     }
-    if (isNcaOrOoa) acc.neverCallAgainOutOfArea++;
+    if (isNca) acc.neverCallAgain++;
+    if (isOoa) acc.outOfArea++;
   };
   const regularSubAccs: LifetimeAcc[] = [
     makeLifetimeAcc(),
@@ -7835,19 +7839,28 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     // Lifetime / Total Summary single-pass aggregation
     const rowTsVal = tsArr[i];
     const rowHasTs = Number.isFinite(rowTsVal);
-    const rowIsNcaOrOoa = ncaVal > 0 || ooaVal > 0;
+    const rowIsNca = ncaVal > 0;
+    const rowIsOoa = ooaVal > 0;
     if (catSuffixCode === 0) {
-      addToLifetimeAcc(regularAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      addToLifetimeAcc(regularAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNca, rowIsOoa);
       const subIdx = getRegularSubBucketIdxCached(customerStatusDetails);
       if (subIdx >= 0) {
-        addToLifetimeAcc(regularSubAccs[subIdx], dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+        addToLifetimeAcc(
+          regularSubAccs[subIdx],
+          dialed,
+          ans,
+          rowTsVal,
+          rowHasTs,
+          rowIsNca,
+          rowIsOoa
+        );
       }
     } else if (catSuffixCode === 1) {
       // Internal Acquisition: ONLY records where created == 0
-      addToLifetimeAcc(internalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      addToLifetimeAcc(internalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNca, rowIsOoa);
     } else {
       // External Acquisition: dynamically bucket by normalized unique Lead_Status / status label
-      addToLifetimeAcc(externalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      addToLifetimeAcc(externalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNca, rowIsOoa);
       let extInfo = externalSubKeyCache.get(customerStatusDetails);
       if (!extInfo) {
         const displayLabel = customerStatusDetails.trim().replace(/\s+/g, ' ') || 'Unclassified';
@@ -7863,7 +7876,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         bucket = { label: extInfo.label, acc: makeLifetimeAcc() };
         externalSubAccMap.set(extInfo.key, bucket);
       }
-      addToLifetimeAcc(bucket.acc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      addToLifetimeAcc(bucket.acc, dialed, ans, rowTsVal, rowHasTs, rowIsNca, rowIsOoa);
     }
 
     // Breakdown counters (single pass)
@@ -8067,7 +8080,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         dial: acc.dial,
         answer: acc.answer,
         tsOrder: acc.hasTsOrder ? acc.tsOrderSum : null,
-        neverCallAgainOutOfArea: acc.neverCallAgainOutOfArea,
+        neverCallAgain: acc.neverCallAgain,
+        outOfArea: acc.outOfArea,
       });
       const regularSubBuckets = [
         toMetrics('0_served_cold', '0 Served cold', regularSubAccs[0]),
@@ -8101,8 +8115,8 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
         dial: regularAcc.dial + internalAcc.dial,
         answer: regularAcc.answer + internalAcc.answer,
         tsOrder: leadHasTs ? regularAcc.tsOrderSum + internalAcc.tsOrderSum : null,
-        neverCallAgainOutOfArea:
-          regularAcc.neverCallAgainOutOfArea + internalAcc.neverCallAgainOutOfArea,
+        neverCallAgain: regularAcc.neverCallAgain + internalAcc.neverCallAgain,
+        outOfArea: regularAcc.outOfArea + internalAcc.outOfArea,
       };
       return {
         regularSubBuckets,

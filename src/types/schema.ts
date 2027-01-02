@@ -490,7 +490,8 @@ export interface LifetimeSegmentMetrics {
   dial: number;
   answer: number;
   tsOrder: number | null;
-  neverCallAgainOutOfArea: number;
+  neverCallAgain: number;
+  outOfArea: number;
 }
 
 export interface LifetimeSummaryBreakdown {
