@@ -110,7 +110,7 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   },
   {
     key: 'customerStatusCsv',
-    title: 'Shift Price Customer Status New (CSV)',
+    title: 'Shift Wise Customer Status New (CSV)',
     fileName: 'customer_status_new.csv',
     columnsLabel: 'Full Customer Status output',
     requiresCustomerMapping: true,
@@ -118,8 +118,8 @@ const EXPORT_FILE_SPECS: readonly ExportFileRowSpec[] = [
   },
   {
     key: 'customerStatusExcel',
-    title: 'Shift Price Customer Status New (Excel)',
-    fileName: 'Shift Price Customer Status New.xlsx',
+    title: 'Shift Wise Customer Status New (Excel)',
+    fileName: 'Shift Wise Customer Status New.xlsx',
     columnsLabel: 'Full Customer Status output',
     requiresCustomerMapping: true,
     supportedFormat: 'xlsx',

@@ -19,6 +19,8 @@ import {
   getCustomerMappingSortField,
   isCustomerMappingNumericHeader,
   isRecentPeriodSortField,
+  type CustomerMappingColumnFilters,
+  type CustomerMappingColUniqueEntry,
   type CustomerMappingRow,
   type CustomerMappingSummaryStats,
   type ExportFormat,
@@ -34,6 +36,10 @@ import {
   CustomerMappingLifetimeTalkCells,
   CustomerMappingRequiredCells,
 } from './CustomerMappingRequiredCells';
+import {
+  CustomerMappingFilterHeader,
+  buildCustomerMappingPageFallbackValues,
+} from './CustomerMappingFilterHeader';
 import type {
   CustomerMappingExportProgressState,
   CustomerMappingProgressState,
@@ -67,6 +73,13 @@ export interface CustomerMappingPanelProps {
     startDate: string;
     endDate: string;
   }) => void;
+  customerMappingColUniqueValues?: Record<string, CustomerMappingColUniqueEntry>;
+  onRequestCustomerMappingColUniqueValues?: (opts: {
+    header: string;
+    search?: string;
+    leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
+  }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -75,6 +88,7 @@ export interface CustomerMappingPanelProps {
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
     leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
   }) => void;
   onExportCustomerMapping: (opts: {
     format: ExportFormat;
@@ -85,6 +99,7 @@ export interface CustomerMappingPanelProps {
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
     leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
     expectedTotalRows?: number;
   }) => void;
   emptyDescription?: string;
@@ -96,7 +111,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   applyRules = true,
   onChangeApplyRules,
   showApplyRules = false,
-  defaultFileName = 'Shift Price Customer Status New.csv',
+  defaultFileName = 'Shift Wise Customer Status New.csv',
   error = null,
   customerMappingStats,
   customerMappingRows,
@@ -113,6 +128,8 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   anchorMinDate,
   anchorMaxDate,
   onChangeDateRange,
+  customerMappingColUniqueValues,
+  onRequestCustomerMappingColUniqueValues,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   emptyDescription = 'Aggregate call records by MSISDN (Dialed, Ans, Talktime buckets, Time Period, Ratios, Category, DND, and Main Cohort / All City Cold mapping).',
@@ -120,6 +137,8 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
   const [cmSearch, setCmSearch] = useState('');
   const [cmDebouncedSearch, setCmDebouncedSearch] = useState('');
   const [cmLeadSourceFilter, setCmLeadSourceFilter] = useState<LeadSourceFilterKey>('all');
+  const [cmColumnFilters, setCmColumnFilters] = useState<CustomerMappingColumnFilters>({});
+  const [cmOpenFilterHeader, setCmOpenFilterHeader] = useState<string | null>(null);
   const [cmSortBy, setCmSortBy] = useState<CustomerMappingSortField>('dialed');
   const [cmSortDir, setCmSortDir] = useState<'asc' | 'desc'>('desc');
   const [cmPage, setCmPage] = useState(1);
@@ -138,14 +157,27 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     setCmPageJumpInput(String(cmPage));
   }, [cmPage]);
 
+  const cmColumnFiltersSig = useMemo(() => {
+    const entries = Object.entries(cmColumnFilters)
+      .filter(([, vals]) => vals.length > 0)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([h, vals]) => `${h}=[${[...vals].sort().join('|')}]`);
+    return entries.join(';');
+  }, [cmColumnFilters]);
+  const activeColFilterCount = useMemo(
+    () => Object.values(cmColumnFilters).filter((vals) => vals.length > 0).length,
+    [cmColumnFilters]
+  );
+
   const lastStatsRef = React.useRef<CustomerMappingSummaryStats | null>(null);
   const lastQueryKeyRef = React.useRef<string>('');
-  const cmQueryKey = `${cmPage}:${cmPageSize}:${cmDebouncedSearch}:${cmSortBy}:${cmSortDir}:${cmLeadSourceFilter}`;
+  const cmQueryKey = `${cmPage}:${cmPageSize}:${cmDebouncedSearch}:${cmSortBy}:${cmSortDir}:${cmLeadSourceFilter}:${cmColumnFiltersSig}`;
 
   useEffect(() => {
     if (lastStatsRef.current !== customerMappingStats) {
       lastStatsRef.current = customerMappingStats;
       lastQueryKeyRef.current = '';
+      setCmOpenFilterHeader(null);
     }
   }, [customerMappingStats]);
 
@@ -167,6 +199,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
       sortBy: cmSortBy,
       sortDir: cmSortDir,
       leadSourceFilter: cmLeadSourceFilter,
+      columnFilters: cmColumnFilters,
     });
   }, [
     customerMappingStats,
@@ -180,6 +213,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     cmSortBy,
     cmSortDir,
     cmLeadSourceFilter,
+    cmColumnFilters,
     onRequestCustomerMappingPage,
   ]);
 
@@ -196,7 +230,10 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
       setCmSortBy('dialed');
     }
   }, [recentRangeLabel, cmSortBy]);
-  const cmHasFilter = cmLeadSourceFilter !== 'all' || cmDebouncedSearch.trim() !== '';
+  const cmHasFilter =
+    cmLeadSourceFilter !== 'all' ||
+    cmDebouncedSearch.trim() !== '' ||
+    activeColFilterCount > 0;
   const cmEffectiveExportCount = cmHasFilter ? customerMappingTotalFiltered : cmTotalCustomers;
   const cmSheetCount = customerMappingStats
     ? Math.max(1, Math.ceil(cmTotalCustomers / CUSTOMER_MAPPING_SHEET_SIZE))
@@ -212,9 +249,33 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     if (cmLeadSourceFilter === 'mainCohort') parts.push('Regular_Lead');
     else if (cmLeadSourceFilter === 'allCityCold') parts.push('External_Lead');
     else if (cmLeadSourceFilter === 'notFound') parts.push('Internal_Lead');
-    if (cmDebouncedSearch.trim()) parts.push('filtered');
+    if (cmDebouncedSearch.trim() || activeColFilterCount > 0) parts.push('filtered');
     return parts.join('_');
-  }, [cmLeadSourceFilter, cmDebouncedSearch]);
+  }, [cmLeadSourceFilter, cmDebouncedSearch, activeColFilterCount]);
+
+  const handleChangeColFilterValues = (header: string, nextValues: string[]) => {
+    setCmColumnFilters((prev) => {
+      const next = { ...prev };
+      if (nextValues.length > 0) next[header] = nextValues;
+      else delete next[header];
+      return next;
+    });
+    setCmPage(1);
+  };
+
+  const handleClearAllCmFilters = () => {
+    setCmSearch('');
+    setCmDebouncedSearch('');
+    setCmLeadSourceFilter('all');
+    setCmColumnFilters({});
+    setCmOpenFilterHeader(null);
+    setCmPage(1);
+  };
+
+  const openFilterFallbackValues = useMemo(() => {
+    if (!cmOpenFilterHeader) return [];
+    return buildCustomerMappingPageFallbackValues(customerMappingRows, cmOpenFilterHeader);
+  }, [cmOpenFilterHeader, customerMappingRows]);
 
   const commitCmPageJump = () => {
     const parsed = Number.parseInt(cmPageJumpInput.trim(), 10);
@@ -241,7 +302,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
     setCmFormat(nextFmt);
     setCmFileName((prev) => {
       const base =
-        prev.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Price Customer Status New';
+        prev.replace(/\.(xlsx|xls|csv)$/i, '').trim() || 'Shift Wise Customer Status New';
       return `${base}.${nextFmt}`;
     });
   };
@@ -310,6 +371,19 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               );
             })}
           </div>
+
+          {cmHasFilter && (
+            <button
+              type="button"
+              onClick={handleClearAllCmFilters}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#fecaca] bg-[#fef2f2] hover:bg-[#fee2e2] px-2.5 py-1 text-xs font-semibold text-[#b91c1c] cursor-pointer whitespace-nowrap"
+            >
+              <X className="h-3 w-3" />
+              {activeColFilterCount > 0
+                ? `Clear Filters (${activeColFilterCount})`
+                : 'Reset Filters'}
+            </button>
+          )}
         </div>
 
         {/* Matching Row Count & Pagination Controls */}
@@ -480,6 +554,9 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                   const sortField = getCustomerMappingSortField(header, Boolean(recentRangeLabel));
                   const isStickyMsisdn = header === 'MSISDN';
                   const isNumeric = isCustomerMappingNumericHeader(header);
+                  const selectedVals = cmColumnFilters[header] ?? [];
+                  const hasColFilter = selectedVals.length > 0;
+                  const isPopoverOpen = cmOpenFilterHeader === header;
 
                   return (
                     <th
@@ -487,28 +564,38 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                       className={`border-r border-[#e2e8f0] px-3 py-2.5 font-semibold whitespace-nowrap ${
                         isStickyMsisdn
                           ? 'sticky left-14 z-30 min-w-[140px] bg-[#f8fafc]'
-                          : 'min-w-[105px]'
-                      } ${isNumeric ? 'text-right' : 'text-left'}`}
+                          : 'relative min-w-[115px]'
+                      } ${isNumeric ? 'text-right' : 'text-left'} ${
+                        hasColFilter ? 'bg-[#ecfdf5] text-[#15803d]' : ''
+                      }`}
                     >
-                      {sortField ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleCmSort(sortField)}
-                          className={`inline-flex items-center gap-1 cursor-pointer hover:text-[#0f172a] ${
-                            cmSortBy === sortField ? 'text-[#15803d]' : ''
-                          }`}
-                        >
-                          <span>{header}</span>
-                          {cmSortBy === sortField &&
-                            (cmSortDir === 'asc' ? (
-                              <ArrowUp className="h-3 w-3 shrink-0" />
-                            ) : (
-                              <ArrowDown className="h-3 w-3 shrink-0" />
-                            ))}
-                        </button>
-                      ) : (
-                        header
-                      )}
+                      <CustomerMappingFilterHeader
+                        header={header}
+                        sortField={sortField}
+                        sortBy={cmSortBy}
+                        sortDir={cmSortDir}
+                        onToggleSort={toggleCmSort}
+                        selectedValues={selectedVals}
+                        isPopoverOpen={isPopoverOpen}
+                        onTogglePopover={(h) => {
+                          if (cmOpenFilterHeader === h) {
+                            setCmOpenFilterHeader(null);
+                          } else {
+                            setCmOpenFilterHeader(h);
+                            onRequestCustomerMappingColUniqueValues?.({
+                              header: h,
+                              search: cmDebouncedSearch,
+                              leadSourceFilter: cmLeadSourceFilter,
+                              columnFilters: cmColumnFilters,
+                            });
+                          }
+                        }}
+                        onClosePopover={() => setCmOpenFilterHeader(null)}
+                        uniqueEntry={customerMappingColUniqueValues?.[header]}
+                        pageFallbackValues={isPopoverOpen ? openFilterFallbackValues : undefined}
+                        onChangeValues={handleChangeColFilterValues}
+                        alignRight={isNumeric}
+                      />
                     </th>
                   );
                 })}
@@ -834,7 +921,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
               onClick={() => {
                 const base =
                   cmFileName.replace(/\.(xlsx|xls|csv)$/i, '').trim() ||
-                  'Shift Price Customer Status New';
+                  'Shift Wise Customer Status New';
                 const targetName =
                   cmHasFilter && cmFilterFileSuffix
                     ? `${base}_${cmFilterFileSuffix}.${cmFormat}`
@@ -847,6 +934,7 @@ export const CustomerMappingPanel: React.FC<CustomerMappingPanelProps> = ({
                   sortBy: cmSortBy,
                   sortDir: cmSortDir,
                   leadSourceFilter: cmLeadSourceFilter,
+                  columnFilters: cmColumnFilters,
                   expectedTotalRows: cmEffectiveExportCount,
                 });
               }}

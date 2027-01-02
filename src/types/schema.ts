@@ -381,6 +381,15 @@ export function buildCustomerMappingHeaders(recentRangeLabel?: string | null): s
   return base;
 }
 
+export type CustomerMappingColumnFilters = Record<string, string[]>;
+
+export interface CustomerMappingColUniqueEntry {
+  values: Array<{ value: string; count: number }>;
+  totalUnique: number;
+  truncated: boolean;
+  isLoading: boolean;
+}
+
 export interface OrderedCustomerRefMeta {
   fileName: string;
   fileSize: number;

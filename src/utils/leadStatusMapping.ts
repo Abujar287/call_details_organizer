@@ -58,6 +58,56 @@ export function computeBaseAnswerRatioTier(
   return 'Poor Connected';
 }
 
+export type CustomerCategorySuffix =
+  | 'Regular Lead'
+  | 'Internal Acquisition Lead'
+  | 'External Acquisition Lead';
+
+export function isInternalCreateZeroStatus(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return true;
+  const key = normalizeLeadKey(trimmed);
+  const collapsed = key.replace(/[_–—-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return INTERNAL_CREATE_ZERO_RE.test(key) || INTERNAL_CREATE_ZERO_RE.test(collapsed);
+}
+
+/**
+ * Derives the strict Category suffix from the resolved Customer / Lead Status:
+ * - 'Regular Lead': records within the "0 Surv Gold" to "20+ Surv" range (and app variants)
+ * - 'Internal Acquisition Lead': ONLY when status/fallback is "created = 0" (or empty/legacy Create Zero)
+ * - 'External Acquisition Lead': all remaining records/statuses
+ */
+export function deriveCustomerCategorySuffix(
+  rawStatus: string | null | undefined,
+  opts?: {
+    lifetimeServed?: number | null;
+    isZeroServeCold?: boolean;
+  }
+): CustomerCategorySuffix {
+  if (opts?.isZeroServeCold) return 'Regular Lead';
+
+  const trimmed = (rawStatus ?? '').trim();
+  if (!trimmed) return 'Internal Acquisition Lead';
+
+  if (trimmed === 'Regular Lead' || isOldCustomerStatus(trimmed)) {
+    return 'Regular Lead';
+  }
+  const key = normalizeLeadKey(trimmed);
+  const collapsed = key.replace(/[_–—-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (
+    INTERNAL_CREATE_ZERO_RE.test(key) ||
+    INTERNAL_CREATE_ZERO_RE.test(collapsed) ||
+    trimmed === 'Internal Lead'
+  ) {
+    return 'Internal Acquisition Lead';
+  }
+  if (REGULAR_SERVED_COHORT_RE.test(collapsed)) {
+    return 'Regular Lead';
+  }
+
+  return 'External Acquisition Lead';
+}
+
 export function computeCustomerLevel(
   dialed: number | null | undefined,
   ans: number | null | undefined,
@@ -70,23 +120,11 @@ export function computeCustomerLevel(
   const baseTier = computeBaseAnswerRatioTier(dialed, ans);
   if (baseTier === 'No Answer') return 'No Answer';
 
-  const lifetimeServed = opts?.lifetimeServed;
-  const hasPositiveServed =
-    lifetimeServed !== null &&
-    lifetimeServed !== undefined &&
-    Number.isFinite(lifetimeServed) &&
-    lifetimeServed > 0;
-
-  if (hasPositiveServed || opts?.isZeroServeCold) {
-    return `${baseTier} Regular`;
-  }
-
-  const leadLabel = (opts?.leadSourceLabel ?? '').trim();
-  if (leadLabel) {
-    return `${baseTier} ${leadLabel}`;
-  }
-
-  return baseTier;
+  const suffix = deriveCustomerCategorySuffix(opts?.leadSourceLabel, {
+    lifetimeServed: opts?.lifetimeServed,
+    isZeroServeCold: opts?.isZeroServeCold,
+  });
+  return `${baseTier} ${suffix}`;
 }
 
 export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
@@ -359,7 +397,7 @@ const INTERNAL_CREATE_ZERO_RE = /^(?:create|created)\s*=?\s*(?:0|zero)$/i;
  * Classifies a raw Final Lead Mapping source label into:
  * - 'Regular Lead': Zero Serve, 1/One Serve, 2-5 / 2 to 5, 6-10 / 6 to 10, 11-20 / 11 to 20, 20+ / 20 Plus Serve
  * - 'External Lead': any label containing "AQN" (case-insensitive) or matching the 15 AQN source labels
- * - 'Internal Lead': empty / "Created=0" / "Create Zero"
+ * - 'Internal Lead': empty / "created = 0" / "Created=0" / "Create Zero"
  * Returns trimmed raw string for any other unrecognized non-empty value.
  */
 export function classifyFinalLeadMapping(raw: string | null | undefined): string {

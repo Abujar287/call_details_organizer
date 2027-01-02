@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import type {
   ColumnConfig,
+  CustomerMappingColumnFilters,
+  CustomerMappingColUniqueEntry,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
   DatasetMeta,
@@ -229,6 +231,13 @@ export interface OrganizerWorkspaceProps {
     startDate: string;
     endDate: string;
   }) => void;
+  customerMappingColUniqueValues?: Record<string, CustomerMappingColUniqueEntry>;
+  onRequestCustomerMappingColUniqueValues?: (opts: {
+    header: string;
+    search?: string;
+    leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
+  }) => void;
   onRequestCustomerMappingPage: (opts: {
     start: number;
     count: number;
@@ -237,6 +246,7 @@ export interface OrganizerWorkspaceProps {
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
     leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
   }) => void;
   onExportCustomerMapping: (opts: {
     format: ExportFormat;
@@ -247,6 +257,7 @@ export interface OrganizerWorkspaceProps {
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
     leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
     expectedTotalRows?: number;
   }) => void;
   error?: string | null;
@@ -351,6 +362,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   dateRangeStart,
   dateRangeEnd,
   onChangeDateRange,
+  customerMappingColUniqueValues,
+  onRequestCustomerMappingColUniqueValues,
   onRequestCustomerMappingPage,
   onExportCustomerMapping,
   error = null,
@@ -1014,6 +1027,8 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               anchorMinDate={customerMappingStats?.recentRangeMinDate}
               anchorMaxDate={customerMappingStats?.recentRangeMaxDate}
               onChangeDateRange={onChangeDateRange}
+              customerMappingColUniqueValues={customerMappingColUniqueValues}
+              onRequestCustomerMappingColUniqueValues={onRequestCustomerMappingColUniqueValues}
               onRequestCustomerMappingPage={onRequestCustomerMappingPage}
               onExportCustomerMapping={onExportCustomerMapping}
             />

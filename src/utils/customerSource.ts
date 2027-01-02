@@ -16,7 +16,7 @@ export const ALL_CITY_COLD_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Extra_File\\All City Cold.csv';
 export const MAIN_COHORT_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Main Cohort.xlsx';
-export const CUSTOMER_STATUS_FALLBACK = 'Created=0';
+export const CUSTOMER_STATUS_FALLBACK = 'created = 0';
 
 export interface CustomerSourceSpec {
   role: CustomerSourceRole;

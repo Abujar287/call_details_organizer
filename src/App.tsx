@@ -37,6 +37,8 @@ import {
   CombinedAutoFixOptions,
   CombinedErrorRow,
   CombinerFileItem,
+  CustomerMappingColumnFilters,
+  CustomerMappingColUniqueEntry,
   CustomerMappingRecentRangeConfig,
   CustomerMappingRow,
   CustomerMappingSummaryStats,
@@ -254,6 +256,7 @@ interface CustomerMappingPageQueryState {
   sortDir: 'asc' | 'desc';
   sheetIndex?: number;
   leadSourceFilter?: string;
+  columnFilters?: CustomerMappingColumnFilters;
 }
 
 function postCustomerMappingPageRequest(
@@ -272,6 +275,7 @@ function postCustomerMappingPageRequest(
     sortDir: qState.sortDir,
     sheetIndex: qState.sheetIndex ?? 0,
     leadSourceFilter: qState.leadSourceFilter ?? 'all',
+    columnFilters: qState.columnFilters,
   });
 }
 
@@ -495,6 +499,7 @@ export default function App() {
     sortDir: 'asc' | 'desc';
     sheetIndex?: number;
     leadSourceFilter?: string;
+    columnFilters?: CustomerMappingColumnFilters;
   }>({
     count: 50,
     search: '',
@@ -502,7 +507,11 @@ export default function App() {
     sortDir: 'asc',
     sheetIndex: 0,
     leadSourceFilter: 'all',
+    columnFilters: {},
   });
+  const [customerMappingColUniqueValues, setCustomerMappingColUniqueValues] = useState<
+    Record<string, CustomerMappingColUniqueEntry>
+  >({});
   const [customerMappingStats, setCustomerMappingStats] =
     useState<CustomerMappingSummaryStats | null>(null);
   const [customerMappingRows, setCustomerMappingRows] = useState<CustomerMappingRow[]>([]);
@@ -1594,6 +1603,7 @@ export default function App() {
               ? Math.max(0, performance.now() - customerMappingStartRef.current)
               : null;
           setCustomerMappingStats(msg.stats ?? null);
+          setCustomerMappingColUniqueValues({});
           setCustomerMappingStale(false);
           setIsBuildingCustomerMapping(false);
           setCustomerMappingProgress(null);
@@ -1619,6 +1629,21 @@ export default function App() {
             const resolve = combineAllMappingWaiterRef.current;
             combineAllMappingWaiterRef.current = null;
             resolve();
+          }
+          break;
+        }
+        case 'CUSTOMER_MAPPING_COL_UNIQUE_VALUES_READY': {
+          const header = String(msg.header ?? '');
+          if (header) {
+            setCustomerMappingColUniqueValues((prev) => ({
+              ...prev,
+              [header]: {
+                values: Array.isArray(msg.values) ? msg.values : [],
+                totalUnique: typeof msg.totalUnique === 'number' ? msg.totalUnique : 0,
+                truncated: Boolean(msg.truncated),
+                isLoading: false,
+              },
+            }));
           }
           break;
         }
@@ -4558,6 +4583,7 @@ export default function App() {
       sortDir: 'asc' | 'desc';
       sheetIndex?: number;
       leadSourceFilter?: string;
+      columnFilters?: CustomerMappingColumnFilters;
     }) => {
       customerMappingQueryRef.current = {
         count: opts.count,
@@ -4566,6 +4592,7 @@ export default function App() {
         sortDir: opts.sortDir,
         sheetIndex: opts.sheetIndex ?? 0,
         leadSourceFilter: opts.leadSourceFilter ?? 'all',
+        columnFilters: opts.columnFilters,
       };
       if (!workerRef.current || !customerMappingStats) return;
       const reqId = ++customerMappingPageReqIdRef.current;
@@ -4580,6 +4607,34 @@ export default function App() {
     [customerMappingStats]
   );
 
+  const handleRequestCustomerMappingColUniqueValues = useCallback(
+    (opts: {
+      header: string;
+      search?: string;
+      leadSourceFilter?: string;
+      columnFilters?: CustomerMappingColumnFilters;
+    }) => {
+      if (!workerRef.current || !customerMappingStats || !opts.header) return;
+      setCustomerMappingColUniqueValues((prev) => ({
+        ...prev,
+        [opts.header]: {
+          values: prev[opts.header]?.values ?? [],
+          totalUnique: prev[opts.header]?.totalUnique ?? 0,
+          truncated: prev[opts.header]?.truncated ?? false,
+          isLoading: true,
+        },
+      }));
+      workerRef.current.postMessage({
+        type: 'GET_CUSTOMER_MAPPING_COL_UNIQUE_VALUES',
+        header: opts.header,
+        search: opts.search ?? '',
+        leadSourceFilter: opts.leadSourceFilter ?? 'all',
+        columnFilters: opts.columnFilters,
+      });
+    },
+    [customerMappingStats]
+  );
+
   const handleExportCustomerMapping = useCallback(
     async (opts: {
       format: ExportFormat;
@@ -4590,6 +4645,7 @@ export default function App() {
       sortBy?: CustomerMappingSortField;
       sortDir?: 'asc' | 'desc';
       leadSourceFilter?: string;
+      columnFilters?: CustomerMappingColumnFilters;
       expectedTotalRows?: number;
     }) => {
       if (!workerRef.current || !customerMappingStats) return;
@@ -4605,9 +4661,14 @@ export default function App() {
 
       setIsExportingCustomerMapping(true);
       setCombineError(null);
+      const hasColFilters = Boolean(
+        opts.columnFilters &&
+          Object.values(opts.columnFilters).some((vals) => Array.isArray(vals) && vals.length > 0)
+      );
       const hasFilter =
         (opts.leadSourceFilter && opts.leadSourceFilter !== 'all') ||
-        Boolean(opts.search && opts.search.trim());
+        Boolean(opts.search && opts.search.trim()) ||
+        hasColFilters;
       setCustomerMappingExportProgress({
         phase:
           opts.format === 'csv'
@@ -4635,6 +4696,7 @@ export default function App() {
         sortBy: opts.sortBy,
         sortDir: opts.sortDir,
         leadSourceFilter: opts.leadSourceFilter,
+        columnFilters: opts.columnFilters,
         expectedTotalRows: opts.expectedTotalRows,
       });
     },
@@ -5236,6 +5298,8 @@ export default function App() {
             onChangeDateRange={(next) =>
               handleChangeCustomerMappingDateRange(next, 'combiner')
             }
+            customerMappingColUniqueValues={customerMappingColUniqueValues}
+            onRequestCustomerMappingColUniqueValues={handleRequestCustomerMappingColUniqueValues}
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
             activeAllExportKey={activeAllExportKey}
@@ -5453,6 +5517,8 @@ export default function App() {
             onChangeDateRange={(next) =>
               handleChangeCustomerMappingDateRange(next, 'organizer')
             }
+            customerMappingColUniqueValues={customerMappingColUniqueValues}
+            onRequestCustomerMappingColUniqueValues={handleRequestCustomerMappingColUniqueValues}
             onRequestCustomerMappingPage={handleRequestCustomerMappingPage}
             onExportCustomerMapping={handleExportCustomerMapping}
             error={combineError}

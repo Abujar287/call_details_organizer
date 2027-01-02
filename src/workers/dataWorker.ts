@@ -39,8 +39,10 @@ import {
   computeBaseAnswerRatioTier,
   computeCustomerLevel,
   computeFinalCustomerStatusCategory,
+  deriveCustomerCategorySuffix,
   getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
+  isInternalCreateZeroStatus,
   isZeroServeColdCohort,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
@@ -6700,7 +6702,7 @@ function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
   const norm = normalizeJoinMsisdn(rawMsisdn);
   const keys = { num: norm.numKey, str: norm.strKey, tail: norm.tail10NumKey };
   if (keys.num === null && keys.str === null) {
-    return { inRef: false, status: 'Created=0' };
+    return { inRef: false, status: 'created = 0' };
   }
 
   // Priority 1: All City Cold (Lead Source). If MSISDN exists in All City Cold, strictly drop Main Cohort.
@@ -6718,7 +6720,7 @@ function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
     const cleanCold = coldLeadSource.trim();
     return {
       inRef: true,
-      status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'Created=0',
+      status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0',
     };
   }
 
@@ -6743,10 +6745,10 @@ function resolvePriorityLeadStatusForMsisdn(rawMsisdn: string): {
     if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
       return { inRef: true, status: cleanMcLead };
     }
-    return { inRef: true, status: 'Created=0' };
+    return { inRef: true, status: 'created = 0' };
   }
 
-  return { inRef: false, status: 'Created=0' };
+  return { inRef: false, status: 'created = 0' };
 }
 
 function applyCustomerMappingToRowArrays(
@@ -6929,7 +6931,7 @@ function resolveJoinedFieldsForRow(
   const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
   let orderCountNum: number | null = null;
   let tsOrderNum: number | null = null;
-  let customerStatusDetails = 'Created=0';
+  let customerStatusDetails = 'created = 0';
   let mcStatusDetails = '';
   let mcLeadSource = '';
   let coldLeadSource = '';
@@ -7006,11 +7008,11 @@ function resolveJoinedFieldsForRow(
     // Strict deduplication priority:
     // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
     // 2nd: Main Cohort status/details fallback
-    // Otherwise 'Created=0'
+    // Otherwise 'created = 0'
     if (inAllCityCold) {
       const cleanCold = coldLeadSource.trim();
       customerStatusDetails =
-        cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'Created=0';
+        cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'created = 0';
     } else {
       const cleanMcStatus = mcStatusDetails.trim();
       const cleanMcLead = mcLeadSource.trim();
@@ -7019,7 +7021,7 @@ function resolveJoinedFieldsForRow(
       } else if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
         customerStatusDetails = cleanMcLead;
       } else {
-        customerStatusDetails = 'Created=0';
+        customerStatusDetails = 'created = 0';
       }
     }
 
@@ -7040,10 +7042,7 @@ function resolveJoinedFieldsForRow(
   const tsOrderStr = tsOrderNum !== null ? String(tsOrderNum) : '';
 
   const category = computeCustomerLevel(dialed, ans, {
-    leadSourceLabel:
-      customerStatusDetails !== 'Create Zero' && customerStatusDetails !== 'Created=0'
-        ? customerStatusDetails
-        : '',
+    leadSourceLabel: customerStatusDetails,
   });
 
   const computedDnd = computeDndStatus(store, idx);
@@ -7056,10 +7055,7 @@ function resolveJoinedFieldsForRow(
   const finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' =
     ORIGIN_LABELS[originCode] ?? 'notFound';
 
-  const leadStatusRaw =
-    customerStatusDetails === 'Create Zero' || customerStatusDetails === 'Created=0'
-      ? ''
-      : rawFinalLead;
+  const leadStatusRaw = isInternalCreateZeroStatus(customerStatusDetails) ? '' : rawFinalLead;
   const leadRes = resolveLeadStatusCached(leadStatusRaw);
 
   return {
@@ -7337,41 +7333,51 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     return id;
   };
 
-  // Pre-interned Category tier tables eliminate per-customer options objects & string concatenation
-  const baseTierLabels = [
-    'No Answer',
-    'Ultra Active',
-    'High Connected',
-    'Steady Connected',
-    'Low Connected',
-    'Poor Connected',
-  ] as const;
-  const baseTierIds = [
-    internCached(catIdCache, 'No Answer'),
-    internCached(catIdCache, 'Ultra Active'),
-    internCached(catIdCache, 'High Connected'),
-    internCached(catIdCache, 'Steady Connected'),
-    internCached(catIdCache, 'Low Connected'),
-    internCached(catIdCache, 'Poor Connected'),
+  // Pre-interned Category tier tables eliminate per-customer options objects & string concatenation.
+  // Strictly derived into: Regular Lead | Internal Acquisition Lead | External Acquisition Lead
+  const noAnswerCatId = internCached(catIdCache, 'No Answer');
+  const regularLeadTierIds = [
+    noAnswerCatId,
+    internCached(catIdCache, 'Ultra Active Regular Lead'),
+    internCached(catIdCache, 'High Connected Regular Lead'),
+    internCached(catIdCache, 'Steady Connected Regular Lead'),
+    internCached(catIdCache, 'Low Connected Regular Lead'),
+    internCached(catIdCache, 'Poor Connected Regular Lead'),
   ];
-  const regularTierIds = [
-    baseTierIds[0],
-    internCached(catIdCache, 'Ultra Active Regular'),
-    internCached(catIdCache, 'High Connected Regular'),
-    internCached(catIdCache, 'Steady Connected Regular'),
-    internCached(catIdCache, 'Low Connected Regular'),
-    internCached(catIdCache, 'Poor Connected Regular'),
+  const internalAcqTierIds = [
+    noAnswerCatId,
+    internCached(catIdCache, 'Ultra Active Internal Acquisition Lead'),
+    internCached(catIdCache, 'High Connected Internal Acquisition Lead'),
+    internCached(catIdCache, 'Steady Connected Internal Acquisition Lead'),
+    internCached(catIdCache, 'Low Connected Internal Acquisition Lead'),
+    internCached(catIdCache, 'Poor Connected Internal Acquisition Lead'),
+  ];
+  const externalAcqTierIds = [
+    noAnswerCatId,
+    internCached(catIdCache, 'Ultra Active External Acquisition Lead'),
+    internCached(catIdCache, 'High Connected External Acquisition Lead'),
+    internCached(catIdCache, 'Steady Connected External Acquisition Lead'),
+    internCached(catIdCache, 'Low Connected External Acquisition Lead'),
+    internCached(catIdCache, 'Poor Connected External Acquisition Lead'),
   ];
   const noDialCatId = internCached(catIdCache, 'No Dial');
-  const leadTierIdsCache = new Map<string, number[]>();
+  const catSuffixCodeCache = new Map<string, 0 | 1 | 2>();
+  const getCategorySuffixCodeCached = (status: string): 0 | 1 | 2 => {
+    const cached = catSuffixCodeCache.get(status);
+    if (cached !== undefined) return cached;
+    const suffix = deriveCustomerCategorySuffix(status);
+    const code: 0 | 1 | 2 =
+      suffix === 'Regular Lead' ? 0 : suffix === 'Internal Acquisition Lead' ? 1 : 2;
+    catSuffixCodeCache.set(status, code);
+    return code;
+  };
   const getCategoryIdFast = (
     dialed: number,
     ans: number,
-    isRegular: boolean,
-    rawLeadLabel: string
+    suffixCode: 0 | 1 | 2
   ): number => {
     if (dialed <= 0 || !Number.isFinite(dialed) || !Number.isFinite(ans)) {
-      return baseTierIds[0];
+      return noAnswerCatId;
     }
     const safeAns = ans > 0 ? ans : 0;
     const scaled = safeAns * 100;
@@ -7382,20 +7388,9 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     else if (scaled >= 20 * dialed) tierIdx = 4;
     else tierIdx = 5;
 
-    if (isRegular) return regularTierIds[tierIdx];
-    const leadLabel = rawLeadLabel.trim();
-    if (!leadLabel) return baseTierIds[tierIdx];
-    let arr = leadTierIdsCache.get(leadLabel);
-    if (!arr) {
-      arr = [baseTierIds[0], 0, 0, 0, 0, 0];
-      leadTierIdsCache.set(leadLabel, arr);
-    }
-    let id = arr[tierIdx];
-    if (id === 0) {
-      id = internCached(catIdCache, `${baseTierLabels[tierIdx]} ${leadLabel}`);
-      arr[tierIdx] = id;
-    }
-    return id;
+    if (suffixCode === 0) return regularLeadTierIds[tierIdx];
+    if (suffixCode === 1) return internalAcqTierIds[tierIdx];
+    return externalAcqTierIds[tierIdx];
   };
   const categoryIdMap = new Map<number, number>();
   const rCategoryIdMap = new Map<number, number>();
@@ -7404,7 +7399,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     let orderCountNum: number | null = null;
     let tsOrderNum: number | null = null;
     let lifetimeServedNum: number | null = null;
-    let customerStatusDetails = 'Created=0';
+    let customerStatusDetails = 'created = 0';
     let mcStatusDetails = '';
     let mcLeadSource = '';
     let coldLeadSource = '';
@@ -7502,10 +7497,10 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       // Strict deduplication priority:
       // 1st: All City Cold Lead Source (if MSISDN exists in All City Cold, drop Main Cohort even if value is blank)
       // 2nd: Main Cohort (Status Details or Lead Source) fallback
-      // Otherwise 'Created=0'
+      // Otherwise 'created = 0'
       if (inAllCityCold) {
         const cleanCold = coldLeadSource ? getCleanNonNull(coldLeadSource) : '';
-        customerStatusDetails = cleanCold || 'Created=0';
+        customerStatusDetails = cleanCold || 'created = 0';
       } else {
         const cleanMcStatus = mcStatusDetails ? getCleanNonNull(mcStatusDetails) : '';
         if (cleanMcStatus) {
@@ -7625,28 +7620,12 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       leadSourceCounts.notFound++;
     }
 
-    // Dynamic Category (formerly Customer Level):
-    // Regular if Lifetime Served > 0 OR "Zero Serve Cold" cohort (or positive served status when Lifetime Served col absent).
-    // Otherwise append specific preserved lead source / cohort label (e.g. "CTG Lead Ahad Bhai") right after base tier.
-    const isZeroServeCold =
-      isZeroServeCached(mcStatusDetails) ||
-      isZeroServeCached(mcLeadSource) ||
-      isZeroServeCached(coldLeadSource) ||
-      (!mcHasLifetimeServed && isPosServedCached(mcStatusDetails));
-    const rawLeadSourceLabel =
-      coldLeadSource ||
-      mcLeadSource ||
-      (mcStatusDetails && !isZeroServeCold ? mcStatusDetails : '') ||
-      (customerStatusDetails &&
-      customerStatusDetails !== 'Create Zero' &&
-      customerStatusDetails !== 'Created=0' &&
-      !isZeroServeCold
-        ? customerStatusDetails
-        : '');
-    const isRegularCustomer =
-      isZeroServeCold ||
-      (lifetimeServedNum !== null && Number.isFinite(lifetimeServedNum) && lifetimeServedNum > 0);
-    const categoryId = getCategoryIdFast(dialed, ans, isRegularCustomer, rawLeadSourceLabel);
+    // Strict Category derivation from resolved Customer_Status_Details:
+    // - Regular Lead: "0 Surv Gold" to "20+ Surv" range (incl. zero-serve cold variants)
+    // - Internal Acquisition Lead: ONLY when status/fallback is "created = 0" (or empty/legacy Create Zero)
+    // - External Acquisition Lead: all remaining statuses
+    const catSuffixCode = getCategorySuffixCodeCached(customerStatusDetails);
+    const categoryId = getCategoryIdFast(dialed, ans, catSuffixCode);
     catIdArr[i] = categoryId;
 
     // Breakdown counters (single pass)
@@ -7669,12 +7648,7 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       const rDials = store.recentDial[i] ?? 0;
       const rAns = store.recentAns[i] ?? 0;
       if (rDials > 0) {
-        const recentCategoryId = getCategoryIdFast(
-          rDials,
-          rAns,
-          isRegularCustomer,
-          rawLeadSourceLabel
-        );
+        const recentCategoryId = getCategoryIdFast(rDials, rAns, catSuffixCode);
         recentCatIdArr[i] = recentCategoryId;
         rAnsRatioBuckets[getAnswerRatioBucketIndex(rDials, rAns)]++;
 
@@ -7724,9 +7698,11 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   }
 
   const getCategorySubPriority = (label: string): number => {
+    if (label.endsWith('Regular Lead')) return 0;
+    if (label.endsWith('External Acquisition Lead')) return 1;
+    if (label.endsWith('Internal Acquisition Lead')) return 2;
     const prio = getCustomerStatusSortPriority(label, activeCustomLeadStatusMap);
-    if (prio < 40) return prio;
-    if (/\bregular\b/i.test(label)) return 8;
+    if (prio < 40) return prio + 3;
     return 40;
   };
 
@@ -8186,7 +8162,12 @@ function materializeCustomerRow(store: CustomerMappingStore, idx: number): Custo
         ? Number(((store.recentAns[idx] ?? 0) / store.recentDial[idx]).toFixed(6))
         : 0,
     recentTimePeriod: computeRecentTimePeriod(store, idx),
-    recentCategory: getCachedRecentCategory(store, idx, joined.lifetimeServed, joined.finalLeadMapping),
+    recentCategory: getCachedRecentCategory(
+      store,
+      idx,
+      joined.lifetimeServed,
+      joined.customerStatusDetails
+    ),
     recentFinalCallStatus: computeRecentFinalCallStatus(store, idx),
     recentTotalTalkTime: Number((store.recentTotalTalkSec[idx] ?? 0).toFixed(2)),
     recentAvgTalkTime:
@@ -10654,15 +10635,168 @@ async function buildCustomerMapping(
   }).catch(() => {});
 }
 
+interface CompiledCustomerColFilter {
+  header: string;
+  valuesLower: Set<string>;
+  includeBlank: boolean;
+}
+
 interface CustomerMappingFilterSpec {
   active: boolean;
   lsFilterCode: number;
   q: string;
+  columnFilters: CompiledCustomerColFilter[];
+}
+
+function getCustomerMappingColumnDisplayValue(
+  store: CustomerMappingStore,
+  idx: number,
+  header: string
+): string {
+  const strTable = store.joinedStrTable;
+  switch (header) {
+    case 'MSISDN':
+      return getStoreMsisdnStr(store, idx);
+    case 'Dialed':
+      return String(store.dialed[idx]);
+    case 'Ans':
+      return String(store.ans[idx]);
+    case '30S Count':
+      return String(store.s30[idx]);
+    case '30+ S Count':
+      return String(store.s30Plus[idx]);
+    case '45+ S Count':
+      return String(store.s45Plus[idx]);
+    case '80+ S Count':
+      return String(store.s80Plus[idx]);
+    case 'Midnight (0AM-4AM)':
+      return String(store.midnight[idx]);
+    case 'Early Morning (5AM-8AM)':
+      return String(store.earlyMorning[idx]);
+    case 'Morning (9AM-11AM)':
+      return String(store.morning[idx]);
+    case 'Noon (12PM-2PM)':
+      return String(store.noon[idx]);
+    case 'Afternoon (3PM-5PM)':
+      return String(store.afternoon[idx]);
+    case 'Evening (6PM-8PM)':
+      return String(store.evening[idx]);
+    case 'Night (9PM-11PM)':
+      return String(store.night[idx]);
+    case 'Time_Period':
+      return computeTimePeriodSummary(store, idx);
+    case 'Ans_Ratio': {
+      const dialed = store.dialed[idx];
+      const ans = store.ans[idx];
+      if (dialed > 0 && ans > 0) {
+        return `${((ans / dialed) * 100).toFixed(2)}%`;
+      }
+      return '';
+    }
+    case 'Total Talk Time (Lifetime)':
+      return store.dialed[idx] > 0 ? formatTalkTimeSeconds(store.totalTalkSec[idx] ?? 0) : '';
+    case 'Average Talk Time (Lifetime)': {
+      const ans = store.ans[idx];
+      return ans > 0 ? formatTalkTimeSeconds((store.totalTalkSec[idx] ?? 0) / ans) : '';
+    }
+    case 'Found Month Count':
+      return String(store.foundMonthCountArr[idx]);
+    case 'Category':
+      return strTable[store.categoryIdArr[idx]] ?? 'No Answer';
+    case 'Last Talking Date': {
+      const talkMs = store.lastTalkingDateMsArr[idx];
+      return Number.isFinite(talkMs) && talkMs > 0 ? (store.lastTalkingDateArr[idx] ?? '') : '';
+    }
+    case 'Final Call Status':
+      return computeFinalCallStatus(store, idx);
+    case 'Order_Count': {
+      const v = store.orderCountArr[idx];
+      return Number.isNaN(v) ? '' : String(v);
+    }
+    case 'TS_Order': {
+      const v = store.tsOrderArr[idx];
+      return Number.isNaN(v) ? '' : String(v);
+    }
+    case 'Lead Conversion Ratio': {
+      const lcr = computeLeadConversionRatio(store.ans[idx], store.tsOrderArr[idx]);
+      return lcr !== null ? `${(lcr * 100).toFixed(2)}%` : '';
+    }
+    case 'Customer_Status_Details':
+      return strTable[store.statusDetailsIdArr[idx]] ?? '';
+    case 'not_required_now': {
+      const v = store.notRequiredNow[idx];
+      return v > 0 ? String(v) : '';
+    }
+    case 'Disconnected_Call': {
+      const v = store.disconnectedCall[idx];
+      return v > 0 ? String(v) : '';
+    }
+    case 'not_required_now_ratio': {
+      const ans = store.ans[idx];
+      const v = store.notRequiredNow[idx];
+      return ans > 0 && v > 0 ? `${((v / ans) * 100).toFixed(2)}%` : '';
+    }
+    case 'Disconnected_Call_ratio': {
+      const ans = store.ans[idx];
+      const v = store.disconnectedCall[idx];
+      return ans > 0 && v > 0 ? `${((v / ans) * 100).toFixed(2)}%` : '';
+    }
+    case 'Final_DND_Status':
+      return strTable[store.dndIdArr[idx]] ?? 'Non DND';
+    case 'Final_Lead_Mapping':
+      return strTable[store.leadMappingIdArr[idx]] ?? 'Internal Lead';
+    case 'Dial Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      return rDial > 0 ? String(rDial) : '';
+    }
+    case 'Answer Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      return rDial > 0 ? String(store.recentAns[idx] ?? 0) : '';
+    }
+    case 'Answer Ratio Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      const rAns = store.recentAns[idx] ?? 0;
+      return rDial > 0 && rAns > 0 ? `${((rAns / rDial) * 100).toFixed(2)}%` : '';
+    }
+    case 'Time Period Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      return rDial === 0 ? 'No Dial' : computeRecentTimePeriod(store, idx);
+    }
+    case 'Category Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      if (rDial === 0) return 'No Dial';
+      return getCachedRecentCategory(
+        store,
+        idx,
+        Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
+        strTable[store.statusDetailsIdArr[idx]] ?? ''
+      );
+    }
+    case 'Final Call Status Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      return rDial === 0 ? '' : computeRecentFinalCallStatus(store, idx);
+    }
+    case 'Total Talk Time Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      return rDial === 0 ? '' : formatTalkTimeSeconds(store.recentTotalTalkSec[idx] ?? 0);
+    }
+    case 'Average Talk Time Required': {
+      const rDial = store.recentDial[idx] ?? 0;
+      const rAns = store.recentAns[idx] ?? 0;
+      return rDial === 0 || rAns <= 0
+        ? ''
+        : formatTalkTimeSeconds((store.recentTotalTalkSec[idx] ?? 0) / rAns);
+    }
+    default:
+      return '';
+  }
 }
 
 function prepareCustomerMappingFilter(
   leadSourceFilter?: string,
-  search?: string
+  search?: string,
+  rawColumnFilters?: Record<string, string[]>,
+  excludeHeader?: string
 ): CustomerMappingFilterSpec {
   const q = (search ?? '').trim().toLowerCase();
   const lsFilter = leadSourceFilter && leadSourceFilter !== 'all' ? leadSourceFilter : '';
@@ -10674,10 +10808,31 @@ function prepareCustomerMappingFilter(
         : lsFilter === 'notFound'
           ? 2
           : -1;
+  const columnFilters: CompiledCustomerColFilter[] = [];
+  if (rawColumnFilters) {
+    for (const [header, vals] of Object.entries(rawColumnFilters)) {
+      if (excludeHeader && header === excludeHeader) continue;
+      if (!Array.isArray(vals) || vals.length === 0) continue;
+      const valuesLower = new Set<string>();
+      let includeBlank = false;
+      for (let i = 0; i < vals.length; i++) {
+        const raw = (vals[i] ?? '').trim();
+        if (!raw || raw === '(Blank)') {
+          includeBlank = true;
+        } else {
+          valuesLower.add(raw.toLowerCase());
+        }
+      }
+      if (includeBlank || valuesLower.size > 0) {
+        columnFilters.push({ header, valuesLower, includeBlank });
+      }
+    }
+  }
   return {
-    active: Boolean(q) || lsFilterCode !== -1,
+    active: Boolean(q) || lsFilterCode !== -1 || columnFilters.length > 0,
     lsFilterCode,
     q,
+    columnFilters,
   };
 }
 
@@ -10688,6 +10843,17 @@ function matchesCustomerMappingFilter(
 ): boolean {
   if (filter.lsFilterCode !== -1 && store.leadOriginArr[idx] !== filter.lsFilterCode) {
     return false;
+  }
+  if (filter.columnFilters.length > 0) {
+    for (let i = 0; i < filter.columnFilters.length; i++) {
+      const cf = filter.columnFilters[i];
+      const cellVal = getCustomerMappingColumnDisplayValue(store, idx, cf.header).trim();
+      if (!cellVal) {
+        if (!cf.includeBlank) return false;
+      } else if (!cf.valuesLower.has(cellVal.toLowerCase())) {
+        return false;
+      }
+    }
   }
   if (filter.q) {
     const q = filter.q;
@@ -10709,6 +10875,66 @@ function matchesCustomerMappingFilter(
   return true;
 }
 
+function getCustomerMappingColUniqueValues(params: {
+  header: string;
+  search?: string;
+  leadSourceFilter?: string;
+  columnFilters?: Record<string, string[]>;
+}) {
+  const { header, search, leadSourceFilter, columnFilters } = params;
+  const store = customerMappingCache;
+  if (!store) {
+    self.postMessage({
+      type: 'CUSTOMER_MAPPING_COL_UNIQUE_VALUES_READY',
+      header,
+      values: [],
+      totalUnique: 0,
+      truncated: false,
+    });
+    return;
+  }
+  if (!store.joinedValid) {
+    syncOrderedStatsOnStore(store);
+  }
+  const filter = prepareCustomerMappingFilter(leadSourceFilter, search, columnFilters, header);
+  const counts = new Map<string, number>();
+  const MAX_TRACKED = 1500;
+  let truncated = false;
+  const n = store.count;
+  const sortedIndices = store.sortedIndices;
+
+  for (let pos = 0; pos < n; pos++) {
+    const idx = sortedIndices[pos];
+    if (filter.active && !matchesCustomerMappingFilter(store, idx, filter)) continue;
+    const raw = getCustomerMappingColumnDisplayValue(store, idx, header).trim();
+    const key = raw || '(Blank)';
+    const existing = counts.get(key);
+    if (existing !== undefined) {
+      counts.set(key, existing + 1);
+    } else if (counts.size < MAX_TRACKED) {
+      counts.set(key, 1);
+    } else {
+      truncated = true;
+    }
+  }
+
+  const values = Array.from(counts.entries())
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => {
+      if (a.value === '(Blank)') return 1;
+      if (b.value === '(Blank)') return -1;
+      return a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+  self.postMessage({
+    type: 'CUSTOMER_MAPPING_COL_UNIQUE_VALUES_READY',
+    header,
+    values: values.slice(0, 500),
+    totalUnique: counts.size,
+    truncated: truncated || values.length > 500,
+  });
+}
+
 function getCustomerMappingPage(params: {
   requestId: number;
   start: number;
@@ -10718,6 +10944,7 @@ function getCustomerMappingPage(params: {
   sortDir: 'asc' | 'desc';
   sheetIndex?: number;
   leadSourceFilter?: string;
+  columnFilters?: Record<string, string[]>;
 }) {
   const {
     requestId,
@@ -10728,6 +10955,7 @@ function getCustomerMappingPage(params: {
     sortDir,
     sheetIndex,
     leadSourceFilter,
+    columnFilters,
   } = params;
   activeCustomerPageReqId = requestId;
 
@@ -10753,7 +10981,7 @@ function getCustomerMappingPage(params: {
       ? Math.min(store.count, sheetIndex * CUSTOMER_MAPPING_EXCEL_MAX_ROWS)
       : store.count;
 
-  const filter = prepareCustomerMappingFilter(leadSourceFilter, search);
+  const filter = prepareCustomerMappingFilter(leadSourceFilter, search, columnFilters);
   const rows: CustomerMappingRow[] = [];
 
   if (!filter.active) {
@@ -11883,6 +12111,7 @@ async function exportCustomerMapping(
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
     leadSourceFilter?: string;
+    columnFilters?: Record<string, string[]>;
     expectedTotalRows?: number;
     emitAllExportKey?: AllExportFileKey;
   }
@@ -11913,7 +12142,8 @@ async function exportCustomerMapping(
   const scanTotal = Math.max(0, exportEnd - exportStart);
   const filter = prepareCustomerMappingFilter(
     options?.leadSourceFilter,
-    options?.search
+    options?.search,
+    options?.columnFilters
   );
   const progressTotal =
     filter.active && typeof options?.expectedTotalRows === 'number' && options.expectedTotalRows >= 0
@@ -12004,7 +12234,7 @@ async function exportCustomerMapping(
               store,
               idx,
               Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
-              strTable[lmIdArr[idx]] ?? 'Internal Lead'
+              strTable[sdIdArr[idx]] ?? ''
             )
         : '';
       const rFinalCallStatus = hasRecentCols && !rIsNoDial ? computeRecentFinalCallStatus(store, idx) : '';
@@ -12170,7 +12400,7 @@ async function exportCustomerMapping(
   const intStyle = writer.registerStyle('0');
   const dec2Style = writer.registerStyle('0.00');
   const pctStyle = writer.registerStyle('0.00%');
-  const dateStyle = writer.registerStyle('dd-mmm-yyyy');
+  const dateStyle = writer.registerStyle('yyyy-mm-dd');
   const durationStyle = writer.registerStyle('[h]:mm:ss');
   const colWidths = exportHeaders.map((h) => estimateHeaderColWidth(h));
   let sheetIdx = 1;
@@ -12242,7 +12472,7 @@ async function exportCustomerMapping(
             store,
             idx,
             Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
-            finalLeadMapping
+            statusDetails
           )
       : '';
     const rFinalCallStatus = hasRecentCols && !rIsNoDial ? computeRecentFinalCallStatus(store, idx) : '';
@@ -13605,7 +13835,7 @@ function buildCustomerMappingPreviewRow(
         store,
         idx,
         Number.isNaN(store.lifetimeServedArr[idx]) ? null : store.lifetimeServedArr[idx],
-        strTable[store.leadMappingIdArr[idx]] ?? 'Internal Lead'
+        strTable[store.statusDetailsIdArr[idx]] ?? ''
       );
       const rFinalCallStatus = computeRecentFinalCallStatus(store, idx);
       const rTotalTalkSec = store.recentTotalTalkSec[idx] ?? 0;
@@ -13689,7 +13919,7 @@ async function exportAllFilesItem(params: {
   if (key === 'customerStatusExcel') {
     await exportCustomerMapping(
       'xlsx',
-      'Shift Price Customer Status New.xlsx',
+      'Shift Wise Customer Status New.xlsx',
       false,
       undefined,
       undefined,
@@ -14031,9 +14261,9 @@ async function previewAllFilesItem(params: {
       type: 'ALL_EXPORT_FILES_PREVIEW_READY',
       key,
       title: isCsv
-        ? 'Shift Price Customer Status New (CSV)'
-        : 'Shift Price Customer Status New (Excel)',
-      fileBaseName: isCsv ? 'customer_status_new.csv' : 'Shift Price Customer Status New.xlsx',
+        ? 'Shift Wise Customer Status New (CSV)'
+        : 'Shift Wise Customer Status New (Excel)',
+      fileBaseName: isCsv ? 'customer_status_new.csv' : 'Shift Wise Customer Status New.xlsx',
       headers,
       rows,
       totalRows: store.count,
@@ -16152,6 +16382,17 @@ self.onmessage = async (e: MessageEvent) => {
           sortDir: msg.sortDir ?? 'asc',
           sheetIndex: msg.sheetIndex,
           leadSourceFilter: msg.leadSourceFilter,
+          columnFilters: msg.columnFilters,
+        });
+        break;
+      }
+
+      case 'GET_CUSTOMER_MAPPING_COL_UNIQUE_VALUES': {
+        getCustomerMappingColUniqueValues({
+          header: String(msg.header ?? ''),
+          search: msg.search ?? '',
+          leadSourceFilter: msg.leadSourceFilter,
+          columnFilters: msg.columnFilters,
         });
         break;
       }
@@ -16168,6 +16409,7 @@ self.onmessage = async (e: MessageEvent) => {
             sortBy: msg.sortBy,
             sortDir: msg.sortDir,
             leadSourceFilter: msg.leadSourceFilter,
+            columnFilters: msg.columnFilters,
             expectedTotalRows: msg.expectedTotalRows,
           }
         );

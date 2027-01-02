@@ -395,14 +395,14 @@ function findCustomerStatusColIndex(headers: string[]): number {
  * Cross-checks every row's MSISDN against the combined Customer Mapping lookup
  * (All City Cold/Code priority over Main Cohort/Code) and populates the
  * `Final Customer Status` / `Customer_Status` column.
- * Unmatched MSISDNs receive fallback `'Created=0'`.
+ * Unmatched MSISDNs receive fallback `'created = 0'`.
  */
 export function applyCustomerStatusCrossCheck(
   headers: string[],
   rows: string[][],
   sampleValues: string[][],
   lookup: Map<number, string>,
-  fallback = 'Created=0',
+  fallback = 'created = 0',
   createIfMissing = false
 ): number {
   const msisdnColIdx = headers.findIndex(isMsisdnHeader);
@@ -3014,7 +3014,7 @@ export async function processAndCombineTsWorkbooks(
         finalRows,
         sampleValues,
         customerStatusLookup,
-        'Created=0',
+        'created = 0',
         isDetailsSheet
       );
     }
