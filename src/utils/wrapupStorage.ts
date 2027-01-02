@@ -17,6 +17,7 @@ export function readSavedWrapupMapping(): WrapupMapping | null {
     }
     const out: WrapupMapping = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       if (typeof v === 'string' && v !== k) {
         out[k] = v;
       }

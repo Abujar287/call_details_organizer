@@ -5,9 +5,7 @@ import {
   FileSpreadsheet,
   AlertTriangle,
   CheckCircle2,
-  Clock,
   ArrowRight,
-  Sparkles,
   Trash2,
   X,
   Eye,
@@ -19,7 +17,6 @@ import type {
   StagedImportFile,
 } from '../types/schema';
 import type { ExtraRequiredRole } from '../utils/customerMappingConstants';
-import { formatBytes } from '../utils/formatters';
 import {
   ExtraRequiredFilesSection,
   type ExtraRequiredProgressLike,

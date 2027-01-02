@@ -38,7 +38,6 @@ import {
   formatBytes,
   type CustomerMappingPeriodMode,
 } from '../utils/formatters';
-import type { ExtraRequiredRole } from '../utils/customerMappingConstants';
 import { PreviewTable, type PreviewRowItem } from './PreviewTable';
 
 const SchemaPanel = lazy(() =>

@@ -36,12 +36,22 @@ async function inflateRawToBlob(
   let bytesRead = 0;
   let lastEmit = performance.now();
 
+  const MAX_UNCOMPRESSED_ENTRY_BYTES = 1_536 * 1024 * 1024; // 1.5 GiB safety guard
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     if (value && value.byteLength > 0) {
-      parts.push(value);
       bytesRead += value.byteLength;
+      if (bytesRead > MAX_UNCOMPRESSED_ENTRY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        throw new Error('ZIP entry exceeds safe decompression size limit (1.5 GB).');
+      }
+      parts.push(value);
       const now = performance.now();
       if (onProgress && now - lastEmit > 120) {
         onProgress(bytesRead);
@@ -140,6 +150,9 @@ export async function extractCsvFilesFromZip(
     const baseName = getBaseName(entry.name);
     onProgress?.(`Extracting ${baseName} from ${zipFile.name}…`);
 
+    if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > zipFile.size) {
+      throw new Error(`Invalid local header offset for ${baseName} inside ${zipFile.name}.`);
+    }
     const lfhBuf = await zipFile
       .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
       .arrayBuffer();

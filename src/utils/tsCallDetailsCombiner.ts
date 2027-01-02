@@ -1171,7 +1171,9 @@ export function loadGlobalColumnFormats(): Record<string, TsColumnFormat> {
       'boolean',
     ]);
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       const normKey = normalizeHeaderKey(k);
+      if (normKey === '__proto__' || normKey === 'constructor' || normKey === 'prototype') continue;
       if (typeof v === 'string' && valid.has(v as TsColumnFormat)) {
         // Auto-migrate stale boolean overrides on ratio/percentage columns to true percentage format,
         // and stale non-integer overrides on MSISDN / ms_isdn columns to integer format.
@@ -1740,6 +1742,9 @@ async function readZipEntryText(
   entry: ZipCentralEntry,
   maxBytes: number
 ): Promise<string | null> {
+  if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > file.size) {
+    return null;
+  }
   const lfhBuf = await file
     .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
     .arrayBuffer();
@@ -1749,7 +1754,7 @@ async function readZipEntryText(
   const localExtraLen = lfhView.getUint16(28, true);
   const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
   const dataEnd = dataStart + entry.compressedSize;
-  if (dataEnd > file.size) return null;
+  if (dataStart < 0 || dataEnd < dataStart || dataEnd > file.size) return null;
 
   if (entry.method === 0) {
     const readEnd = Math.min(dataEnd, dataStart + maxBytes);

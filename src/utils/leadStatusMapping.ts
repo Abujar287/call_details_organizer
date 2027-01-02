@@ -819,9 +819,11 @@ export function loadSavedCustomLeadStatusMap(): LeadStatusMapping {
     if (typeof localStorage === 'undefined') return {};
     const raw = localStorage.getItem(LEAD_MAP_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: LeadStatusMapping = {};
-    for (const [k, v] of Object.entries(parsed)) {
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       if (v === 'Acquisition' || v === 'Old Customer') {
         out[k] = v;
       }
@@ -889,16 +891,18 @@ export function loadSavedExtraFolderPaths(): ExtraFolderPathsMap {
     if (typeof localStorage === 'undefined') return {};
     const raw = localStorage.getItem(EXTRA_FOLDER_PATHS_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const rec = parsed as Record<string, unknown>;
     const out: ExtraFolderPathsMap = {};
-    if (typeof parsed.ordered === 'string') out.ordered = parsed.ordered;
-    if (typeof parsed.mainCohort === 'string') out.mainCohort = parsed.mainCohort;
-    if (typeof parsed.allCityCold === 'string') out.allCityCold = parsed.allCityCold;
-    if (typeof parsed.metabaseDnd === 'string') out.metabaseDnd = parsed.metabaseDnd;
-    if (typeof parsed.kamTagged === 'string') out.kamTagged = parsed.kamTagged;
-    if (typeof parsed.manualExclude === 'string') out.manualExclude = parsed.manualExclude;
-    if (typeof parsed.only_telesales_and_kam_order === 'string') {
-      out.only_telesales_and_kam_order = parsed.only_telesales_and_kam_order;
+    if (typeof rec.ordered === 'string') out.ordered = rec.ordered;
+    if (typeof rec.mainCohort === 'string') out.mainCohort = rec.mainCohort;
+    if (typeof rec.allCityCold === 'string') out.allCityCold = rec.allCityCold;
+    if (typeof rec.metabaseDnd === 'string') out.metabaseDnd = rec.metabaseDnd;
+    if (typeof rec.kamTagged === 'string') out.kamTagged = rec.kamTagged;
+    if (typeof rec.manualExclude === 'string') out.manualExclude = rec.manualExclude;
+    if (typeof rec.only_telesales_and_kam_order === 'string') {
+      out.only_telesales_and_kam_order = rec.only_telesales_and_kam_order;
     }
     return out;
   } catch {

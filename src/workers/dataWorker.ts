@@ -44,9 +44,7 @@ import {
   getCustomerStatusSortPriority,
   getFinalLeadMappingOriginCode,
   isExplicitCreateZeroStatus,
-  isInternalCreateZeroStatus,
   isOldCustomerStatus,
-  isZeroServeColdCohort,
   normalizeCustomerStatusCompareKey,
   normalizeFinalLeadSource,
   resolveLeadStatusGroup,
@@ -129,22 +127,6 @@ function getDenseRows(sheet: XLSXTypes.WorkSheet | undefined): (XLSXTypes.CellOb
     return sheet as unknown as (XLSXTypes.CellObject | undefined)[][];
   }
   return (sheet as unknown as { '!data'?: (XLSXTypes.CellObject | undefined)[][] })['!data'] ?? [];
-}
-
-function createDenseSheet(
-  rows: XLSXTypes.CellObject[][],
-  colCount: number,
-  colWidths?: { wch: number }[]
-): XLSXTypes.WorkSheet {
-  const ws = rows as unknown as XLSXTypes.WorkSheet;
-  ws['!ref'] = XLSX.utils.encode_range({
-    s: { r: 0, c: 0 },
-    e: { r: Math.max(0, rows.length - 1), c: Math.max(0, colCount - 1) },
-  });
-  if (colWidths) {
-    ws['!cols'] = colWidths;
-  }
-  return ws;
 }
 
 type SourceMode = 'none' | 'csv' | 'excel' | 'sample';
@@ -525,32 +507,6 @@ function readExcelRowLazy(rawDataRowIndex: number): string[] {
   return out;
 }
 
-function excelNumberFormat(col: ColumnConfig): string {
-  const precision = Math.max(0, Math.min(8, col.decimalPlaces));
-  if (col.type === 'integer') return '0';
-  if (col.type === 'decimal') return precision > 0 ? `0.${'0'.repeat(precision)}` : '0';
-  if (col.type === 'currency') return precision > 0 ? `#,##0.${'0'.repeat(precision)}` : '#,##0';
-  if (col.type === 'duration') {
-    if (col.durationFormat === 'seconds') return '0';
-    return '0.00';
-  }
-  return '@';
-}
-
-function isNumericExportColumn(col: ColumnConfig): boolean {
-  if (col.type === 'integer' || col.type === 'decimal' || col.type === 'currency') {
-    return true;
-  }
-  if (col.type === 'duration') {
-    return (
-      col.durationFormat === 'seconds' ||
-      col.durationFormat === 'minutes' ||
-      col.durationFormat === 'hours'
-    );
-  }
-  return false;
-}
-
 function postProgress(phase: string, rowsLoaded: number, percent?: number) {
   self.postMessage({ type: 'PROGRESS', phase, rowsLoaded, percent });
 }
@@ -720,11 +676,6 @@ function splitCsvLineRangeInto(
   const row = parsed.data[0] ?? [];
   for (let c = 0; c < colCount; c++) out[c] = row[c] ?? '';
   return out;
-}
-
-function splitCsvLineFast(line: string, delimiter: string, colCount: number): string[] {
-  const out = new Array<string>(colCount);
-  return splitCsvLineRangeInto(line, 0, line.length, delimiter, colCount, out);
 }
 
 /**
@@ -7252,182 +7203,6 @@ function lookupNumFromRefAllOrders(
   return undefined;
 }
 
-function resolveJoinedFieldsForRow(
-  store: CustomerMappingStore,
-  idx: number
-): {
-  orderCount: string;
-  orderCountNum: number | null;
-  tsOrder: string;
-  customerStatusDetails: string;
-  category: string;
-  finalDndStatus: string;
-  leadStatusRaw: string;
-  finalLeadMapping: string;
-  finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound';
-  leadStatusMatched: boolean;
-} {
-  const dialed = store.dialed[idx];
-  const ans = store.ans[idx];
-  const ansRatio = dialed > 0 ? Number((ans / dialed).toFixed(6)) : 0;
-
-  const ordRef = referenceLookups.ordered;
-  const mcRef = referenceLookups.mainCohort;
-  const accRef = referenceLookups.allCityCold;
-
-  const kamOrdRef = referenceLookups.only_telesales_and_kam_order;
-  let orderCountNum: number | null = null;
-  let tsOrderNum: number | null = null;
-  let customerStatusDetails = 'Created=0';
-  let mcStatusDetails = '';
-  let mcLeadSource = '';
-  let coldLeadSource = '';
-  let refDndStatus = '';
-
-  const keys = getLookupKeysForStoreRow(store, idx);
-
-  if (kamOrdRef) {
-    const activeMonths = getActiveTargetMonthsFromStore(store);
-    let tsSum = 0;
-    let tsMatched = false;
-    for (let m = 0; m < activeMonths.length; m++) {
-      const v = lookupNumFromRefMonthly(kamOrdRef, keys, activeMonths[m]);
-      if (v !== undefined && v !== null && Number.isFinite(v)) {
-        tsSum += v;
-        tsMatched = true;
-      }
-    }
-    if (tsMatched) {
-      tsOrderNum = tsSum;
-    }
-    const ordVal = lookupNumFromRefAllOrders(kamOrdRef, keys);
-    if (ordVal !== undefined && ordVal !== null && Number.isFinite(ordVal)) {
-      orderCountNum = ordVal;
-    }
-  }
-
-  const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null || kamOrdRef !== null;
-  if (hasAnyRef) {
-
-
-    // Main Cohort Customer_Status_Details & Lead_Source
-    if (mcRef) {
-      if (mcRef.hasStatusDetailsCol) {
-        mcStatusDetails = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
-      }
-      if (mcRef.hasLeadSourceCol) {
-        mcLeadSource = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
-      }
-      if ((!mcLeadSource || isNullLikeValue(mcLeadSource)) && mcRef.hasLeadStatusCol) {
-        mcLeadSource = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
-      }
-    }
-
-    // All City Cold Lead_Source (fallback per row to Lead_Status / Status_Details for multi-sheet files)
-    if (accRef) {
-      if (accRef.hasLeadSourceCol) {
-        coldLeadSource = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
-      }
-      if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasLeadStatusCol) {
-        coldLeadSource = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
-      }
-      if ((!coldLeadSource || isNullLikeValue(coldLeadSource)) && accRef.hasStatusDetailsCol) {
-        coldLeadSource = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
-      }
-    }
-
-    const inAllCityCold = accRef !== null && hasMsisdnInRef(accRef, keys);
-    const hasPriorityRef = accRef !== null || mcRef !== null;
-    const inId = store.inputStatusIdArr?.[idx] ?? 0;
-    const inConflict = inId === 1;
-    const inVal = inId >= 2 ? (store.inputStatusStrTable?.[inId] ?? '') : '';
-
-    const resolvedOutcome = resolveSharedFinalCustomerStatus({
-      existingStatuses: inVal ? [inVal] : [],
-      hasConflict: inConflict,
-      hasMappedLookup: hasPriorityRef,
-      fallback: 'Created=0',
-      lookupAllCityCold: accRef !== null
-        ? () => {
-            if (!inAllCityCold) return { found: false, status: '' };
-            const cleanCold = coldLeadSource.trim();
-            return {
-              found: true,
-              status: cleanCold && !isNullLikeValue(cleanCold) ? cleanCold : 'Created=0',
-            };
-          }
-        : undefined,
-      lookupMainCohort: mcRef !== null
-        ? () => {
-            const cleanMcStatus = mcStatusDetails.trim();
-            const cleanMcLead = mcLeadSource.trim();
-            if (cleanMcStatus && !isNullLikeValue(cleanMcStatus)) {
-              return { found: true, status: cleanMcStatus };
-            }
-            if (cleanMcLead && !isNullLikeValue(cleanMcLead)) {
-              return { found: true, status: cleanMcLead };
-            }
-            return { found: false, status: 'Created=0' };
-          }
-        : undefined,
-    });
-    customerStatusDetails = resolvedOutcome.status;
-
-    // DND fallback from reference files
-    const dndPriority = [mcRef, ordRef, accRef];
-    for (let i = 0; i < dndPriority.length; i++) {
-      const ref = dndPriority[i];
-      if (!ref || !ref.hasDndStatusCol) continue;
-      const s = lookupRefString(ref, ref.dndStatusNums, ref.dndStatusStrs, keys);
-      if (s && s.toLowerCase() !== 'non dnd') {
-        refDndStatus = s;
-        break;
-      }
-    }
-  } else {
-    const inId = store.inputStatusIdArr?.[idx] ?? 0;
-    if (inId >= 2) {
-      const inVal = (store.inputStatusStrTable?.[inId] ?? '').trim();
-      if (inVal && !isNullLikeValue(inVal)) {
-        customerStatusDetails = canonicalizeCohortOrCreateZeroStatus(inVal);
-      }
-    }
-  }
-
-  const orderCountStr = orderCountNum !== null ? String(orderCountNum) : '';
-  const tsOrderStr = tsOrderNum !== null ? String(tsOrderNum) : '';
-
-  const category = computeCustomerLevel(dialed, ans, {
-    leadSourceLabel: customerStatusDetails,
-  });
-
-  const computedDnd = computeDndStatus(store, idx);
-  const finalDndStatus = computedDnd === 'Non DND' && refDndStatus ? refDndStatus : computedDnd;
-
-  // Derive Final_Lead_Mapping directly from the resolved Customer_Status_Details
-  const rawFinalLead = normalizeFinalLeadSource(customerStatusDetails);
-  const finalLeadMapping = classifyFinalLeadMapping(rawFinalLead);
-  const originCode = getFinalLeadMappingOriginCode(finalLeadMapping);
-  const finalLeadSourceOrigin: 'allCityCold' | 'mainCohort' | 'notFound' =
-    ORIGIN_LABELS[originCode] ?? 'notFound';
-
-  const leadStatusRaw = isInternalCreateZeroStatus(customerStatusDetails) ? '' : rawFinalLead;
-  const leadRes = resolveLeadStatusCached(leadStatusRaw);
-
-  return {
-    orderCount: orderCountStr,
-    orderCountNum,
-    tsOrder: tsOrderStr,
-    customerStatusDetails,
-    category,
-    finalDndStatus,
-    leadStatusRaw,
-    finalLeadMapping,
-    finalLeadSourceOrigin,
-    leadStatusMatched: leadStatusRaw ? leadRes.matched : true,
-  };
-}
-
 function collectUniqueLeadStatuses(): UniqueLeadStatusItem[] {
   const agg = new Map<
     string,
@@ -7652,26 +7427,6 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
   };
 
   const finalLeadCache = new Map<string, { mappedId: number; originCode: 0 | 1 | 2 | 3 }>();
-  const zeroServeCache = new Map<string, boolean>();
-  const isZeroServeCached = (raw: string): boolean => {
-    if (!raw) return false;
-    const cached = zeroServeCache.get(raw);
-    if (cached !== undefined) return cached;
-    const res = isZeroServeColdCohort(raw);
-    zeroServeCache.set(raw, res);
-    return res;
-  };
-  const posServedRe = /^(?:[1-9]\d*|20\+|\d+\s*-\s*\d+)\s*served$/i;
-  const posServedCache = new Map<string, boolean>();
-  const isPosServedCached = (raw: string): boolean => {
-    if (!raw) return false;
-    const cached = posServedCache.get(raw);
-    if (cached !== undefined) return cached;
-    const res = posServedRe.test(raw.trim());
-    posServedCache.set(raw, res);
-    return res;
-  };
-
   const dndStrCache = new Map<string, number>();
   const dndKindCache = new Map<string, 0 | 1 | 2 | 3>();
   const sdIdCache = new Map<string, number>();
@@ -10839,12 +10594,6 @@ function finalizeCustomerStoreFromBuckets(
       if (t > globalMaxTs) globalMaxTs = t;
     }
   }
-  let totalDays = 0;
-  if (Number.isFinite(globalMinTs) && Number.isFinite(globalMaxTs) && globalMaxTs >= globalMinTs) {
-    totalDays = Math.floor((globalMaxTs - globalMinTs) / 86_400_000) + 1;
-  } else {
-    totalDays = 105;
-  }
   // Enforce explicit Never Answer rule: dials > 15 (16+) with answer_count == 0
   const neverAnswerThreshold = 16;
 
@@ -11573,92 +11322,6 @@ function findColByFuzzyPredicate(
   return -1;
 }
 
-const LIFETIME_PLACED_ALIASES = new Set([
-  'lifetimeplaced',
-  'lifetimeplace',
-  'lifetimeplacedorder',
-  'lifetimeplacedorders',
-  'lifetimeplacedcount',
-  'lifetimeplacedqty',
-  'lifetimeplacedordercount',
-  'totallifetimeplaced',
-  'lifetimeorder',
-  'lifetimeorders',
-  'lifetimeordercount',
-  'lifetimeorderscount',
-  'totallifetimeorder',
-  'totallifetimeorders',
-  'placedlifetime',
-]);
-
-const ORDER_COUNT_ALIASES = new Set([
-  'lifetimeplaced',
-  'lifetimeplace',
-  'ordercount',
-  'orderscount',
-  'orders',
-  'totalorders',
-  'totalorder',
-  'nooforders',
-  'numberoforders',
-  'orderqty',
-]);
-
-const TS_PLACED_ALIASES = new Set([
-  'tsplaced',
-  'tsplace',
-  'tsplacedorder',
-  'tsplacedorders',
-  'tsplacedcount',
-  'tsplacedqty',
-  'tsplacedordercount',
-  'totaltsplaced',
-  'telesalesplaced',
-  'telesalesplacedorder',
-  'telesalesplacedorders',
-  'telesalesplacedcount',
-  'telesalesplacedqty',
-  'totaltelesalesplaced',
-  'telesaleplaced',
-  'telesalesordercount',
-  'telesalesorderscount',
-]);
-
-const TS_ORDER_ALIASES = new Set([
-  'tsplaced',
-  'tsorder',
-  'tsorders',
-  'tsordercount',
-  'tsorderscount',
-  'totaltsorder',
-  'totaltsorders',
-  'telesalesorder',
-  'telesalesorders',
-  'telesalesordercount',
-  'telesalesorderscount',
-]);
-
-function resolveMainCohortOrderCol(headers: string[], msisdnColIdx: number): number {
-  let idx = findColByAliases(headers, LIFETIME_PLACED_ALIASES, msisdnColIdx);
-  if (idx >= 0) return idx;
-  const used = new Set<number>();
-  idx = findColByFuzzyPredicate(
-    headers,
-    (_raw, norm) => norm.includes('lifetime') && norm.includes('placed'),
-    msisdnColIdx,
-    used
-  );
-  if (idx >= 0) return idx;
-  idx = findColByFuzzyPredicate(
-    headers,
-    (_raw, norm) => norm.includes('lifetime') && norm.includes('order'),
-    msisdnColIdx,
-    used
-  );
-  if (idx >= 0) return idx;
-  return findColByAliases(headers, ORDER_COUNT_ALIASES, msisdnColIdx);
-}
-
 const LIFETIME_SERVED_ALIASES = new Set([
   'lifetimeserved',
   'lifetimeserve',
@@ -11683,38 +11346,6 @@ function resolveMainCohortLifetimeServedCol(
     excludeCols
   );
   return idx;
-}
-
-function resolveMainCohortTsCol(
-  headers: string[],
-  msisdnColIdx: number,
-  orderCountColIdx: number
-): number {
-  const used = new Set<number>();
-  if (orderCountColIdx >= 0) used.add(orderCountColIdx);
-
-  let idx = findColByAliases(headers, TS_PLACED_ALIASES, msisdnColIdx);
-  if (idx >= 0 && idx !== orderCountColIdx) return idx;
-  idx = findColByFuzzyPredicate(
-    headers,
-    (raw, norm) =>
-      (/(?:^|[^a-z0-9])ts(?:[^a-z0-9]|$)/.test(raw) || norm.includes('telesale')) &&
-      norm.includes('placed'),
-    msisdnColIdx,
-    used
-  );
-  if (idx >= 0) return idx;
-  idx = findColByFuzzyPredicate(
-    headers,
-    (raw, norm) =>
-      (/(?:^|[^a-z0-9])ts(?:[^a-z0-9]|$)/.test(raw) || norm.includes('telesale')) &&
-      norm.includes('order'),
-    msisdnColIdx,
-    used
-  );
-  if (idx >= 0) return idx;
-  const fallback = findColByAliases(headers, TS_ORDER_ALIASES, msisdnColIdx);
-  return fallback === orderCountColIdx ? -1 : fallback;
 }
 
 const STATUS_DETAILS_ALIASES = new Set([
@@ -11815,8 +11446,6 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
 
   let headers: string[] = [];
   let msisdnColIdx = -1;
-  let orderCountColIdx = -1;
-  let tsOrderColIdx = -1;
   let lifetimeServedColIdx = -1;
   let statusDetailsColIdx = -1;
   let leadStatusColIdx = -1;
@@ -11987,8 +11616,6 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     }
     headers = s.headers;
     msisdnColIdx = s.msisdnColIdx;
-    orderCountColIdx = s.orderCountColIdx;
-    tsOrderColIdx = s.tsOrderColIdx;
     lifetimeServedColIdx = s.lifetimeServedColIdx;
     statusDetailsColIdx = s.statusDetailsColIdx;
     leadSourceColIdx = s.leadSourceColIdx;
@@ -12436,8 +12063,6 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       // Apply this sheet's own column mapping so multi-tab workbooks never misalign columns
       const sSchema = cand.schema;
       msisdnColIdx = sSchema.msisdnColIdx;
-      orderCountColIdx = sSchema.orderCountColIdx;
-      tsOrderColIdx = sSchema.tsOrderColIdx;
       lifetimeServedColIdx = sSchema.lifetimeServedColIdx;
       statusDetailsColIdx = sSchema.statusDetailsColIdx;
       leadSourceColIdx = sSchema.leadSourceColIdx;
@@ -12520,8 +12145,6 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     // Restore primary schema flags for refObj metadata
     headers = primary.schema.headers;
     msisdnColIdx = primary.schema.msisdnColIdx;
-    orderCountColIdx = orderCountHeader ? primary.schema.orderCountColIdx >= 0 ? primary.schema.orderCountColIdx : 0 : -1;
-    tsOrderColIdx = tsOrderHeader ? primary.schema.tsOrderColIdx >= 0 ? primary.schema.tsOrderColIdx : 0 : -1;
     lifetimeServedColIdx = lifetimeServedHeader ? primary.schema.lifetimeServedColIdx >= 0 ? primary.schema.lifetimeServedColIdx : 0 : -1;
     statusDetailsColIdx = statusDetailsHeader ? primary.schema.statusDetailsColIdx >= 0 ? primary.schema.statusDetailsColIdx : 0 : -1;
     leadSourceColIdx = leadSourceHeader ? primary.schema.leadSourceColIdx >= 0 ? primary.schema.leadSourceColIdx : 0 : -1;
@@ -14103,10 +13726,6 @@ function computeDispositionWiseRows(_store: CustomerMappingStore): Array<[string
   return wrapupDispositionCache ? wrapupDispositionCache.rows : [];
 }
 
-function computeUniqueDispositionRows(store: CustomerMappingStore): string[] {
-  return computeDispositionWiseRows(store).map(([label]) => label);
-}
-
 interface AllOutputPrecomputedCache {
   allDnd: Array<{ msisdn: string; status: string }>;
   dispositionWise: Array<[string, number]>;
@@ -15225,10 +14844,6 @@ async function previewAllFilesItem(params: {
   }
 
   throw new Error(`Unknown preview file key: ${String(key)}`);
-}
-
-function hasZeroPrefix(s: string): boolean {
-  return s.length > 1 && s.charCodeAt(0) === 48;
 }
 
 self.onmessage = async (e: MessageEvent) => {

@@ -5259,8 +5259,6 @@ export default function App() {
 
   const singleWrapupMappedCount = Object.keys(singleWrapupMap).length;
   const combinerWrapupMappedCount = Object.keys(combinerWrapupMap).length;
-  const pendingRequiredCount = Object.values(pendingRequiredFiles).filter(Boolean).length;
-  const hasPendingSelections = pendingRequiredCount > 0 || pendingCallDetailsFiles.length > 0;
   const isTabErrorBlocked =
     (activeTab === 'combiner' && combinerFiles.length > 0 && hasScannedErrors && totalErrors > 0) ||
     (activeTab === 'organizer' && Boolean(meta) && hasScannedSingleErrors && singleErrorRowCount > 0);
