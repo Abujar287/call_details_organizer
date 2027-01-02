@@ -1105,6 +1105,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               onRefresh={onBuildCustomerMapping}
               customLeadStatusMap={customLeadStatusMap}
               hideConversionSummary
+              showLifetimeSummary
               emptyMessage="Click Refresh to calculate Summary metrics for the imported file."
             />
           </Suspense>

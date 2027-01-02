@@ -7478,6 +7478,86 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     catSuffixCodeCache.set(status, code);
     return code;
   };
+
+  interface LifetimeAcc {
+    rowCount: number;
+    dial: number;
+    answer: number;
+    tsOrderSum: number;
+    hasTsOrder: boolean;
+    neverCallAgainOutOfArea: number;
+  }
+  const makeLifetimeAcc = (): LifetimeAcc => ({
+    rowCount: 0,
+    dial: 0,
+    answer: 0,
+    tsOrderSum: 0,
+    hasTsOrder: false,
+    neverCallAgainOutOfArea: 0,
+  });
+  const addToLifetimeAcc = (
+    acc: LifetimeAcc,
+    dial: number,
+    ans: number,
+    tsVal: number,
+    hasTs: boolean,
+    isNcaOrOoa: boolean
+  ) => {
+    acc.rowCount++;
+    if (Number.isFinite(dial)) acc.dial += dial;
+    if (Number.isFinite(ans)) acc.answer += ans;
+    if (hasTs) {
+      acc.tsOrderSum += tsVal;
+      acc.hasTsOrder = true;
+    }
+    if (isNcaOrOoa) acc.neverCallAgainOutOfArea++;
+  };
+  const regularSubAccs: LifetimeAcc[] = [
+    makeLifetimeAcc(),
+    makeLifetimeAcc(),
+    makeLifetimeAcc(),
+    makeLifetimeAcc(),
+    makeLifetimeAcc(),
+    makeLifetimeAcc(),
+  ];
+  const regularAcc = makeLifetimeAcc();
+  const internalAcc = makeLifetimeAcc();
+  const externalAcc = makeLifetimeAcc();
+  let seen11To12 = false;
+  let seen11To19 = false;
+  let seen11To20 = false;
+  const regSubIdxCache = new Map<string, number>();
+  const getRegularSubBucketIdxCached = (status: string): number => {
+    const cached = regSubIdxCache.get(status);
+    if (cached !== undefined) return cached;
+    const norm = status
+      .toLowerCase()
+      .replace(/[_–—-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    let idx = -1;
+    if (/(?:^|\b)(?:zero|0)\s*s(?:u|e)rv(?:e|ed)?(?:\s*(?:gold|cold))?(?:\b|$)/.test(norm)) idx = 0;
+    else if (/(?:^|\b)(?:one|1)\s*s(?:u|e)rv(?:e|ed)?(?:\b|$)/.test(norm)) idx = 1;
+    else if (/(?:^|\b)2(?:\s+to\s+|\s+)5(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) idx = 2;
+    else if (/(?:^|\b)6(?:\s+to\s+|\s+)10(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) idx = 3;
+    else if (/(?:^|\b)11(?:\s+to\s+|\s+)12(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
+      idx = 4;
+      seen11To12 = true;
+    } else if (/(?:^|\b)11(?:\s+to\s+|\s+)19(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
+      idx = 4;
+      seen11To19 = true;
+    } else if (/(?:^|\b)11(?:\s+to\s+|\s+)20(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)) {
+      idx = 4;
+      seen11To20 = true;
+    } else if (
+      /(?:^|\b)20\s*\+(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm) ||
+      /(?:^|\b)above\s+20(?:\s+s(?:u|e)rv(?:e|ed)?)?(?:\b|$)/.test(norm)
+    ) {
+      idx = 5;
+    }
+    regSubIdxCache.set(status, idx);
+    return idx;
+  };
   const getCategoryIdFast = (
     dialed: number,
     ans: number,
@@ -7758,6 +7838,24 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
     const categoryId = getCategoryIdFast(dialed, ans, catSuffixCode);
     catIdArr[i] = categoryId;
 
+    // Lifetime / Total Summary single-pass aggregation
+    const rowTsVal = tsArr[i];
+    const rowHasTs = Number.isFinite(rowTsVal);
+    const rowIsNcaOrOoa = ncaVal > 0 || ooaVal > 0;
+    if (catSuffixCode === 0) {
+      addToLifetimeAcc(regularAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      const subIdx = getRegularSubBucketIdxCached(customerStatusDetails);
+      if (subIdx >= 0) {
+        addToLifetimeAcc(regularSubAccs[subIdx], dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+      }
+    } else if (catSuffixCode === 1) {
+      // Internal Acquisition: ONLY records where created == 0
+      addToLifetimeAcc(internalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+    } else {
+      // External Acquisition: all remaining customer records
+      addToLifetimeAcc(externalAcc, dialed, ans, rowTsVal, rowHasTs, rowIsNcaOrOoa);
+    }
+
     // Breakdown counters (single pass)
     const tpLabel = computeTimePeriodSummary(store, i) || 'Unknown';
     timePeriodMap.set(tpLabel, (timePeriodMap.get(tpLabel) ?? 0) + 1);
@@ -7951,6 +8049,60 @@ function syncOrderedStatsOnStore(store: CustomerMappingStore) {
       count: convRatioBuckets[idx],
     })),
     customerStatusBreakdown: sortCustomerStatus(customerStatusMap),
+    lifetimeSummary: (() => {
+      const toMetrics = (key: string, label: string, acc: LifetimeAcc) => ({
+        key,
+        label,
+        rowCount: acc.rowCount,
+        dial: acc.dial,
+        answer: acc.answer,
+        tsOrder: acc.hasTsOrder ? acc.tsOrderSum : null,
+        neverCallAgainOutOfArea: acc.neverCallAgainOutOfArea,
+      });
+      const sub4Label =
+        seen11To12 && !seen11To19 && !seen11To20
+          ? '11-12 Serve'
+          : seen11To19 && !seen11To20
+            ? '11-19 Serve'
+            : '11-20 Serve';
+      const regularSubBuckets = [
+        toMetrics('0_serve_cold', '0 Serve Cold', regularSubAccs[0]),
+        toMetrics('1_serve', '1 Serve', regularSubAccs[1]),
+        toMetrics('2_5_serve', '2-5 Serve', regularSubAccs[2]),
+        toMetrics('6_10_serve', '6-10 Serve', regularSubAccs[3]),
+        toMetrics('11_20_serve', sub4Label, regularSubAccs[4]),
+        toMetrics('20_plus_serve', '20+ Serve', regularSubAccs[5]),
+      ];
+      const regularCustomer = toMetrics('regular_customer', 'Regular Customer', regularAcc);
+      const internalAcquisition = toMetrics(
+        'internal_acquisition',
+        'Internal Acquisition Customer',
+        internalAcc
+      );
+      const externalAcquisition = toMetrics(
+        'external_acquisition',
+        'External Acquisition Customer',
+        externalAcc
+      );
+      const leadHasTs = regularAcc.hasTsOrder || internalAcc.hasTsOrder;
+      const leadTotal = {
+        key: 'lead_total',
+        label: 'Lead',
+        rowCount: regularAcc.rowCount + internalAcc.rowCount,
+        dial: regularAcc.dial + internalAcc.dial,
+        answer: regularAcc.answer + internalAcc.answer,
+        tsOrder: leadHasTs ? regularAcc.tsOrderSum + internalAcc.tsOrderSum : null,
+        neverCallAgainOutOfArea:
+          regularAcc.neverCallAgainOutOfArea + internalAcc.neverCallAgainOutOfArea,
+      };
+      return {
+        regularSubBuckets,
+        regularCustomer,
+        internalAcquisition,
+        externalAcquisition,
+        leadTotal,
+      };
+    })(),
   };
 
   if (hasRecentSummary) {

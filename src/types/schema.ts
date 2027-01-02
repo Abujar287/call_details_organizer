@@ -480,6 +480,25 @@ export interface CustomerMappingCombinedSummary {
   finalCallStatusBreakdown?: SummaryBreakdownItem[];
   conversionRatioBreakdown?: SummaryBreakdownItem[];
   customerStatusBreakdown?: SummaryBreakdownItem[];
+  lifetimeSummary?: LifetimeSummaryBreakdown;
+}
+
+export interface LifetimeSegmentMetrics {
+  key: string;
+  label: string;
+  rowCount: number;
+  dial: number;
+  answer: number;
+  tsOrder: number | null;
+  neverCallAgainOutOfArea: number;
+}
+
+export interface LifetimeSummaryBreakdown {
+  regularSubBuckets: LifetimeSegmentMetrics[];
+  regularCustomer: LifetimeSegmentMetrics;
+  internalAcquisition: LifetimeSegmentMetrics;
+  externalAcquisition: LifetimeSegmentMetrics;
+  leadTotal: LifetimeSegmentMetrics;
 }
 
 export interface CustomerMappingSummaryStats {
