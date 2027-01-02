@@ -345,7 +345,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
   onRemoveStagedFile,
   onStageFiles,
   onUploadStagedFiles,
-  onClearStagedFiles,
   extraFolderPaths,
   rawReferenceFiles = {},
   rawMainFile = null,
@@ -735,7 +734,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
       >
         {activeSubTab === 'filesFolders' ? (
           /* FILES & FOLDERS TAB — Top actions: Required Data Folder + Choose File (left) | Upload (far right) */
-          <div className="w-full px-6 py-5 space-y-5">
+          <div className="w-full px-4 py-3 space-y-3">
             {isErrorBlocked && (
               <div
                 role="alert"
@@ -801,7 +800,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#0f172a] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d]" />
-                  <span>Choose File</span>
+                  <span>Select File</span>
                 </button>
               </div>
 
@@ -822,18 +821,6 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                     {totalPendingCount > 0 ? `Upload (${totalPendingCount})` : 'Upload'}
                   </span>
                 </button>
-                {totalPendingCount > 0 && onClearStagedFiles && (
-                  <button
-                    type="button"
-                    disabled={isErrorBlocked}
-                    onClick={() => onClearStagedFiles()}
-                    title="Clear pending selected files"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#fef2f2] hover:border-[#fecaca] hover:text-[#dc2626] text-[#475569] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                    <span>Clear</span>
-                  </button>
-                )}
               </div>
             </div>
 
@@ -861,37 +848,68 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
               </div>
             )}
 
-            <ExtraRequiredFilesSection
-              title="Required Data Folder"
-              folderName={extraFolderName}
-              showAllSlots
-              referenceFiles={referenceFiles}
-              referenceLoading={referenceLoading}
-              referenceProgress={referenceProgress}
-              referenceErrors={referenceErrors}
-              pendingReferenceFiles={pendingRequiredFiles}
-              extraFolderPaths={extraFolderPaths}
-              rawReferenceFiles={rawReferenceFiles}
-              onPreviewFile={onPreviewFile}
-              headerRight={
-                <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={allCityColdFixed}
-                    onChange={(e) => onToggleAllCityColdFixed(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[#15803d]"
-                  />
-                  Keep All City Cohort fixed
-                </label>
-              }
-            />
+            {Object.keys(pendingRequiredFiles).length > 0 ||
+            Object.keys(referenceFiles).some((k) => {
+              const role = k as OrganizerCohortRole;
+              return Boolean(
+                referenceFiles[role] || referenceLoading[role] || referenceErrors[role]
+              );
+            }) ? (
+              <ExtraRequiredFilesSection
+                title="Required Data Folder"
+                folderName={extraFolderName}
+                showAllSlots
+                referenceFiles={referenceFiles}
+                referenceLoading={referenceLoading}
+                referenceProgress={referenceProgress}
+                referenceErrors={referenceErrors}
+                pendingReferenceFiles={pendingRequiredFiles}
+                extraFolderPaths={extraFolderPaths}
+                rawReferenceFiles={rawReferenceFiles}
+                onPreviewFile={onPreviewFile}
+                headerRight={
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[#334155] cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={allCityColdFixed}
+                      onChange={(e) => onToggleAllCityColdFixed(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#15803d]"
+                    />
+                    Keep All City Cohort fixed
+                  </label>
+                }
+              />
+            ) : (
+              <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <FolderOpen className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                    <h3 className="text-xs font-semibold text-[#0f172a] whitespace-nowrap">
+                      Required Data Folder
+                    </h3>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#334155] cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={allCityColdFixed}
+                      onChange={(e) => onToggleAllCityColdFixed(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#15803d]"
+                    />
+                    Keep All City Cohort fixed
+                  </label>
+                </div>
+                <div className="py-3 px-3 text-center text-xs text-[#64748b]">
+                  No folder uploaded yet. Select <span className="font-semibold text-[#334155]">Required Data Folder</span> and click <span className="font-semibold text-[#334155]">Upload</span> to display matched files.
+                </div>
+              </section>
+            )}
 
             {/* Uploaded Call Details File Metadata */}
-            <section className="rounded-xl border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
-              <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
-                <div className="flex items-center gap-2 min-w-0">
+            <section className="w-full rounded-lg border border-[#cbd5e1] bg-white overflow-hidden shadow-xs">
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[#e2e8f0] bg-[#f8fafc]">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
-                  <h3 className="text-xs sm:text-sm font-semibold text-[#0f172a] whitespace-nowrap">
+                  <h3 className="text-xs font-semibold text-[#0f172a] whitespace-nowrap">
                     Call Details
                   </h3>
                 </div>
@@ -899,7 +917,7 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={onOpenSheetPicker}
-                    className="text-xs font-semibold text-[#15803d] hover:underline cursor-pointer whitespace-nowrap"
+                    className="text-[11px] font-semibold text-[#15803d] hover:underline cursor-pointer whitespace-nowrap"
                   >
                     Sheet: {meta.activeSheet}
                   </button>
@@ -908,44 +926,44 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
 
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
-                  <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[11px] uppercase tracking-wider">
+                  <thead className="bg-[#f8fafc] border-b border-[#e2e8f0] text-[#64748b] text-[10px] uppercase tracking-wider">
                     <tr>
-                      <th className="px-4 py-2 font-semibold">File Name</th>
-                      <th className="px-4 py-2 font-semibold text-right">File Size</th>
-                      <th className="px-4 py-2 font-semibold">Format</th>
-                      <th className="px-4 py-2 font-semibold text-right">Row Count</th>
-                      <th className="w-24 px-4 py-2 font-semibold text-center">Preview</th>
+                      <th className="px-3 py-1.5 font-semibold">File Name</th>
+                      <th className="w-px px-3 py-1.5 font-semibold text-right whitespace-nowrap">File Size</th>
+                      <th className="w-px px-3 py-1.5 font-semibold whitespace-nowrap">Format</th>
+                      <th className="w-px px-3 py-1.5 font-semibold text-right whitespace-nowrap">Row Count</th>
+                      <th className="w-px px-3 py-1.5 font-semibold text-center whitespace-nowrap">Preview</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody className="divide-y divide-[#f1f5f9]">
                     <tr className="hover:bg-[#f8fafc]">
-                      <td className="px-4 py-3 font-medium text-[#0f172a]">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                          <span className="truncate max-w-[420px]" title={meta.fileName}>
+                      <td className="px-3 py-1.5 font-medium text-[#0f172a] max-w-0 w-full">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                          <span className="truncate" title={meta.fileName}>
                             {meta.fileName}
                           </span>
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
+                      <td className="w-px px-3 py-1.5 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
                         {formatBytes(meta.fileSize)}
                       </td>
-                      <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                      <td className="w-px px-3 py-1.5 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
                         {meta.fileExt.toUpperCase()}
                       </td>
-                      <td className="px-4 py-3 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
+                      <td className="w-px px-3 py-1.5 text-right font-numeric tabular-nums font-semibold text-[#0f172a] whitespace-nowrap">
                         {meta.rowCount.toLocaleString()}
                         {meta.isCountingRows ? ' (indexing…)' : ''}
                       </td>
-                      <td className="px-4 py-3 text-center whitespace-nowrap">
+                      <td className="w-px px-3 py-1.5 text-center whitespace-nowrap">
                         {rawMainFile && onPreviewFile ? (
                           <button
                             type="button"
                             onClick={() => onPreviewFile(rawMainFile, meta.fileName, 'Call Details')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
                             title={`Preview ${meta.fileName}`}
                           >
-                            <Eye className="h-3.5 w-3.5" />
+                            <Eye className="h-3 w-3" />
                             <span>Preview</span>
                           </button>
                         ) : (
@@ -955,11 +973,11 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                     </tr>
                     {pendingCallDetailsFiles.map((item) => (
                       <tr key={item.id} className="bg-[#fffbeb]/40 hover:bg-[#fffbeb]/70">
-                        <td className="px-4 py-3 font-medium text-[#0f172a]" title={item.relativePath}>
+                        <td className="px-3 py-1.5 font-medium text-[#0f172a] max-w-0 w-full" title={item.relativePath}>
                           <div className="flex items-center justify-between gap-2 min-w-0">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <FileSpreadsheet className="h-4 w-4 text-[#15803d] shrink-0" />
-                              <span className="truncate max-w-[380px]">{item.file.name}</span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                              <span className="truncate">{item.file.name}</span>
                               <span className="inline-flex items-center rounded bg-[#fffbeb] border border-[#fde68a] px-1.5 py-0.5 text-[10px] font-semibold text-[#92400e] shrink-0">
                                 Pending
                               </span>
@@ -969,31 +987,31 @@ export const OrganizerWorkspace: React.FC<OrganizerWorkspaceProps> = ({
                                 type="button"
                                 onClick={() => onRemoveStagedFile(item.id)}
                                 aria-label={`Remove ${item.file.name}`}
-                                className="rounded p-1 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer shrink-0"
+                                className="rounded p-0.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626] cursor-pointer shrink-0"
                               >
                                 <X className="h-3.5 w-3.5" />
                               </button>
                             )}
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
+                        <td className="w-px px-3 py-1.5 text-right font-numeric tabular-nums text-[#475569] whitespace-nowrap">
                           {formatBytes(item.file.size)}
                         </td>
-                        <td className="px-4 py-3 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
+                        <td className="w-px px-3 py-1.5 font-mono text-[11px] font-semibold uppercase text-[#475569] whitespace-nowrap">
                           {item.fileExt.toUpperCase()}
                         </td>
-                        <td className="px-4 py-3 text-right font-numeric tabular-nums text-[#92400e] whitespace-nowrap">
+                        <td className="w-px px-3 py-1.5 text-right font-numeric tabular-nums text-[#92400e] whitespace-nowrap">
                           Click Upload
                         </td>
-                        <td className="px-4 py-3 text-center whitespace-nowrap">
+                        <td className="w-px px-3 py-1.5 text-center whitespace-nowrap">
                           {onPreviewFile ? (
                             <button
                               type="button"
                               onClick={() => onPreviewFile(item.file, item.file.name, 'Call Details')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#f0fdf4] text-[#15803d] border border-[#bbf7d0] hover:bg-[#dcfce7] transition-colors cursor-pointer"
                               title={`Preview ${item.file.name}`}
                             >
-                              <Eye className="h-3.5 w-3.5" />
+                              <Eye className="h-3 w-3" />
                               <span>Preview</span>
                             </button>
                           ) : (

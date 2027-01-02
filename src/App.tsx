@@ -3187,8 +3187,7 @@ export default function App() {
         return lower.endsWith('.csv') ? 'csv' : lower.endsWith('.xls') ? 'xls' : 'xlsx';
       };
 
-      const { classifyReferenceFileRole, pickThreeReferenceFilesFromList } =
-        await loadLeadStatusMapping();
+      const { pickThreeReferenceFilesFromList } = await loadLeadStatusMapping();
       const keepFixed =
         allCityColdFixedRef.current && referenceFilesRef.current.allCityCold !== null;
 
@@ -3305,23 +3304,10 @@ export default function App() {
             scannedSpreadsheetCount: validEntries.length,
           });
         }
-      } else if (opts?.mainOnly) {
-        // Selected Files ("Select File" / "Choose File") ALWAYS go to the Call Details bucket.
+      } else {
+        // Only explicit "Required Data Folder" selection auto-matches folder roles.
         for (const entry of validEntries) {
           mainIncoming.push(entry);
-        }
-      } else {
-        // Drag-and-drop fallback: keep detected reference files and Call Details files in their separate buckets.
-        for (const entry of validEntries) {
-          const refRole = classifyReferenceFileRole(entry.file.name);
-          if (refRole === 'allCityCold') {
-            if (keepFixed) continue;
-            reqIncoming.push({ ...entry, role: 'allCityCold' });
-          } else if (refRole && refRole !== 'ordered') {
-            reqIncoming.push({ ...entry, role: refRole });
-          } else {
-            mainIncoming.push(entry);
-          }
         }
       }
 
