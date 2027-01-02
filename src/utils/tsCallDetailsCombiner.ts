@@ -531,6 +531,25 @@ export function stripMonthNamesFromStatusLabel(raw: string): string {
   return out;
 }
 
+/**
+ * Normalizes '80+ S AQN', '45+ S AQN', and 'New Reg' (including combined/variant forms)
+ * to '80+ S AQN New Reg'.
+ */
+export function normalizeAqnNewRegLabel(raw: string): string {
+  if (!raw) return '';
+  const stripped = stripMonthNamesFromStatusLabel(raw);
+  const low = stripped.toLowerCase().replace(/[^a-z0-9\s+]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const is80Aqn = /80\s*\+?\s*s?\s*aqn/.test(low);
+  const is45Aqn = /45\s*\+?\s*s?\s*aqn/.test(low);
+  const isNewReg = /new\s*reg/.test(low);
+
+  if (is80Aqn || is45Aqn || isNewReg) {
+    return '80+ S AQN New Reg';
+  }
+  return stripped;
+}
+
 function isDuplicateCustomerStatusHeader(rawHeader: string): boolean {
   const norm = normalizeHeaderKey(rawHeader);
   return (
@@ -581,6 +600,11 @@ function normalizeStatusWiseLabelsInSheet(
   }
   if (targetCols.length === 0) return;
 
+  const isStatusWiseSummary =
+    sheetKey === 'statuswisesummary' ||
+    normalizeHeaderKey(sheetName).includes('statuswisesummary') ||
+    (isSummarySheetName(sheetName) && normalizeHeaderKey(sheetName).includes('status'));
+
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
     if (!row || isBlankRow(row)) continue;
@@ -589,8 +613,9 @@ function normalizeStatusWiseLabelsInSheet(
       const cur = row[c] ?? '';
       if (!cur) continue;
       const stripped = stripMonthNamesFromStatusLabel(cur);
-      if (stripped !== cur) {
-        row[c] = stripped;
+      const normalized = isStatusWiseSummary ? normalizeAqnNewRegLabel(stripped) : stripped;
+      if (normalized !== cur) {
+        row[c] = normalized;
       }
     }
   }
