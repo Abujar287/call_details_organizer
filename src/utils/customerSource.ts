@@ -605,6 +605,68 @@ export function buildCustomerStatusLookup(
 }
 
 /**
+ * High-speed single-pass lookup builder constructing both unified `csLookup`
+ * (`All City Cold` > `Main Cohort` > `'created = 0'`) and `allCityColdLookup`
+ * directly without intermediate dataset array allocations.
+ */
+export function buildCustomerSourceLookupsFast(
+  allCityColdRows: CustomerSourceRow[],
+  mainCohortRows: CustomerSourceRow[]
+): {
+  csLookup: Map<number, string>;
+  allCityColdLookup: Map<number, string>;
+} {
+  const csLookup = new Map<number, string>();
+  const allCityColdLookup = new Map<number, string>();
+
+  // Priority 1: All City Cold.csv (MSISDN, Lead_Source)
+  for (let i = 0; i < allCityColdRows.length; i++) {
+    const item = allCityColdRows[i];
+    const mInt = normalizeValidMsisdn(item.msisdn);
+    if (mInt === null) continue;
+    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const existing = allCityColdLookup.get(mInt);
+    if (existing === undefined) {
+      allCityColdLookup.set(mInt, cleanVal);
+      csLookup.set(mInt, cleanVal);
+    } else if (!existing && cleanVal) {
+      allCityColdLookup.set(mInt, cleanVal);
+      csLookup.set(mInt, cleanVal);
+    }
+  }
+
+  // Priority 2: Main Cohort.xlsx (MSISDN, Customer_Status_Details)
+  for (let i = 0; i < mainCohortRows.length; i++) {
+    const item = mainCohortRows[i];
+    const mInt = normalizeValidMsisdn(item.msisdn);
+    if (mInt === null) continue;
+    // All City Cold claims MSISDN (even when blank, which isolates to 'created = 0')
+    if (allCityColdLookup.has(mInt)) continue;
+    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const existing = csLookup.get(mInt);
+    if (existing === undefined) {
+      csLookup.set(mInt, cleanVal);
+    } else if (!existing && cleanVal) {
+      csLookup.set(mInt, cleanVal);
+    }
+  }
+
+  // Finalize empty values strictly to CUSTOMER_STATUS_FALLBACK ('created = 0')
+  allCityColdLookup.forEach((val, key) => {
+    if (!val) {
+      allCityColdLookup.set(key, CUSTOMER_STATUS_FALLBACK);
+    }
+  });
+  csLookup.forEach((val, key) => {
+    if (!val) {
+      csLookup.set(key, CUSTOMER_STATUS_FALLBACK);
+    }
+  });
+
+  return { csLookup, allCityColdLookup };
+}
+
+/**
  * Single shared resolver for looking up a normalized MSISDN against the
  * unified Customer Mapping Data lookup, falling back to `'created = 0'`.
  */
@@ -634,29 +696,26 @@ export async function autoMapCustomerSourceFolder(
   errors: string[];
 }> {
   const discovered = discoverCustomerSourceFiles(fileList);
-  let allCityCold: CustomerSourceFileEntry | null = null;
-  let mainCohort: CustomerSourceFileEntry | null = null;
   const errors: string[] = [];
 
-  if (discovered.allCityCold) {
-    try {
-      allCityCold = await parseCustomerSourceFile(discovered.allCityCold.file, 'allCityCold');
-    } catch (err) {
-      errors.push(
-        err instanceof Error ? err.message : `Failed to load ${discovered.allCityCold.fileName}`
-      );
-    }
-  }
-
-  if (discovered.mainCohort) {
-    try {
-      mainCohort = await parseCustomerSourceFile(discovered.mainCohort.file, 'mainCohort');
-    } catch (err) {
-      errors.push(
-        err instanceof Error ? err.message : `Failed to load ${discovered.mainCohort.fileName}`
-      );
-    }
-  }
+  const [allCityCold, mainCohort] = await Promise.all([
+    discovered.allCityCold
+      ? parseCustomerSourceFile(discovered.allCityCold.file, 'allCityCold').catch((err) => {
+          errors.push(
+            err instanceof Error ? err.message : `Failed to load ${discovered.allCityCold!.fileName}`
+          );
+          return null;
+        })
+      : Promise.resolve(null),
+    discovered.mainCohort
+      ? parseCustomerSourceFile(discovered.mainCohort.file, 'mainCohort').catch((err) => {
+          errors.push(
+            err instanceof Error ? err.message : `Failed to load ${discovered.mainCohort!.fileName}`
+          );
+          return null;
+        })
+      : Promise.resolve(null),
+  ]);
 
   return { allCityCold, mainCohort, errors };
 }

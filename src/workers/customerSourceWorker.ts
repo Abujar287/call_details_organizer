@@ -325,6 +325,7 @@ async function parseExcelInWorker(
 
   const wb = XLSX.read(buf, {
     type: 'array',
+    dense: true,
     cellDates: false,
     cellText: false,
     cellNF: false,
@@ -346,12 +347,22 @@ async function parseExcelInWorker(
     const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
     if (colCount === 0 || rng.e.r < rng.s.r) continue;
 
+    const denseData = (
+      ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> }
+    )['!data'];
+    const readCell = (r: number, c: number): { v?: unknown; w?: string } | undefined => {
+      if (denseData) {
+        return denseData[r]?.[c];
+      }
+      return ws[XLSX.utils.encode_cell({ r, c })];
+    };
+
     const probeLimit = Math.min(rng.e.r, rng.s.r + 9);
     const probeGrid: string[][] = [];
     for (let r = rng.s.r; r <= probeLimit; r++) {
       const rowArr: string[] = [];
       for (let c = 0; c < colCount; c++) {
-        const cell = ws[XLSX.utils.encode_cell({ r, c: rng.s.c + c })];
+        const cell = readCell(r, rng.s.c + c);
         const raw =
           cell && cell.v !== undefined && cell.v !== null
             ? String(cell.v)
@@ -388,8 +399,13 @@ async function parseExcelInWorker(
     let lastEmit = performance.now();
 
     for (let r = absHeaderRow + 1; r <= rng.e.r; r++) {
-      const mCell = ws[XLSX.utils.encode_cell({ r, c: absMsisdnCol })];
-      const vCell = ws[XLSX.utils.encode_cell({ r, c: absValueCol })];
+      const denseRow = denseData ? denseData[r] : undefined;
+      const mCell = denseData
+        ? denseRow?.[absMsisdnCol]
+        : ws[XLSX.utils.encode_cell({ r, c: absMsisdnCol })];
+      const vCell = denseData
+        ? denseRow?.[absValueCol]
+        : ws[XLSX.utils.encode_cell({ r, c: absValueCol })];
 
       const rawMVal =
         mCell && mCell.v !== undefined && mCell.v !== null ? mCell.v : mCell?.w ?? '';

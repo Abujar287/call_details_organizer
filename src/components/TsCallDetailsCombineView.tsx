@@ -21,8 +21,7 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatProgressPct, getTodayYmd, roundProgressPct } from '../utils/formatters';
 import {
-  buildCustomerSourceDataset,
-  buildCustomerStatusLookup,
+  buildCustomerSourceLookupsFast,
   detectCustomerSourceRoleFromFileName,
   discoverCustomerSourceFiles,
   parseCustomerSourceFile,
@@ -189,10 +188,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     return () => document.removeEventListener('mousedown', onDown);
   }, [openFilterColIdx]);
 
-  // Lifecycle and process run cancellation guard
+  // Lifecycle, parsed mapping cache, and process run cancellation guard
   const isMountedRef = useRef(true);
   const processRunIdRef = useRef(0);
   const processAbortControllerRef = useRef<AbortController | null>(null);
+  const parsedSourceCacheRef = useRef<Map<string, CustomerSourceFileEntry>>(new Map());
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -228,6 +228,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setFileRowCounts({});
       setCountingIds({});
       countingActiveRef.current.clear();
+      parsedSourceCacheRef.current.clear();
       setCombinedSheets([]);
       setCombineDiagnostics(null);
       setSelectedSheetKey('');
@@ -719,122 +720,176 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
 
       let mainCohortEntry: CustomerSourceFileEntry | null = null;
       let allCityEntry: CustomerSourceFileEntry | null = null;
-      let stepIdx = 0;
+      const stepIdx = (targetMainCohort ? 1 : 0) + (targetAllCity ? 1 : 0);
 
-      // Step 1: Parse local Main Cohort.xlsx if staged
-      if (targetMainCohort) {
+      // Step 1 & 2: Parse local Main Cohort.xlsx & All City Cold.csv CONCURRENTLY (with file-keyed cache)
+      if (targetMainCohort || targetAllCity) {
         if (isRunStale()) return;
-        stepIdx++;
-        mcState = { percent: 2, status: 'processing' };
-        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-        try {
-          mainCohortEntry = await parseCustomerSourceFile(
-            targetMainCohort.file,
-            'mainCohort',
-            ({ percent, rowsLoaded }) => {
-              if (isRunStale()) return;
-              const p = Math.max(2, Math.min(99, percent));
-              mcState = {
-                percent: p,
-                status: 'processing',
-                rows: rowsLoaded > 0 ? rowsLoaded : undefined,
-              };
-              setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-              if (rowsLoaded > 0) {
-                setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: rowsLoaded }));
-              }
-              const overallPct = roundProgressPct(
-                (((p / 100) * wMain) / totalWeight) * 100,
-                98,
-                1
-              );
-              setProcessProgress({
-                phase: `Reading ${targetMainCohort!.fileName}…`,
-                fileIndex: stepIdx,
-                totalFiles: totalSteps,
-                fileName: targetMainCohort!.fileName,
-                percent: overallPct,
-                rowsLoaded,
-              });
-            },
-            abortController.signal
-          );
-          if (isRunStale()) return;
-          mcState = {
-            percent: 100,
-            status: 'done',
-            rows: mainCohortEntry.validRowCount,
-          };
-          setExtraFileRowCounts((prev) => ({
-            ...prev,
-            mainCohort: mainCohortEntry!.validRowCount,
-          }));
-          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-        } catch (err) {
-          if (isRunStale() || (err instanceof DOMException && err.name === 'AbortError')) {
-            return;
-          }
-          mcState = { ...mcState, status: 'error' };
-          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-          throw err;
+        const getSourceCacheKey = (f: File) => `${f.name}::${f.size}::${f.lastModified}`;
+        const cachedMain = targetMainCohort
+          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetMainCohort.file)) ?? null
+          : null;
+        const cachedAllCity = targetAllCity
+          ? parsedSourceCacheRef.current.get(getSourceCacheKey(targetAllCity.file)) ?? null
+          : null;
+
+        let mcFrac = cachedMain ? 1 : 0;
+        let acFrac = cachedAllCity ? 1 : 0;
+        let mcRows = cachedMain ? cachedMain.validRowCount : 0;
+        let acRows = cachedAllCity ? cachedAllCity.validRowCount : 0;
+        let lastExtraUiFlush = 0;
+
+        if (targetMainCohort) {
+          mcState = cachedMain
+            ? { percent: 100, status: 'done', rows: cachedMain.validRowCount }
+            : { percent: 2, status: 'processing' };
         }
-      }
-
-      // Step 2: Parse local All City Cold.csv if staged (Lead_Source only)
-      if (targetAllCity) {
-        if (isRunStale()) return;
-        stepIdx++;
-        acState = { percent: 2, status: 'processing' };
+        if (targetAllCity) {
+          acState = cachedAllCity
+            ? { percent: 100, status: 'done', rows: cachedAllCity.validRowCount }
+            : { percent: 2, status: 'processing' };
+        }
         setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-        try {
-          allCityEntry = await parseCustomerSourceFile(
-            targetAllCity.file,
-            'allCityCold',
-            ({ percent, rowsLoaded }) => {
-              if (isRunStale()) return;
-              const p = Math.max(2, Math.min(99, percent));
-              acState = {
-                percent: p,
-                status: 'processing',
-                rows: rowsLoaded > 0 ? rowsLoaded : undefined,
-              };
-              setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-              if (rowsLoaded > 0) {
-                setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: rowsLoaded }));
-              }
-              const overallPct = roundProgressPct(
-                ((wMain + (p / 100) * wAllCity) / totalWeight) * 100,
-                98,
-                1
-              );
-              setProcessProgress({
-                phase: `Reading ${targetAllCity!.fileName}…`,
-                fileIndex: stepIdx,
-                totalFiles: totalSteps,
-                fileName: targetAllCity!.fileName,
-                percent: overallPct,
-                rowsLoaded: (mainCohortEntry?.validRowCount ?? 0) + rowsLoaded,
-              });
-            },
-            abortController.signal
-          );
-          if (isRunStale()) return;
-          acState = {
-            percent: 100,
-            status: 'done',
-            rows: allCityEntry.validRowCount,
-          };
+        if (cachedMain || cachedAllCity) {
           setExtraFileRowCounts((prev) => ({
             ...prev,
-            allCityCold: allCityEntry!.validRowCount,
+            ...(cachedMain ? { mainCohort: cachedMain.validRowCount } : {}),
+            ...(cachedAllCity ? { allCityCold: cachedAllCity.validRowCount } : {}),
           }));
-          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        }
+
+        const flushMappingUi = (phaseLabel: string, fileNameLabel: string, force = false) => {
+          if (isRunStale()) return;
+          const now = performance.now();
+          if (!force && now - lastExtraUiFlush < 80) return;
+          lastExtraUiFlush = now;
+
+          setExtraFileStatus({ mainCohort: { ...mcState }, allCityCold: { ...acState } });
+          if (mcRows > 0 || acRows > 0) {
+            setExtraFileRowCounts((prev) => ({
+              ...prev,
+              ...(mcRows > 0 ? { mainCohort: mcRows } : {}),
+              ...(acRows > 0 ? { allCityCold: acRows } : {}),
+            }));
+          }
+          const doneWeight = mcFrac * wMain + acFrac * wAllCity;
+          const overallPct = roundProgressPct((doneWeight / totalWeight) * 100, 98, 1);
+          setProcessProgress({
+            phase: phaseLabel,
+            fileIndex: Math.max(1, stepIdx),
+            totalFiles: totalSteps,
+            fileName: fileNameLabel,
+            percent: overallPct,
+            rowsLoaded: mcRows + acRows,
+          });
+        };
+
+        const putSourceCache = (f: File, entry: CustomerSourceFileEntry) => {
+          const cache = parsedSourceCacheRef.current;
+          const key = getSourceCacheKey(f);
+          if (cache.size >= 6 && !cache.has(key)) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+          }
+          cache.set(key, entry);
+        };
+
+        const mainPromise: Promise<CustomerSourceFileEntry | null> = targetMainCohort
+          ? cachedMain
+            ? Promise.resolve(cachedMain)
+            : parseCustomerSourceFile(
+                targetMainCohort.file,
+                'mainCohort',
+                ({ percent, rowsLoaded }) => {
+                  if (isRunStale()) return;
+                  const p = Math.max(2, Math.min(99, percent));
+                  mcFrac = p / 100;
+                  if (rowsLoaded > 0) mcRows = rowsLoaded;
+                  mcState = {
+                    percent: p,
+                    status: 'processing',
+                    rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+                  };
+                  flushMappingUi(
+                    targetAllCity ? 'Reading Main Cohort & All City Cold…' : `Reading ${targetMainCohort!.fileName}…`,
+                    targetMainCohort!.fileName,
+                    false
+                  );
+                },
+                abortController.signal
+              ).then(
+                (entry) => {
+                  if (isRunStale()) return entry;
+                  putSourceCache(targetMainCohort!.file, entry);
+                  mcFrac = 1;
+                  mcRows = entry.validRowCount;
+                  mcState = { percent: 100, status: 'done', rows: entry.validRowCount };
+                  flushMappingUi('Mapping file loaded…', targetMainCohort!.fileName, true);
+                  return entry;
+                },
+                (err) => {
+                  if (!isRunStale() && !(err instanceof DOMException && err.name === 'AbortError')) {
+                    mcState = { ...mcState, status: 'error' };
+                    setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+                  }
+                  throw err;
+                }
+              )
+          : Promise.resolve(null);
+
+        const allCityPromise: Promise<CustomerSourceFileEntry | null> = targetAllCity
+          ? cachedAllCity
+            ? Promise.resolve(cachedAllCity)
+            : parseCustomerSourceFile(
+                targetAllCity.file,
+                'allCityCold',
+                ({ percent, rowsLoaded }) => {
+                  if (isRunStale()) return;
+                  const p = Math.max(2, Math.min(99, percent));
+                  acFrac = p / 100;
+                  if (rowsLoaded > 0) acRows = rowsLoaded;
+                  acState = {
+                    percent: p,
+                    status: 'processing',
+                    rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+                  };
+                  flushMappingUi(
+                    targetMainCohort ? 'Reading Main Cohort & All City Cold…' : `Reading ${targetAllCity!.fileName}…`,
+                    targetAllCity!.fileName,
+                    false
+                  );
+                },
+                abortController.signal
+              ).then(
+                (entry) => {
+                  if (isRunStale()) return entry;
+                  putSourceCache(targetAllCity!.file, entry);
+                  acFrac = 1;
+                  acRows = entry.validRowCount;
+                  acState = { percent: 100, status: 'done', rows: entry.validRowCount };
+                  flushMappingUi('Mapping file loaded…', targetAllCity!.fileName, true);
+                  return entry;
+                },
+                (err) => {
+                  if (!isRunStale() && !(err instanceof DOMException && err.name === 'AbortError')) {
+                    acState = { ...acState, status: 'error' };
+                    setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+                  }
+                  throw err;
+                }
+              )
+          : Promise.resolve(null);
+
+        try {
+          [mainCohortEntry, allCityEntry] = await Promise.all([mainPromise, allCityPromise]);
+          if (isRunStale()) return;
+          if (cachedMain || cachedAllCity) {
+            flushMappingUi('Mapping data ready…', '', true);
+          }
         } catch (err) {
           if (isRunStale() || (err instanceof DOMException && err.name === 'AbortError')) {
             return;
           }
-          acState = { ...acState, status: 'error' };
-          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
           throw err;
         }
       }
@@ -885,18 +940,11 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       let allCityColdLookup: Map<number, string>;
 
       if (allCityEntry && mainCohortEntry) {
-        const built = buildCustomerSourceDataset(allCityEntry.rows, mainCohortEntry.rows);
-        csLookup = buildCustomerStatusLookup(built);
-        allCityColdLookup = buildCustomerStatusLookup(
-          buildCustomerSourceDataset(allCityEntry.rows, [])
-        );
+        const lookups = buildCustomerSourceLookupsFast(allCityEntry.rows, mainCohortEntry.rows);
+        csLookup = lookups.csLookup;
+        allCityColdLookup = lookups.allCityColdLookup;
       } else {
-        const sharedAllCityRows: CustomerSourceRow[] = [];
-        if (allCityEntry) {
-          for (let i = 0; i < allCityEntry.rows.length; i++) {
-            sharedAllCityRows.push(allCityEntry.rows[i]);
-          }
-        }
+        const sharedAllCityRows = allCityEntry ? allCityEntry.rows : [];
         const sharedFallbackRows: CustomerSourceRow[] = [];
         if (sharedPayload) {
           for (let i = 0; i < sharedPayload.entries.length; i++) {
@@ -909,12 +957,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             sharedFallbackRows.push(mainCohortEntry.rows[i]);
           }
         }
-        const built = buildCustomerSourceDataset(sharedAllCityRows, sharedFallbackRows);
-        csLookup = buildCustomerStatusLookup(built);
+        const lookups = buildCustomerSourceLookupsFast(sharedAllCityRows, sharedFallbackRows);
+        csLookup = lookups.csLookup;
         if (sharedAllCityRows.length > 0) {
-          allCityColdLookup = buildCustomerStatusLookup(
-            buildCustomerSourceDataset(sharedAllCityRows, [])
-          );
+          allCityColdLookup = lookups.allCityColdLookup;
         } else if (sharedPayload?.allCityColdEntries && sharedPayload.allCityColdEntries.length > 0) {
           allCityColdLookup = new Map<number, string>(sharedPayload.allCityColdEntries);
         } else {
@@ -922,7 +968,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         }
       }
 
-      // Step 3..N: Process all matched Call Details workbooks with MSISDN cross-check
+      // Step 3..N: Process all matched Call Details workbooks concurrently with throttled UI updates
       const liveCallStates: Record<string, TsFileProcessStatus> = { ...initialMap };
       let maxOverallPct = roundProgressPct(((wMain + wAllCity) / totalWeight) * 100, 99, 1);
       const computeCallOverallPct = (progPercent: number): number => {
@@ -941,11 +987,17 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         return maxOverallPct;
       };
 
+      let lastCallProgFlush = 0;
+      const lastFileUiFlush = new Map<string, number>();
+
       const { sheets, fileRowCounts: exactCounts, diagnostics } = await processAndCombineTsWorkbooks(
         inRangeFiles,
         globalFormats,
         (prog) => {
           if (isRunStale()) return;
+          const now = performance.now();
+          if (prog.percent < 95 && now - lastCallProgFlush < 80) return;
+          lastCallProgFlush = now;
           setProcessProgress({
             phase: prog.phase,
             fileIndex: Math.min(totalSteps, stepIdx + prog.fileIndex),
@@ -958,6 +1010,12 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         (fileId, st) => {
           if (isRunStale()) return;
           liveCallStates[fileId] = st;
+          const now = performance.now();
+          const lastFlush = lastFileUiFlush.get(fileId) ?? 0;
+          if (st.status === 'processing' && now - lastFlush < 80) {
+            return;
+          }
+          lastFileUiFlush.set(fileId, now);
           setFileProcessMap((prev) => ({ ...prev, [fileId]: st }));
         },
         csLookup,

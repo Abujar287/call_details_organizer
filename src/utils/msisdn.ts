@@ -16,8 +16,52 @@ export function normalizeValidMsisdn(raw: string | number | null | undefined): n
   let s: string;
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null;
-    s = Math.round(raw).toFixed(0);
+    if (Number.isInteger(raw)) {
+      if (raw >= 1_300_000_000 && raw <= 1_999_999_999) {
+        return raw;
+      }
+      if (raw < 1_000_000_000 || raw >= 100_000_000_000) {
+        return null;
+      }
+      s = String(raw);
+    } else {
+      s = Math.round(raw).toFixed(0);
+    }
   } else {
+    const len = raw.length;
+    if (len === 10) {
+      // Fast O(1) path for clean 10-digit strings like "1712345678"
+      const c0 = raw.charCodeAt(0);
+      const c1 = raw.charCodeAt(1);
+      if (c0 === 49 && c1 >= 51 && c1 <= 57) {
+        let allDigits = true;
+        for (let i = 2; i < 10; i++) {
+          const ch = raw.charCodeAt(i);
+          if (ch < 48 || ch > 57) {
+            allDigits = false;
+            break;
+          }
+        }
+        if (allDigits) return Number(raw);
+      }
+    } else if (len === 11) {
+      // Fast O(1) path for clean 11-digit strings like "01712345678"
+      const c0 = raw.charCodeAt(0);
+      const c1 = raw.charCodeAt(1);
+      const c2 = raw.charCodeAt(2);
+      if (c0 >= 48 && c0 <= 57 && c1 === 49 && c2 >= 51 && c2 <= 57) {
+        let allDigits = true;
+        for (let i = 3; i < 11; i++) {
+          const ch = raw.charCodeAt(i);
+          if (ch < 48 || ch > 57) {
+            allDigits = false;
+            break;
+          }
+        }
+        if (allDigits) return Number(raw.slice(1));
+      }
+    }
+
     s = raw.trim();
     if (!s) return null;
     if (NULL_LIKE_TOKENS.has(s.toLowerCase())) return null;

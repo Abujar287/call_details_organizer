@@ -9,7 +9,6 @@ import {
 } from './formatters';
 import {
   CUSTOMER_STATUS_FALLBACK,
-  resolveCustomerStatusFromLookup,
 } from './customerSource';
 import { MSISDN_HEADER_KEYS } from './customerSourceShared';
 import {
@@ -449,14 +448,26 @@ const STATUS_MONTH_SUFFIX_RE = new RegExp(
   'giu'
 );
 
+const STATUS_MONTH_STRIP_CACHE_MAX = 8192;
+const statusMonthStripCache = new Map<string, string>();
+
 /**
  * Removes embedded English or Bangla month names (and optional attached years)
  * from status-wise labels/categories while preserving clean normalized text,
  * fallback `'created = 0'`, and exact cohort/classification names.
  */
 export function stripMonthNamesFromStatusLabel(raw: string): string {
+  if (!raw) return '';
+  const cached = statusMonthStripCache.get(raw);
+  if (cached !== undefined) return cached;
+
   const normalized = normalizeWhitespace(raw);
-  if (!normalized) return '';
+  if (!normalized) {
+    if (statusMonthStripCache.size < STATUS_MONTH_STRIP_CACHE_MAX) {
+      statusMonthStripCache.set(raw, '');
+    }
+    return '';
+  }
   const lower = normalized.toLowerCase();
   if (
     isInternalCreateZeroStatus(normalized) ||
@@ -464,6 +475,9 @@ export function stripMonthNamesFromStatusLabel(raw: string): string {
     lower === 'acquisition customer' ||
     OLD_CUSTOMER_STATUS_SET.has(lower)
   ) {
+    if (statusMonthStripCache.size < STATUS_MONTH_STRIP_CACHE_MAX) {
+      statusMonthStripCache.set(raw, normalized);
+    }
     return normalized;
   }
 
@@ -479,7 +493,11 @@ export function stripMonthNamesFromStatusLabel(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  return cleaned || normalized;
+  const out = cleaned || normalized;
+  if (statusMonthStripCache.size < STATUS_MONTH_STRIP_CACHE_MAX) {
+    statusMonthStripCache.set(raw, out);
+  }
+  return out;
 }
 
 function isDuplicateCustomerStatusHeader(rawHeader: string): boolean {
@@ -627,23 +645,6 @@ export function applyCustomerStatusCrossCheck(
 
   const hasColdLookup = Boolean(allCityColdLookup && allCityColdLookup.size > 0);
   const hasMappedLookup = Boolean((lookup && lookup.size > 0) || hasColdLookup);
-  const lookupRowMapped = (rawMsisdn: string) => {
-    const mInt = normalizeValidMsisdn(rawMsisdn);
-    if (mInt !== null && lookup && lookup.has(mInt)) {
-      const mapped = normalizeWhitespace(lookup.get(mInt) ?? '');
-      return { found: Boolean(mapped), status: mapped || fallback };
-    }
-    return { found: false, status: fallback };
-  };
-  const lookupRowAllCityCold = (rawMsisdn: string) => {
-    if (!hasColdLookup) return { found: false, status: '' };
-    const mInt = normalizeValidMsisdn(rawMsisdn);
-    if (mInt !== null && allCityColdLookup!.has(mInt)) {
-      const lead = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '');
-      return { found: true, status: lead || fallback };
-    }
-    return { found: false, status: '' };
-  };
 
   let statusColIdxs = findAllCustomerStatusColIndices(headers);
   if (statusColIdxs.length === 0) {
@@ -657,10 +658,15 @@ export function applyCustomerStatusCrossCheck(
         for (let r = 0; r < rows.length; r++) {
           const row = rows[r];
           if (!row || isBlankRow(row)) continue;
-          const coldRes = lookupRowAllCityCold(row[msisdnColIdx] ?? '');
-          const rawStatus = coldRes.found
-            ? coldRes.status
-            : resolveCustomerStatusFromLookup(row[msisdnColIdx] ?? '', lookup, fallback);
+          const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
+          let rawStatus = fallback;
+          if (mInt !== null) {
+            if (hasColdLookup && allCityColdLookup!.has(mInt)) {
+              rawStatus = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '') || fallback;
+            } else if (lookup && lookup.has(mInt)) {
+              rawStatus = normalizeWhitespace(lookup.get(mInt) ?? '') || fallback;
+            }
+          }
           const nextStatus = stripMonthNamesFromStatusLabel(rawStatus) || fallback;
           const classified = computeFinalCustomerStatusCategory(nextStatus);
           for (let i = 0; i < finalCols.length; i++) {
@@ -694,12 +700,27 @@ export function applyCustomerStatusCrossCheck(
     for (let i = 0; i < statusColIdxs.length; i++) {
       existingStatuses.push(row[statusColIdxs[i]] ?? '');
     }
+    const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
     const outcome = resolveSharedFinalCustomerStatus({
       existingStatuses,
       hasMappedLookup,
-      lookupMapped: hasMappedLookup ? () => lookupRowMapped(row[msisdnColIdx] ?? '') : undefined,
+      lookupMapped: hasMappedLookup
+        ? () => {
+            if (mInt !== null && lookup && lookup.has(mInt)) {
+              const mapped = normalizeWhitespace(lookup.get(mInt) ?? '');
+              return { found: Boolean(mapped), status: mapped || fallback };
+            }
+            return { found: false, status: fallback };
+          }
+        : undefined,
       lookupAllCityCold: hasColdLookup
-        ? () => lookupRowAllCityCold(row[msisdnColIdx] ?? '')
+        ? () => {
+            if (mInt !== null && allCityColdLookup!.has(mInt)) {
+              const lead = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '');
+              return { found: true, status: lead || fallback };
+            }
+            return { found: false, status: '' };
+          }
         : undefined,
       fallback,
       normalizeStatus: stripMonthNamesFromStatusLabel,
@@ -866,6 +887,8 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
       }
     }
 
+    const mInt = msisdnColIdx >= 0 ? normalizeValidMsisdn(row[msisdnColIdx] ?? '') : null;
+
     const outcome = resolveSharedFinalCustomerStatus({
       existingStatuses: existingCandidates,
       hasMappedLookup: hasLookup,
@@ -874,7 +897,6 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
       lookupMapped:
         hasLookup && lookup && lookup.size > 0
           ? () => {
-              const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
               if (mInt !== null && lookup.has(mInt)) {
                 const mapped = normalizeWhitespace(lookup.get(mInt) ?? '');
                 return { found: Boolean(mapped), status: mapped || fallback };
@@ -884,7 +906,6 @@ export function ensureFinalColumnFirstInCustomerStatusDetails(
           : undefined,
       lookupAllCityCold: hasColdLookup
         ? () => {
-            const mInt = normalizeValidMsisdn(row[msisdnColIdx] ?? '');
             if (mInt !== null && allCityColdLookup!.has(mInt)) {
               const lead = normalizeWhitespace(allCityColdLookup!.get(mInt) ?? '');
               return { found: true, status: lead || fallback };
@@ -2480,6 +2501,7 @@ function consolidateDispositionColumns(
     if (isDispositionHeader(headers[i])) dispIndices.push(i);
   }
   if (dispIndices.length === 0) return false;
+  const dispCache = new Map<string, string>();
   let changed = false;
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r];
@@ -2488,7 +2510,13 @@ function consolidateDispositionColumns(
       const idx = dispIndices[d];
       const raw = row[idx] ?? '';
       if (!raw) continue;
-      const consolidated = resolveConsolidatedDisposition(raw, customMap);
+      let consolidated = dispCache.get(raw);
+      if (consolidated === undefined) {
+        consolidated = resolveConsolidatedDisposition(raw, customMap);
+        if (dispCache.size < 16384) {
+          dispCache.set(raw, consolidated);
+        }
+      }
       if (consolidated !== raw) {
         row[idx] = consolidated;
         changed = true;
@@ -2779,48 +2807,277 @@ function cellObjectToRawString(val: unknown): string {
   return String(val);
 }
 
-function extractSheetJsCell(
-  ws: Record<string, unknown>,
-  r: number,
-  c: number,
-  XLSX: typeof import('xlsx')
-): { rawStr: string; val: unknown; type?: string } {
-  let cellObj: { t?: string; v?: unknown; w?: string } | undefined = undefined;
+export interface ParsedTsSheetEntry {
+  sheetName: string;
+  sheetKey: string;
+  rawRows: number;
+  skippedEmptyRows: number;
+  grid: string[][];
+}
 
-  // 1. Check if worksheet is dense array-of-rows
-  if (Array.isArray((ws as unknown as Record<number, unknown>)[r])) {
-    cellObj = ((ws as unknown as Record<number, unknown[]>)[r])[c] as
-      | { t?: string; v?: unknown; w?: string }
-      | undefined;
-  } else if (
-    (ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })[
-      '!data'
-    ] &&
-    Array.isArray(
-      (ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> })[
-        '!data'
-      ]![r]
-    )
-  ) {
-    cellObj = (
-      ws as { '!data'?: Array<Array<{ t?: string; v?: unknown; w?: string } | undefined>> }
-    )['!data']![r]?.[c];
-  } else {
-    // 2. Standard sparse address key (e.g. A1, B2)
-    const addr = XLSX.utils.encode_cell({ r, c });
-    cellObj = ws[addr] as { t?: string; v?: unknown; w?: string } | undefined;
+type SheetJsCell = { t?: string; v?: unknown; w?: string };
+
+/**
+ * Shared pure workbook/CSV parser usable in both Web Workers and main thread.
+ * Uses SheetJS `dense: true` mode so rows are read directly without per-cell
+ * `encode_cell` string key allocations or wrapper objects.
+ */
+export async function parseSingleTsWorkbookFile(
+  file: File,
+  ext: 'xlsx' | 'xls' | 'csv',
+  libs: {
+    XLSX?: typeof import('xlsx') | null;
+    Papa?: typeof import('papaparse') | null;
+  },
+  onSubProgress?: (percent: number, approxRows?: number) => void,
+  signal?: AbortSignal,
+  yieldOnMainThread = false
+): Promise<ParsedTsSheetEntry[]> {
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Processing cancelled by user.', 'AbortError');
+    }
+  };
+  throwIfAborted();
+
+  const sheetsToAdd: ParsedTsSheetEntry[] = [];
+  const { XLSX, Papa } = libs;
+
+  if (ext === 'csv' && Papa) {
+    const text = await file.text();
+    throwIfAborted();
+    onSubProgress?.(20, 0);
+    if (yieldOnMainThread) {
+      await new Promise((r) => setTimeout(r, 0));
+      throwIfAborted();
+    }
+    const parsed = Papa.parse<string[]>(text, {
+      header: false,
+      skipEmptyLines: false,
+      dynamicTyping: false,
+    });
+    const allRows = parsed.data ?? [];
+    onSubProgress?.(40, 0);
+    const rawDataRows = Math.max(0, allRows.length - 1);
+    const grid: string[][] = [];
+    let lastEmit = performance.now();
+    for (let r = 0; r < allRows.length; r++) {
+      const row = allRows[r];
+      if (Array.isArray(row)) {
+        const len = row.length;
+        const normalizedRow = new Array<string>(len);
+        let nonEmpty = false;
+        for (let c = 0; c < len; c++) {
+          const v = normalizeWhitespace(row[c] ?? '');
+          normalizedRow[c] = v;
+          if (v !== '') nonEmpty = true;
+        }
+        if (nonEmpty) {
+          grid.push(normalizedRow);
+        }
+      }
+      if ((r & 4095) === 0 && performance.now() - lastEmit >= 75) {
+        throwIfAborted();
+        lastEmit = performance.now();
+        const subPct = 40 + (r / Math.max(1, allRows.length)) * 48;
+        onSubProgress?.(subPct, grid.length);
+        if (yieldOnMainThread) {
+          await new Promise((r) => setTimeout(r, 0));
+          throwIfAborted();
+        }
+      }
+    }
+    const parsedDataRows = Math.max(0, grid.length - 1);
+    const skippedEmpty = Math.max(0, rawDataRows - parsedDataRows);
+    sheetsToAdd.push({
+      sheetName: 'Customer Status Wise Details',
+      sheetKey: 'customerstatuswisedetails',
+      rawRows: rawDataRows,
+      skippedEmptyRows: skippedEmpty,
+      grid,
+    });
+    onSubProgress?.(92, parsedDataRows);
+    return sheetsToAdd;
   }
 
-  if (!cellObj || (cellObj.v === undefined && !cellObj.w)) {
-    return { rawStr: '', val: undefined, type: undefined };
+  if (XLSX) {
+    const buf = await file.arrayBuffer();
+    throwIfAborted();
+    onSubProgress?.(15, 0);
+    if (yieldOnMainThread) {
+      await new Promise((r) => setTimeout(r, 0));
+      throwIfAborted();
+    }
+    const wb = XLSX.read(buf, {
+      type: 'array',
+      dense: true,
+      cellDates: false,
+      cellText: true,
+      cellNF: true,
+      cellStyles: false,
+    });
+    throwIfAborted();
+    onSubProgress?.(30, 0);
+    if (yieldOnMainThread) {
+      await new Promise((r) => setTimeout(r, 0));
+      throwIfAborted();
+    }
+
+    const totalSheets = wb.SheetNames.length;
+    const seenKeysInFile = new Set<string>();
+    let lastEmit = performance.now();
+
+    for (let si = 0; si < totalSheets; si++) {
+      const rawSheetName = wb.SheetNames[si];
+      const ws = wb.Sheets[rawSheetName] as Record<string, unknown> | undefined;
+      if (!ws || !ws['!ref']) {
+        continue;
+      }
+      const rng = XLSX.utils.decode_range(ws['!ref'] as string);
+      const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
+      if (colCount === 0 || rng.e.r < rng.s.r) continue;
+
+      const denseTable = ws['!data'] as Array<Array<SheetJsCell | undefined>> | undefined;
+      const readCell = (
+        denseRow: Array<SheetJsCell | undefined> | undefined,
+        r: number,
+        c: number
+      ): SheetJsCell | undefined => {
+        if (denseTable) return denseRow?.[c];
+        const indexedRow = (ws as unknown as Record<number, SheetJsCell[] | undefined>)[r];
+        if (Array.isArray(indexedRow)) return indexedRow[c];
+        return ws[XLSX.utils.encode_cell({ r, c })] as SheetJsCell | undefined;
+      };
+
+      const cellRawText = (cellObj: SheetJsCell | undefined): string => {
+        if (!cellObj || (cellObj.v === undefined && !cellObj.w)) return '';
+        return cellObj.w !== undefined && cellObj.w !== ''
+          ? cellObj.w
+          : cellObjectToRawString(cellObj.v);
+      };
+
+      // Probe for best header row in the first 4 rows to skip any title or banner metadata
+      let startR = rng.s.r;
+      let bestHeaderRow = startR;
+      let bestHeaderCount = 0;
+      for (let testR = startR; testR <= Math.min(startR + 3, rng.e.r); testR++) {
+        const denseRow = denseTable ? denseTable[testR] : undefined;
+        let count = 0;
+        for (let c = 0; c < colCount; c++) {
+          const rawStr = cellRawText(readCell(denseRow, testR, rng.s.c + c));
+          if (rawStr.trim()) count++;
+        }
+        if (count > bestHeaderCount) {
+          bestHeaderCount = count;
+          bestHeaderRow = testR;
+        }
+      }
+      startR = bestHeaderRow;
+
+      const headerDenseRow = denseTable ? denseTable[startR] : undefined;
+      const headerRowArr = new Array<string>(colCount);
+      for (let c = 0; c < colCount; c++) {
+        headerRowArr[c] = cellRawText(readCell(headerDenseRow, startR, rng.s.c + c)).trim();
+      }
+      const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
+      const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
+
+      const rawDataRows = Math.max(0, rng.e.r - startR);
+      const grid: string[][] = [headerRowArr];
+      let skippedEmpty = 0;
+      const startCol = rng.s.c;
+
+      for (let r = startR + 1; r <= rng.e.r; r++) {
+        const denseRow = denseTable ? denseTable[r] : undefined;
+        const outRow = new Array<string>(colCount);
+        let hasVal = false;
+        for (let c = 0; c < colCount; c++) {
+          const cellObj = denseTable
+            ? denseRow?.[startCol + c]
+            : readCell(undefined, r, startCol + c);
+          if (!cellObj || (cellObj.v === undefined && !cellObj.w)) {
+            outRow[c] = '';
+            continue;
+          }
+          const val = cellObj.v;
+          const type = cellObj.t;
+          const rawStr =
+            cellObj.w !== undefined && cellObj.w !== ''
+              ? cellObj.w
+              : cellObjectToRawString(val);
+          let strVal = '';
+          if (colIsDur[c] && type === 'n' && typeof val === 'number') {
+            if (val >= 0 && val < 1) {
+              strVal = String(Math.round(val * 86_400));
+            } else if (rawStr && (rawStr.includes(':') || rawStr.includes('-'))) {
+              const secs = parseDurationOrSecondsInt(rawStr);
+              strVal = secs !== null ? String(secs) : normalizeWhitespace(rawStr);
+            } else {
+              strVal = normalizeWhitespace(cellObjectToRawString(val));
+            }
+          } else if (colIsMsisdn[c]) {
+            if (type === 'n' && typeof val === 'number') {
+              strVal = normalizeValidMsisdnString(val);
+            } else {
+              strVal = normalizeValidMsisdnString(
+                rawStr !== '' ? rawStr : cellObjectToRawString(val)
+              );
+            }
+          } else if (rawStr !== '') {
+            strVal = normalizeWhitespace(rawStr);
+          } else {
+            strVal = normalizeWhitespace(cellObjectToRawString(val));
+          }
+          if (strVal !== '') hasVal = true;
+          outRow[c] = strVal;
+        }
+        if (hasVal) {
+          grid.push(outRow);
+        } else {
+          skippedEmpty++;
+        }
+        if ((r & 2047) === 0 && performance.now() - lastEmit >= 75) {
+          throwIfAborted();
+          lastEmit = performance.now();
+          const sheetFrac =
+            (si + (r - startR) / Math.max(1, rawDataRows)) / Math.max(1, totalSheets);
+          const subPct = Math.min(88, 30 + sheetFrac * 58);
+          onSubProgress?.(subPct, grid.length - 1);
+          if (yieldOnMainThread) {
+            await new Promise((r) => setTimeout(r, 0));
+            throwIfAborted();
+          }
+        }
+      }
+
+      const { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
+      // Exclude redundant "Previous Call Details" tab (keep "Previous Day Call Details" instead).
+      if (canonicalKey === 'previouscalldetails') {
+        continue;
+      }
+      // Deduplicate normalized keys inside the same workbook (e.g., SBO + SBU Wise Summary).
+      if (seenKeysInFile.has(canonicalKey)) {
+        continue;
+      }
+      seenKeysInFile.add(canonicalKey);
+
+      sheetsToAdd.push({
+        sheetName: canonicalName,
+        sheetKey: canonicalKey,
+        rawRows: rawDataRows,
+        skippedEmptyRows: skippedEmpty,
+        grid,
+      });
+      const sheetPct = 30 + ((si + 1) / Math.max(1, totalSheets)) * 60;
+      onSubProgress?.(sheetPct, Math.max(0, grid.length - 1));
+      if (yieldOnMainThread) {
+        await new Promise((r) => setTimeout(r, 0));
+        throwIfAborted();
+      }
+    }
   }
 
-  const rawStr =
-    cellObj.w !== undefined && cellObj.w !== ''
-      ? cellObj.w
-      : cellObjectToRawString(cellObj.v);
-
-  return { rawStr, val: cellObj.v, type: cellObj.t };
+  return sheetsToAdd;
 }
 
 export interface TsFileStat {
@@ -2946,25 +3203,6 @@ export async function processAndCombineTsWorkbooks(
     };
   }
 
-  const needsXlsx = eligibleFiles.some(({ item }) => item.ext === 'xlsx' || item.ext === 'xls');
-  const needsCsv = eligibleFiles.some(({ item }) => item.ext === 'csv');
-
-  const [XLSXMod, PapaMod] = await Promise.all([
-    needsXlsx ? import('xlsx') : Promise.resolve(null),
-    needsCsv ? import('papaparse') : Promise.resolve(null),
-  ]);
-
-  const XLSX = XLSXMod
-    ? (XLSXMod as unknown as { utils?: unknown }).utils
-      ? XLSXMod
-      : (XLSXMod as unknown as { default: typeof import('xlsx') }).default
-    : null;
-  const Papa = PapaMod
-    ? typeof (PapaMod as unknown as { parse?: unknown }).parse === 'function'
-      ? PapaMod
-      : (PapaMod as unknown as { default: typeof import('papaparse') }).default
-    : null;
-
   interface Accumulator {
     name: string;
     normalizedKey: string;
@@ -2986,223 +3224,52 @@ export async function processAndCombineTsWorkbooks(
   const matchedFileDates: TsMatchedFileMetadata[] = [];
   let totalTargetRowsLoaded = 0;
 
-  for (let fi = 0; fi < eligibleFiles.length; fi++) {
-    throwIfAborted();
+  const filePercents = new Float64Array(eligibleFiles.length);
+  const fileApproxRows = new Float64Array(eligibleFiles.length);
+  const totalBytesAll = Math.max(
+    1,
+    eligibleFiles.reduce((sum, e) => sum + Math.max(100_000, e.item.size), 0)
+  );
+  let lastProgressDispatch = 0;
+  let activeFileLabel = eligibleFiles[0]?.item.fileName ?? '';
+  let filesCompletedCount = 0;
+
+  const emitAggregateProgress = (force = false) => {
+    if (signal?.aborted) return;
+    const now = performance.now();
+    if (!force && now - lastProgressDispatch < 80) return;
+    lastProgressDispatch = now;
+
+    let doneWeight = 0;
+    let approxTotal = 0;
+    for (let i = 0; i < eligibleFiles.length; i++) {
+      const w = Math.max(100_000, eligibleFiles[i].item.size);
+      doneWeight += (filePercents[i] / 100) * w;
+      approxTotal += fileApproxRows[i];
+    }
+    const overallPct = Math.min(
+      95,
+      Math.round((doneWeight / totalBytesAll) * 92 * 100) / 100
+    );
+    onProgress?.({
+      phase:
+        filesCompletedCount >= eligibleFiles.length
+          ? 'Combining & cross-checking sheets…'
+          : `Processing ${Math.min(filesCompletedCount + 1, eligibleFiles.length)}/${eligibleFiles.length} files…`,
+      fileIndex: Math.min(eligibleFiles.length, Math.max(1, filesCompletedCount + 1)),
+      totalFiles: eligibleFiles.length,
+      fileName: activeFileLabel,
+      percent: overallPct,
+      rowsLoaded: Math.max(totalTargetRowsLoaded, Math.round(approxTotal)),
+    });
+  };
+
+  const mergeParsedFileAt = (
+    fi: number,
+    sheetsToAdd: ParsedTsSheetEntry[],
+    fileError: string | null
+  ) => {
     const { item, parsed: parsedFileDate } = eligibleFiles[fi];
-    const fileStartOverall = (fi / eligibleFiles.length) * 90;
-    const fileSpanOverall = 90 / eligibleFiles.length;
-    const emitSubProgress = (subPctRaw: number, approxRows = 0) => {
-      if (signal?.aborted) return;
-      const subPct = Math.min(99.99, Math.max(0, Math.round(subPctRaw * 100) / 100));
-      const overallPct = Math.min(
-        92,
-        Math.round((fileStartOverall + (subPct / 100) * fileSpanOverall) * 100) / 100
-      );
-      onFileProgress?.(item.id, { percent: subPct, status: 'processing', rows: approxRows > 0 ? approxRows : undefined });
-      onProgress?.({
-        phase: `Reading ${item.fileName}…`,
-        fileIndex: fi + 1,
-        totalFiles: eligibleFiles.length,
-        fileName: item.fileName,
-        percent: overallPct,
-        rowsLoaded: totalTargetRowsLoaded + approxRows,
-      });
-    };
-
-    emitSubProgress(5, 0);
-    await new Promise((r) => setTimeout(r, 0));
-    throwIfAborted();
-
-    interface ParsedSheetEntry {
-      sheetName: string;
-      sheetKey: string;
-      rawRows: number;
-      skippedEmptyRows: number;
-      grid: string[][];
-    }
-
-    const sheetsToAdd: ParsedSheetEntry[] = [];
-    let fileError: string | null = null;
-
-    try {
-      if (item.ext === 'csv' && Papa) {
-        const text = await item.file.text();
-        emitSubProgress(20, 0);
-        await new Promise((r) => setTimeout(r, 0));
-        const parsed = Papa.parse<string[]>(text, {
-          header: false,
-          skipEmptyLines: false,
-          dynamicTyping: false,
-        });
-        const allRows = parsed.data ?? [];
-        emitSubProgress(40, 0);
-        const rawDataRows = Math.max(0, allRows.length - 1);
-        const grid: string[][] = [];
-        let lastYield = performance.now();
-        for (let r = 0; r < allRows.length; r++) {
-          const row = allRows[r];
-          if (Array.isArray(row)) {
-            const normalizedRow = row.map((c) => normalizeWhitespace(c ?? ''));
-            if (normalizedRow.some((c) => c !== '')) {
-              grid.push(normalizedRow);
-            }
-          }
-          if ((r & 4095) === 0 && performance.now() - lastYield >= 60) {
-            throwIfAborted();
-            lastYield = performance.now();
-            const subPct = 40 + (r / Math.max(1, allRows.length)) * 45;
-            emitSubProgress(subPct, grid.length);
-            await new Promise((r) => setTimeout(r, 0));
-            throwIfAborted();
-          }
-        }
-        const parsedDataRows = Math.max(0, grid.length - 1);
-        const skippedEmpty = Math.max(0, rawDataRows - parsedDataRows);
-        sheetsToAdd.push({
-          sheetName: 'Customer Status Wise Details',
-          sheetKey: 'customerstatuswisedetails',
-          rawRows: rawDataRows,
-          skippedEmptyRows: skippedEmpty,
-          grid,
-        });
-        emitSubProgress(88, parsedDataRows);
-      } else if (XLSX) {
-        const buf = await item.file.arrayBuffer();
-        emitSubProgress(15, 0);
-        await new Promise((r) => setTimeout(r, 0));
-        const wb = XLSX.read(buf, {
-          type: 'array',
-          cellDates: false,
-          cellText: true,
-          cellNF: true,
-          cellStyles: false,
-        });
-        emitSubProgress(28, 0);
-        await new Promise((r) => setTimeout(r, 0));
-        const totalSheets = wb.SheetNames.length;
-        const seenKeysInFile = new Set<string>();
-        let lastRowYield = performance.now();
-        for (let si = 0; si < totalSheets; si++) {
-          const rawSheetName = wb.SheetNames[si];
-          const ws = wb.Sheets[rawSheetName];
-          if (!ws || !ws['!ref']) {
-            console.warn(
-              `[TS Call Details] Skipping empty/no-ref sheet "${rawSheetName}" in ${item.fileName}`
-            );
-            continue;
-          }
-          const rng = XLSX.utils.decode_range(ws['!ref']);
-          const colCount = Math.max(0, rng.e.c - rng.s.c + 1);
-          if (colCount === 0 || rng.e.r < rng.s.r) continue;
-
-          // Probe for best header row in the first 4 rows to skip any title or banner metadata
-          let startR = rng.s.r;
-          let bestHeaderRow = startR;
-          let bestHeaderCount = 0;
-          for (let testR = startR; testR <= Math.min(startR + 3, rng.e.r); testR++) {
-            let count = 0;
-            for (let c = 0; c < colCount; c++) {
-              const { rawStr } = extractSheetJsCell(ws, testR, rng.s.c + c, XLSX);
-              if (rawStr.trim()) count++;
-            }
-            if (count > bestHeaderCount) {
-              bestHeaderCount = count;
-              bestHeaderRow = testR;
-            }
-          }
-          startR = bestHeaderRow;
-
-          const headerRowArr: string[] = [];
-          for (let c = 0; c < colCount; c++) {
-            const { rawStr } = extractSheetJsCell(ws, startR, rng.s.c + c, XLSX);
-            headerRowArr.push(rawStr.trim());
-          }
-          const colIsDur = headerRowArr.map((h) => isDurationHeaderName(h));
-          const colIsMsisdn = headerRowArr.map((h) => isMsisdnHeader(h));
-
-          const rawDataRows = Math.max(0, rng.e.r - startR);
-          const grid: string[][] = [headerRowArr];
-          let skippedEmpty = 0;
-          for (let r = startR + 1; r <= rng.e.r; r++) {
-            const outRow = new Array<string>(colCount);
-            let hasVal = false;
-            for (let c = 0; c < colCount; c++) {
-              const { rawStr, val, type } = extractSheetJsCell(ws, r, rng.s.c + c, XLSX);
-              let strVal = '';
-              if (colIsDur[c] && type === 'n' && typeof val === 'number') {
-                if (val >= 0 && val < 1) {
-                  strVal = String(Math.round(val * 86_400));
-                } else if (rawStr && (rawStr.includes(':') || rawStr.includes('-'))) {
-                  const secs = parseDurationOrSecondsInt(rawStr);
-                  strVal = secs !== null ? String(secs) : normalizeWhitespace(rawStr);
-                } else {
-                  strVal = normalizeWhitespace(cellObjectToRawString(val));
-                }
-              } else if (colIsMsisdn[c]) {
-                if (type === 'n' && typeof val === 'number') {
-                  strVal = normalizeValidMsisdnString(val);
-                } else {
-                  strVal = normalizeValidMsisdnString(rawStr !== '' ? rawStr : cellObjectToRawString(val));
-                }
-              } else if (rawStr !== '') {
-                strVal = normalizeWhitespace(rawStr);
-              } else {
-                strVal = normalizeWhitespace(cellObjectToRawString(val));
-              }
-              if (strVal !== '') hasVal = true;
-              outRow[c] = strVal;
-            }
-            if (hasVal) {
-              grid.push(outRow);
-            } else {
-              skippedEmpty++;
-            }
-            if ((r & 2047) === 0 && performance.now() - lastRowYield >= 60) {
-              throwIfAborted();
-              lastRowYield = performance.now();
-              const sheetFrac = (si + (r - startR) / Math.max(1, rawDataRows)) / Math.max(1, totalSheets);
-              const subPct = Math.min(86, 28 + sheetFrac * 58);
-              emitSubProgress(subPct, grid.length - 1);
-              await new Promise((r) => setTimeout(r, 0));
-              throwIfAborted();
-            }
-          }
-
-          const { canonicalName, canonicalKey } = canonicalizeTsSheetName(rawSheetName, totalSheets);
-          // Exclude redundant "Previous Call Details" tab (keep "Previous Day Call Details" instead).
-          if (canonicalKey === 'previouscalldetails') {
-            continue;
-          }
-          // Deduplicate normalized keys inside the same workbook (e.g., SBO + SBU Wise Summary).
-          if (seenKeysInFile.has(canonicalKey)) {
-            console.warn(
-              `[TS Call Details] Skipping duplicate tab "${rawSheetName}" (normalized key "${canonicalKey}") in ${item.fileName}`
-            );
-            continue;
-          }
-          seenKeysInFile.add(canonicalKey);
-
-          sheetsToAdd.push({
-            sheetName: canonicalName,
-            sheetKey: canonicalKey,
-            rawRows: rawDataRows,
-            skippedEmptyRows: skippedEmpty,
-            grid,
-          });
-          const sheetPct = 28 + ((si + 1) / Math.max(1, totalSheets)) * 60;
-          emitSubProgress(sheetPct, Math.max(0, grid.length - 1));
-          await new Promise((r) => setTimeout(r, 0));
-          throwIfAborted();
-        }
-      }
-    } catch (err) {
-      if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) {
-        throw err;
-      }
-      fileError = err instanceof Error ? err.message : String(err);
-      console.error(`[TS Call Details] Error reading file ${item.fileName}:`, err);
-    }
-
     const perSheetCounts: TsFileStat['perSheetCounts'] = [];
     let allSheetsTotalRows = 0;
 
@@ -3274,6 +3341,27 @@ export async function processAndCombineTsWorkbooks(
       for (let r = 1; r < grid.length; r++) {
         const srcRow = grid[r];
         if (!srcRow || srcRow.length === 0) continue;
+        if (exactMatch && srcRow.length === targetWidth) {
+          // Zero-copy push: srcRow already owns its backing array exclusively for this merge
+          let hasAnyValue = false;
+          for (let c = 0; c < targetWidth; c++) {
+            const v = srcRow[c];
+            if (v !== '') {
+              hasAnyValue = true;
+              if (acc.sampleValues[c].length < 300) acc.sampleValues[c].push(v);
+            }
+          }
+          if (hasAnyValue) {
+            acc.rows.push(srcRow);
+            acc.parsedRowCount++;
+            sheetRowsFromFile++;
+            allSheetsTotalRows++;
+          } else {
+            acc.skippedEmptyRows++;
+          }
+          continue;
+        }
+
         let hasAnyValue = false;
         const outRow = new Array<string>(targetWidth).fill('');
         if (exactMatch) {
@@ -3331,6 +3419,7 @@ export async function processAndCombineTsWorkbooks(
     const thisFileTargetRows = targetEntry ? targetEntry.parsedRows : 0;
     totalTargetRowsLoaded += thisFileTargetRows;
     fileRowCounts[item.id] = thisFileTargetRows;
+    fileApproxRows[fi] = thisFileTargetRows;
 
     const statStatus = fileError
       ? 'error'
@@ -3365,21 +3454,238 @@ export async function processAndCombineTsWorkbooks(
       rowsParsed: thisFileTargetRows,
     });
 
+    filePercents[fi] = 100;
+    filesCompletedCount++;
     onFileProgress?.(item.id, {
       percent: 100,
       status: statStatus === 'error' ? 'error' : 'done',
       rows: thisFileTargetRows,
       error: fileError ?? undefined,
     });
+    emitAggregateProgress(true);
+  };
 
-    onProgress?.({
-      phase: `Loaded ${item.fileName}`,
-      fileIndex: fi + 1,
-      totalFiles: eligibleFiles.length,
-      fileName: item.fileName,
-      percent: Math.round(((fi + 1) / eligibleFiles.length) * 95 * 100) / 100,
-      rowsLoaded: totalTargetRowsLoaded,
-    });
+  interface CompletedFilePayload {
+    sheetsToAdd: ParsedTsSheetEntry[];
+    fileError: string | null;
+  }
+
+  const completedQueue = new Array<CompletedFilePayload | undefined>(eligibleFiles.length);
+  let nextMergeIdx = 0;
+
+  const flushContiguousMerges = () => {
+    while (nextMergeIdx < eligibleFiles.length && completedQueue[nextMergeIdx] !== undefined) {
+      const payload = completedQueue[nextMergeIdx]!;
+      completedQueue[nextMergeIdx] = undefined;
+      mergeParsedFileAt(nextMergeIdx, payload.sheetsToAdd, payload.fileError);
+      nextMergeIdx++;
+    }
+  };
+
+  let workersUsed = false;
+  if (typeof Worker !== 'undefined') {
+    const cores =
+      typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : 4;
+    const poolSize =
+      eligibleFiles.length === 1
+        ? 1
+        : Math.max(1, Math.min(Math.max(2, cores - 1), 6, eligibleFiles.length));
+
+    const workers: Worker[] = [];
+    try {
+      for (let i = 0; i < poolSize; i++) {
+        workers.push(
+          new Worker(new URL('../workers/tsCallDetailsWorker.ts', import.meta.url), {
+            type: 'module',
+          })
+        );
+      }
+      workersUsed = true;
+    } catch {
+      for (const w of workers) {
+        try {
+          w.terminate();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      workers.length = 0;
+    }
+
+    if (workersUsed && workers.length > 0) {
+      const pendingTasks = new Map<
+        number,
+        {
+          fi: number;
+          resolve: (res: CompletedFilePayload) => void;
+          reject: (err: unknown) => void;
+        }
+      >();
+      let nextTaskId = 1;
+      let cursor = 0;
+
+      const terminateAllWorkers = () => {
+        for (const w of workers) {
+          w.onmessage = null;
+          w.onerror = null;
+          try {
+            w.terminate();
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      };
+
+      const onAbort = () => {
+        terminateAllWorkers();
+        const abortErr = new DOMException('Processing cancelled by user.', 'AbortError');
+        pendingTasks.forEach((entry) => entry.reject(abortErr));
+        pendingTasks.clear();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      for (const worker of workers) {
+        worker.onmessage = (e: MessageEvent) => {
+          if (signal?.aborted) return;
+          const msg = e.data;
+          if (!msg) return;
+          const taskEntry = pendingTasks.get(msg.taskId);
+          if (!taskEntry) return;
+
+          if (msg.type === 'PROGRESS') {
+            const { fi } = taskEntry;
+            const item = eligibleFiles[fi].item;
+            const subPct = Math.min(99, Math.max(2, Number(msg.percent) || 0));
+            const approxRows = Math.max(0, Number(msg.approxRows) || 0);
+            filePercents[fi] = subPct;
+            fileApproxRows[fi] = Math.max(fileApproxRows[fi], approxRows);
+            activeFileLabel = item.fileName;
+            onFileProgress?.(item.id, {
+              percent: Math.round(subPct * 100) / 100,
+              status: 'processing',
+              rows: approxRows > 0 ? approxRows : undefined,
+            });
+            emitAggregateProgress(false);
+          } else if (msg.type === 'DONE') {
+            pendingTasks.delete(msg.taskId);
+            taskEntry.resolve({
+              sheetsToAdd: (msg.sheetsToAdd as ParsedTsSheetEntry[]) ?? [],
+              fileError: (msg.error as string | null) ?? null,
+            });
+          }
+        };
+        worker.onerror = (err) => {
+          if (signal?.aborted) return;
+          const message = err?.message || 'Worker error while reading Call Details file.';
+          pendingTasks.forEach((entry, tid) => {
+            pendingTasks.delete(tid);
+            entry.resolve({ sheetsToAdd: [], fileError: message });
+          });
+        };
+      }
+
+      const runWorkerLoop = async (worker: Worker) => {
+        while (!signal?.aborted && cursor < eligibleFiles.length) {
+          const fi = cursor++;
+          const { item } = eligibleFiles[fi];
+          const taskId = nextTaskId++;
+          activeFileLabel = item.fileName;
+          filePercents[fi] = 4;
+          onFileProgress?.(item.id, { percent: 4, status: 'processing' });
+          emitAggregateProgress(false);
+
+          const res = await new Promise<CompletedFilePayload>((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new DOMException('Processing cancelled by user.', 'AbortError'));
+              return;
+            }
+            pendingTasks.set(taskId, { fi, resolve, reject });
+            worker.postMessage({
+              type: 'PARSE_TS_FILE',
+              taskId,
+              file: item.file,
+              ext: item.ext,
+            });
+          });
+
+          throwIfAborted();
+          completedQueue[fi] = res;
+          flushContiguousMerges();
+        }
+      };
+
+      try {
+        await Promise.all(workers.map((w) => runWorkerLoop(w)));
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        terminateAllWorkers();
+      }
+      throwIfAborted();
+    }
+  }
+
+  if (!workersUsed) {
+    const needsXlsx = eligibleFiles.some(({ item }) => item.ext === 'xlsx' || item.ext === 'xls');
+    const needsCsv = eligibleFiles.some(({ item }) => item.ext === 'csv');
+
+    const [XLSXMod, PapaMod] = await Promise.all([
+      needsXlsx ? import('xlsx') : Promise.resolve(null),
+      needsCsv ? import('papaparse') : Promise.resolve(null),
+    ]);
+
+    const XLSX = XLSXMod
+      ? (XLSXMod as unknown as { utils?: unknown }).utils
+        ? XLSXMod
+        : (XLSXMod as unknown as { default: typeof import('xlsx') }).default
+      : null;
+    const Papa = PapaMod
+      ? typeof (PapaMod as unknown as { parse?: unknown }).parse === 'function'
+        ? PapaMod
+        : (PapaMod as unknown as { default: typeof import('papaparse') }).default
+      : null;
+
+    for (let fi = 0; fi < eligibleFiles.length; fi++) {
+      throwIfAborted();
+      const { item } = eligibleFiles[fi];
+      activeFileLabel = item.fileName;
+      filePercents[fi] = 5;
+      onFileProgress?.(item.id, { percent: 5, status: 'processing' });
+      emitAggregateProgress(false);
+
+      let sheetsToAdd: ParsedTsSheetEntry[] = [];
+      let fileError: string | null = null;
+      try {
+        sheetsToAdd = await parseSingleTsWorkbookFile(
+          item.file,
+          item.ext,
+          { XLSX, Papa },
+          (subPctRaw, approxRows = 0) => {
+            if (signal?.aborted) return;
+            const subPct = Math.min(99, Math.max(5, Math.round(subPctRaw * 100) / 100));
+            filePercents[fi] = subPct;
+            fileApproxRows[fi] = Math.max(fileApproxRows[fi], approxRows);
+            onFileProgress?.(item.id, {
+              percent: subPct,
+              status: 'processing',
+              rows: approxRows > 0 ? approxRows : undefined,
+            });
+            emitAggregateProgress(false);
+          },
+          signal,
+          true
+        );
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) {
+          throw err;
+        }
+        fileError = err instanceof Error ? err.message : String(err);
+        console.error(`[TS Call Details] Error reading file ${item.fileName}:`, err);
+      }
+
+      mergeParsedFileAt(fi, sheetsToAdd, fileError);
+    }
   }
 
   // Render ONLY exact imported sheets (no synthetic tabs, no redundant "Previous Call Details",
