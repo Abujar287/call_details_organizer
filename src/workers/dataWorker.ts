@@ -6624,6 +6624,10 @@ interface ReferenceFileLookup {
   leadSourceHeader?: string;
   orderCountNonNullCount: number;
   tsOrderNonNullCount: number;
+  onlyTelesalesMonthlyNums: Map<string, number>;
+  onlyTelesalesMonthlyStrs: Map<string, number>;
+  onlyTelesalesAllNums: Map<number, number>;
+  onlyTelesalesAllStrs: Map<number, number>;
 }
 
 const referenceLookups: Record<ReferenceFileRole, ReferenceFileLookup | null> = {
@@ -7101,6 +7105,93 @@ function lookupRefString(
   return ref.strTable[id] ?? '';
 }
 
+function normalizeMonthToYYYYMM(raw: string): string {
+  if (!raw) return '';
+  const s = raw.trim();
+  if (/^\d{4}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}\/\d{2}$/.test(s)) return s.replace('/', '-');
+  const lower = s.toLowerCase();
+  const monthsMap: Record<string, string> = {
+    jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+    jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+    january: '01', february: '02', march: '03', april: '04', june: '06',
+    july: '07', august: '08', september: '09', october: '10', november: '11', december: '12'
+  };
+  for (const mName in monthsMap) {
+    if (lower.includes(mName)) {
+      const yearMatch = s.match(/\b(20\d{2}|19\d{2})\b/);
+      if (yearMatch) {
+        return `${yearMatch[1]}-${monthsMap[mName]}`;
+      }
+    }
+  }
+  const dt = new Date(s);
+  if (!isNaN(dt.getTime())) {
+    const y = dt.getUTCFullYear();
+    const m = dt.getUTCMonth() + 1;
+    if (y >= 1900 && y <= 2100) {
+      return `${y}-${pad2(m)}`;
+    }
+  }
+  return s;
+}
+
+function getActiveTargetMonthsFromStore(store: CustomerMappingStore): string[] {
+  const months = new Set<string>();
+  const minDate = store.stats.recentRangeMinDate;
+  const maxDate = store.stats.recentRangeMaxDate;
+  if (minDate && minDate.length >= 7) {
+    months.add(minDate.slice(0, 7));
+  }
+  if (maxDate && maxDate.length >= 7) {
+    months.add(maxDate.slice(0, 7));
+  }
+  if (months.size === 0) {
+    const now = new Date();
+    months.add(`${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}`);
+  }
+  return Array.from(months);
+}
+
+function lookupNumFromRefMonthly(
+  ref: ReferenceFileLookup,
+  keys: { num: number | null; str: string | null; tail: number | null },
+  yyyymm: string
+): number | undefined {
+  if (keys.num !== null) {
+    const hit = ref.onlyTelesalesMonthlyNums.get(`${keys.num}__${yyyymm}`);
+    if (hit !== undefined) return hit;
+  }
+  if (keys.str !== null) {
+    const hit = ref.onlyTelesalesMonthlyStrs.get(`${keys.str}__${yyyymm}`);
+    if (hit !== undefined) return hit;
+  }
+  if (keys.tail !== null) {
+    const hit = ref.onlyTelesalesMonthlyNums.get(`${keys.tail}__${yyyymm}`);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+function lookupNumFromRefAllOrders(
+  ref: ReferenceFileLookup,
+  keys: { num: number | null; str: string | null; tail: number | null }
+): number | undefined {
+  if (keys.num !== null) {
+    const hit = ref.onlyTelesalesAllNums.get(keys.num);
+    if (hit !== undefined) return hit;
+  }
+  if (keys.str !== null) {
+    const hit = ref.onlyTelesalesAllStrs.get(keys.str);
+    if (hit !== undefined) return hit;
+  }
+  if (keys.tail !== null) {
+    const hit = ref.onlyTelesalesAllNums.get(keys.tail);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
 function resolveJoinedFieldsForRow(
   store: CustomerMappingStore,
   idx: number
@@ -7124,7 +7215,7 @@ function resolveJoinedFieldsForRow(
   const mcRef = referenceLookups.mainCohort;
   const accRef = referenceLookups.allCityCold;
 
-  const hasAnyRef = ordRef !== null || mcRef !== null || accRef !== null;
+  const kamOrdRef = referenceLookups.only_telesales_and_kam_order;
   let orderCountNum: number | null = null;
   let tsOrderNum: number | null = null;
   let customerStatusDetails = 'Created=0';
@@ -7133,44 +7224,26 @@ function resolveJoinedFieldsForRow(
   let coldLeadSource = '';
   let refDndStatus = '';
 
+  const keys = getLookupKeysForStoreRow(store, idx);
+
+  if (kamOrdRef) {
+    const activeMonths = getActiveTargetMonthsFromStore(store);
+    for (let m = 0; m < activeMonths.length; m++) {
+      const yyyymm = activeMonths[m];
+      const v = lookupNumFromRefMonthly(kamOrdRef, keys, yyyymm);
+      if (v !== undefined && v !== null) {
+        tsOrderNum = v;
+        break;
+      }
+    }
+    const ordVal = lookupNumFromRefAllOrders(kamOrdRef, keys);
+    if (ordVal !== undefined && ordVal !== null) {
+      orderCountNum = ordVal;
+    }
+  }
+
   if (hasAnyRef) {
-    const keys = getLookupKeysForStoreRow(store, idx);
 
-    // Order_Count: 1st check Main Cohort, fallback to Ordered or All City Cold
-    if (mcRef && (mcRef.orderCountNums.size > 0 || mcRef.orderCountStrs.size > 0)) {
-      const v = lookupNumFromRef(mcRef.orderCountNums, mcRef.orderCountStrs, keys);
-      if (v !== undefined) orderCountNum = v;
-    }
-    if (orderCountNum === null) {
-      const fallbackRefs = [ordRef, accRef];
-      for (let i = 0; i < fallbackRefs.length; i++) {
-        const ref = fallbackRefs[i];
-        if (!ref || (ref.orderCountNums.size === 0 && ref.orderCountStrs.size === 0)) continue;
-        const v = lookupNumFromRef(ref.orderCountNums, ref.orderCountStrs, keys);
-        if (v !== undefined) {
-          orderCountNum = v;
-          break;
-        }
-      }
-    }
-
-    // TS_Order: 1st check Main Cohort, fallback to Ordered or All City Cold
-    if (mcRef && (mcRef.tsOrderNums.size > 0 || mcRef.tsOrderStrs.size > 0)) {
-      const v = lookupNumFromRef(mcRef.tsOrderNums, mcRef.tsOrderStrs, keys);
-      if (v !== undefined) tsOrderNum = v;
-    }
-    if (tsOrderNum === null) {
-      const fallbackRefs = [ordRef, accRef];
-      for (let i = 0; i < fallbackRefs.length; i++) {
-        const ref = fallbackRefs[i];
-        if (!ref || (ref.tsOrderNums.size === 0 && ref.tsOrderStrs.size === 0)) continue;
-        const v = lookupNumFromRef(ref.tsOrderNums, ref.tsOrderStrs, keys);
-        if (v !== undefined) {
-          tsOrderNum = v;
-          break;
-        }
-      }
-    }
 
     // Main Cohort Customer_Status_Details & Lead_Source
     if (mcRef) {
@@ -11728,6 +11801,18 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
   const dndStatusStrs = new Map<string, number>();
   const leadStatusCounts = new Map<string, number>();
 
+  const MONTH_ALIASES = new Set(['month', 'monthname', 'calmonth', 'callmonth', 'period', 'date', 'monthyear', 'mth', 'billingmonth']);
+  const ORDER_COUNT_MONTH_ALIASES = new Set(['order_count(month)', 'ordercountmonth', 'order_count', 'ordercount', 'ts_order', 'tsorder', 'tsplaced', 'order', 'orders', 'order_cnt', 'ordercnt']);
+  const ALL_ORDER_ALIASES = new Set(['all_order', 'allorder', 'total_order', 'totalorder', 'order_count', 'ordercount', 'orders', 'lifetime_order', 'lifetimeorder']);
+
+  let monthColIdx = -1;
+  let orderCountMonthColIdx = -1;
+  let allOrderColIdx = -1;
+  const onlyTelesalesMonthlyNums = new Map<string, number>();
+  const onlyTelesalesMonthlyStrs = new Map<string, number>();
+  const onlyTelesalesAllNums = new Map<number, number>();
+  const onlyTelesalesAllStrs = new Map<string, number>();
+
   let totalRows = 0;
   let uniqueMsisdns = 0;
   let orderCountNonNullCount = 0;
@@ -11754,13 +11839,9 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     ) {
       mIdx = 0;
     }
-    let ocIdx = -1;
-    let tsIdx = -1;
-    let lservIdx = -1;
-    let sdIdx = -1;
-    let lsrcIdx = -1;
-    let lstatIdx = -1;
-    let dndIdx = -1;
+    let monthIdx = -1;
+    let orderCountMonthIdx = -1;
+    let allOrderIdx = -1;
     if (mIdx >= 0) {
       if (role === 'mainCohort') {
         ocIdx = resolveMainCohortOrderCol(cleanHeaders, mIdx);
@@ -11769,6 +11850,16 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
         if (ocIdx >= 0) excludeCols.add(ocIdx);
         if (tsIdx >= 0) excludeCols.add(tsIdx);
         lservIdx = resolveMainCohortLifetimeServedCol(cleanHeaders, mIdx, excludeCols);
+      } else if (role === 'only_telesales_and_kam_order') {
+        monthIdx = findColByAliases(cleanHeaders, MONTH_ALIASES, mIdx);
+        orderCountMonthColIdx = findColByAliases(cleanHeaders, ORDER_COUNT_MONTH_ALIASES, mIdx);
+        if (orderCountMonthColIdx < 0) {
+          orderCountMonthColIdx = findColByAliases(cleanHeaders, ORDER_COUNT_ALIASES, mIdx);
+        }
+        allOrderIdx = findColByAliases(cleanHeaders, ALL_ORDER_ALIASES, mIdx);
+        if (allOrderIdx < 0) {
+          allOrderIdx = findColByAliases(cleanHeaders, ORDER_COUNT_ALIASES, mIdx);
+        }
       } else {
         ocIdx = findColByAliases(cleanHeaders, ORDER_COUNT_ALIASES, mIdx);
         tsIdx = findColByAliases(cleanHeaders, TS_ORDER_ALIASES, mIdx);
@@ -11788,6 +11879,15 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
         lstatIdx = -1;
       }
       dndIdx = findColByAliases(cleanHeaders, DND_STATUS_ALIASES, mIdx);
+    }
+    if (monthIdx >= 0) {
+      monthColIdx = monthIdx;
+    }
+    if (orderCountMonthIdx >= 0) {
+      orderCountMonthColIdx = orderCountMonthIdx;
+    }
+    if (allOrderIdx >= 0) {
+      allOrderColIdx = allOrderIdx;
     }
     return {
       headers: cleanHeaders,
@@ -11861,6 +11961,49 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
       }
       if (tail10NumKey !== null) {
         seenNums.add(tail10NumKey);
+      }
+    }
+
+    if (role === 'only_telesales_and_kam_order') {
+      const monthRaw = monthColIdx >= 0 ? getCell(monthColIdx) : '';
+      const yyyymm = normalizeMonthToYYYYMM(monthRaw);
+      const ocMonth = orderCountMonthColIdx >= 0 ? (getNumCell ? getNumCell(orderCountMonthColIdx) : parseNullableNumber(getCell(orderCountMonthColIdx))) : null;
+      const allOrd = allOrderColIdx >= 0 ? (getNumCell ? getNumCell(allOrderColIdx) : parseNullableNumber(getCell(allOrderColIdx))) : null;
+
+      if (numKey !== null) {
+        if (yyyymm && ocMonth !== null && Number.isFinite(ocMonth)) {
+          const kMonth = `${numKey}__${yyyymm}`;
+          onlyTelesalesMonthlyNums.set(kMonth, (onlyTelesalesMonthlyNums.get(kMonth) ?? 0) + ocMonth);
+        }
+        if (allOrd !== null && Number.isFinite(allOrd)) {
+          onlyTelesalesAllNums.set(numKey, (onlyTelesalesAllNums.get(numKey) ?? 0) + allOrd);
+        }
+      }
+      if (strKey !== null) {
+        if (yyyymm && ocMonth !== null && Number.isFinite(ocMonth)) {
+          const kMonth = `${strKey}__${yyyymm}`;
+          onlyTelesalesMonthlyStrs.set(kMonth, (onlyTelesalesMonthlyStrs.get(kMonth) ?? 0) + ocMonth);
+          if (tail10NumKey !== null && !onlyTelesalesMonthlyNums.has(`${tail10NumKey}__${yyyymm}`)) {
+            onlyTelesalesMonthlyNums.set(`${tail10NumKey}__${yyyymm}`, ocMonth);
+          }
+        }
+        if (allOrd !== null && Number.isFinite(allOrd)) {
+          onlyTelesalesAllStrs.set(strKey, (onlyTelesalesAllStrs.get(strKey) ?? 0) + allOrd);
+          if (tail10NumKey !== null && !onlyTelesalesAllNums.has(tail10NumKey)) {
+            onlyTelesalesAllNums.set(tail10NumKey, allOrd);
+          }
+        }
+      }
+      if (numKey !== null && tail10NumKey !== null && tail10NumKey !== numKey) {
+        if (yyyymm && ocMonth !== null && Number.isFinite(ocMonth)) {
+          const tkMonth = `${tail10NumKey}__${yyyymm}`;
+          if (!onlyTelesalesMonthlyNums.has(tkMonth)) {
+            onlyTelesalesMonthlyNums.set(tkMonth, ocMonth);
+          }
+        }
+        if (allOrd !== null && Number.isFinite(allOrd) && !onlyTelesalesAllNums.has(tail10NumKey)) {
+          onlyTelesalesAllNums.set(tail10NumKey, allOrd);
+        }
       }
     }
 
@@ -12377,6 +12520,10 @@ async function loadReferenceFile(role: ReferenceFileRole, file: File) {
     leadSourceHeader,
     orderCountNonNullCount,
     tsOrderNonNullCount,
+    onlyTelesalesMonthlyNums,
+    onlyTelesalesMonthlyStrs,
+    onlyTelesalesAllNums,
+    onlyTelesalesAllStrs,
   };
 
   referenceLookups[role] = refObj;
