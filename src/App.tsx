@@ -492,6 +492,18 @@ export default function App() {
 
   // Customer Mapping Data summary state (MSISDN grouped analytics)
   const customerMappingPageReqIdRef = useRef(0);
+  const customerStatusLookupReqIdRef = useRef(0);
+  const customerStatusLookupPendingRef = useRef<
+    Map<
+      number,
+      (payload: {
+        entries: Array<[number, string]>;
+        allCityColdCount: number;
+        mainCohortCount: number;
+        sourceLabel: string;
+      }) => void
+    >
+  >(new Map());
   const customerMappingQueryRef = useRef<{
     count: number;
     search: string;
@@ -1652,6 +1664,19 @@ export default function App() {
             setCustomerMappingRows(msg.rows ?? []);
             setCustomerMappingTotalFiltered(msg.totalFiltered ?? 0);
             setIsLoadingCustomerMappingPage(false);
+          }
+          break;
+        }
+        case 'CUSTOMER_STATUS_LOOKUP_READY': {
+          const resolve = customerStatusLookupPendingRef.current.get(msg.requestId);
+          if (resolve) {
+            customerStatusLookupPendingRef.current.delete(msg.requestId);
+            resolve({
+              entries: Array.isArray(msg.entries) ? msg.entries : [],
+              allCityColdCount: Number(msg.allCityColdCount) || 0,
+              mainCohortCount: Number(msg.mainCohortCount) || 0,
+              sourceLabel: typeof msg.sourceLabel === 'string' ? msg.sourceLabel : '',
+            });
           }
           break;
         }
@@ -4703,6 +4728,28 @@ export default function App() {
     [customerMappingStats]
   );
 
+  const handleRequestSharedCustomerStatusLookup = useCallback(async () => {
+    const worker = workerRef.current;
+    if (!worker) {
+      return {
+        entries: [] as Array<[number, string]>,
+        allCityColdCount: 0,
+        mainCohortCount: 0,
+        sourceLabel: '',
+      };
+    }
+    const reqId = ++customerStatusLookupReqIdRef.current;
+    return new Promise<{
+      entries: Array<[number, string]>;
+      allCityColdCount: number;
+      mainCohortCount: number;
+      sourceLabel: string;
+    }>((resolve) => {
+      customerStatusLookupPendingRef.current.set(reqId, resolve);
+      worker.postMessage({ type: 'GET_CUSTOMER_STATUS_LOOKUP', requestId: reqId });
+    });
+  }, []);
+
   const handleCancelAllExport = useCallback(() => {
     exportQueueRef.current = [];
     setQueuedAllExportKeys([]);
@@ -5205,6 +5252,16 @@ export default function App() {
             resetSignal={tsCombineResetSignal}
             onShowToast={showToast}
             onExportProgress={showCompactExportToast}
+            sharedReferenceLoaded={Boolean(
+              referenceFiles.allCityCold || referenceFiles.mainCohort
+            )}
+            sharedReferenceSummary={[
+              referenceFiles.allCityCold?.fileName,
+              referenceFiles.mainCohort?.fileName,
+            ]
+              .filter(Boolean)
+              .join(' + ')}
+            onRequestSharedCustomerStatusLookup={handleRequestSharedCustomerStatusLookup}
           />
         </Suspense>
       ) : activeTab === 'combiner' ? (

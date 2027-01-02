@@ -6650,14 +6650,14 @@ function resolveLeadStatusCached(raw: string): { mapped: string; matched: boolea
 
 interface CombinerMappingCols {
   msisdnIdx: number;
-  leadStatusIdx: number;
-  finalIdx: number;
+  leadStatusIdxs: number[];
+  finalIdxs: number[];
 }
 
 function findCombinerMappingCols(headers: string[]): CombinerMappingCols {
   let msisdnIdx = -1;
-  let leadStatusIdx = -1;
-  let finalIdx = -1;
+  const leadStatusIdxs: number[] = [];
+  const finalIdxs: number[] = [];
   for (let i = 0; i < headers.length; i++) {
     const k = normKey(headers[i]);
     const lower = headers[i].trim().toLowerCase();
@@ -6667,20 +6667,37 @@ function findCombinerMappingCols(headers: string[]): CombinerMappingCols {
     ) {
       msisdnIdx = i;
     } else if (
-      leadStatusIdx < 0 &&
-      (k === 'leadstatus' ||
-        k === 'customerstatusdetails' ||
-        k === 'finalcustomerstatus' ||
-        k === 'customerstatus' ||
-        lower === 'lead_status' ||
-        lower === 'lead status')
+      k === 'leadstatus' ||
+      k === 'customerstatusdetails' ||
+      k === 'finalcustomerstatus' ||
+      k === 'customerstatus' ||
+      lower === 'lead_status' ||
+      lower === 'lead status' ||
+      lower === 'customer_status_details' ||
+      lower === 'customer status details' ||
+      lower === 'customer_status' ||
+      lower === 'customer status' ||
+      lower === 'final_customer_status' ||
+      lower === 'final customer status'
     ) {
-      leadStatusIdx = i;
-    } else if (finalIdx < 0 && (k === 'final' || lower === 'final')) {
-      finalIdx = i;
+      leadStatusIdxs.push(i);
+    } else if (
+      k === 'final' ||
+      k === 'finalclassification' ||
+      k === 'finalcustomerclassification' ||
+      k === 'customerclassification' ||
+      lower === 'final' ||
+      lower === 'final classification' ||
+      lower === 'final_classification' ||
+      lower === 'final customer classification' ||
+      lower === 'final_customer_classification' ||
+      lower === 'customer classification' ||
+      lower === 'customer_classification'
+    ) {
+      finalIdxs.push(i);
     }
   }
-  return { msisdnIdx, leadStatusIdx, finalIdx };
+  return { msisdnIdx, leadStatusIdxs, finalIdxs };
 }
 
 function getReferenceLookupSig(): string {
@@ -6755,24 +6772,125 @@ function applyCustomerMappingToRowArrays(
   row: string[],
   cols: CombinerMappingCols
 ): void {
-  if (cols.leadStatusIdx < 0 && cols.finalIdx < 0) return;
+  if (cols.leadStatusIdxs.length === 0 && cols.finalIdxs.length === 0) return;
 
   const hasMappingRef =
     referenceLookups.allCityCold !== null || referenceLookups.mainCohort !== null;
 
-  let effectiveLeadStatus = cols.leadStatusIdx >= 0 ? (row[cols.leadStatusIdx] ?? '') : '';
+  let effectiveLeadStatus = '';
+  for (let i = 0; i < cols.leadStatusIdxs.length; i++) {
+    const v = (row[cols.leadStatusIdxs[i]] ?? '').trim();
+    if (v) {
+      effectiveLeadStatus = v;
+      break;
+    }
+  }
 
   if (hasMappingRef && cols.msisdnIdx >= 0) {
     const resolved = resolvePriorityLeadStatusForMsisdn(row[cols.msisdnIdx] ?? '');
     effectiveLeadStatus = resolved.status;
-    if (cols.leadStatusIdx >= 0) {
-      row[cols.leadStatusIdx] = effectiveLeadStatus;
+    for (let i = 0; i < cols.leadStatusIdxs.length; i++) {
+      row[cols.leadStatusIdxs[i]] = effectiveLeadStatus;
     }
   }
 
-  if (cols.finalIdx >= 0) {
-    row[cols.finalIdx] = computeFinalCustomerStatusCategory(effectiveLeadStatus);
+  if (cols.finalIdxs.length > 0) {
+    const classified = computeFinalCustomerStatusCategory(effectiveLeadStatus);
+    for (let i = 0; i < cols.finalIdxs.length; i++) {
+      row[cols.finalIdxs[i]] = classified;
+    }
   }
+}
+
+function buildSharedCustomerStatusLookupPayload(): {
+  entries: Array<[number, string]>;
+  allCityColdCount: number;
+  mainCohortCount: number;
+  sourceLabel: string;
+} {
+  const accRef = referenceLookups.allCityCold;
+  const mcRef = referenceLookups.mainCohort;
+  if (!accRef && !mcRef) {
+    return { entries: [], allCityColdCount: 0, mainCohortCount: 0, sourceLabel: '' };
+  }
+
+  const map = new Map<number, string>();
+  let allCityColdCount = 0;
+  let mainCohortCount = 0;
+
+  // Priority 1: All City Cold (Lead Source). Always claim MSISDN even if blank -> 'created = 0'.
+  if (accRef) {
+    const addAccKey = (rawKey: number | string) => {
+      const mInt = normalizeValidMsisdn(rawKey);
+      if (mInt === null) return;
+      const norm = normalizeJoinMsisdn(String(rawKey));
+      const keys = { num: norm.numKey, str: norm.strKey, tail: norm.tail10NumKey };
+      let val = '';
+      if (accRef.hasLeadSourceCol) {
+        val = lookupRefString(accRef, accRef.leadSourceNums, accRef.leadSourceStrs, keys);
+      }
+      if ((!val || isNullLikeValue(val)) && accRef.hasLeadStatusCol) {
+        val = lookupRefString(accRef, accRef.leadStatusNums, accRef.leadStatusStrs, keys);
+      }
+      if ((!val || isNullLikeValue(val)) && accRef.hasStatusDetailsCol) {
+        val = lookupRefString(accRef, accRef.statusDetailsNums, accRef.statusDetailsStrs, keys);
+      }
+      const clean = val.trim();
+      const resolved = clean && !isNullLikeValue(clean) ? clean : 'created = 0';
+      if (!map.has(mInt)) {
+        map.set(mInt, resolved);
+        allCityColdCount++;
+      } else if (map.get(mInt) === 'created = 0' && resolved !== 'created = 0') {
+        map.set(mInt, resolved);
+      }
+    };
+    accRef.seenNums.forEach((n) => addAccKey(n));
+    accRef.seenStrs.forEach((s) => addAccKey(s));
+  }
+
+  // Priority 2: Main Cohort (Customer Status Details fallback when NOT present in All City Cold).
+  if (mcRef) {
+    const addMcKey = (rawKey: number | string) => {
+      const mInt = normalizeValidMsisdn(rawKey);
+      if (mInt === null || map.has(mInt)) return;
+      const norm = normalizeJoinMsisdn(String(rawKey));
+      const keys = { num: norm.numKey, str: norm.strKey, tail: norm.tail10NumKey };
+      let statusVal = '';
+      let leadVal = '';
+      if (mcRef.hasStatusDetailsCol) {
+        statusVal = lookupRefString(mcRef, mcRef.statusDetailsNums, mcRef.statusDetailsStrs, keys);
+      }
+      if (mcRef.hasLeadSourceCol) {
+        leadVal = lookupRefString(mcRef, mcRef.leadSourceNums, mcRef.leadSourceStrs, keys);
+      }
+      if ((!leadVal || isNullLikeValue(leadVal)) && mcRef.hasLeadStatusCol) {
+        leadVal = lookupRefString(mcRef, mcRef.leadStatusNums, mcRef.leadStatusStrs, keys);
+      }
+      const cleanStatus = statusVal.trim();
+      const cleanLead = leadVal.trim();
+      const resolved =
+        cleanStatus && !isNullLikeValue(cleanStatus)
+          ? cleanStatus
+          : cleanLead && !isNullLikeValue(cleanLead)
+            ? cleanLead
+            : 'created = 0';
+      map.set(mInt, resolved);
+      mainCohortCount++;
+    };
+    mcRef.seenNums.forEach((n) => addMcKey(n));
+    mcRef.seenStrs.forEach((s) => addMcKey(s));
+  }
+
+  const labelParts: string[] = [];
+  if (accRef) labelParts.push(accRef.fileName);
+  if (mcRef) labelParts.push(mcRef.fileName);
+
+  return {
+    entries: Array.from(map.entries()),
+    allCityColdCount,
+    mainCohortCount,
+    sourceLabel: labelParts.join(' + '),
+  };
 }
 
 function normalizeJoinMsisdn(raw: string): {
@@ -16413,6 +16531,16 @@ self.onmessage = async (e: MessageEvent) => {
             expectedTotalRows: msg.expectedTotalRows,
           }
         );
+        break;
+      }
+
+      case 'GET_CUSTOMER_STATUS_LOOKUP': {
+        const payload = buildSharedCustomerStatusLookupPayload();
+        self.postMessage({
+          type: 'CUSTOMER_STATUS_LOOKUP_READY',
+          requestId: msg.requestId,
+          ...payload,
+        });
         break;
       }
 

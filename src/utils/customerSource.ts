@@ -535,6 +535,14 @@ export function buildCustomerSourceDataset(
     mainCohortCount++;
   }
 
+  // Finalize blanks strictly to CUSTOMER_STATUS_FALLBACK ('created = 0')
+  // (All City Cold blanks stayed isolated from Main Cohort via allCitySeen.)
+  for (let i = 0; i < rows.length; i++) {
+    if (!rows[i][1]) {
+      rows[i][1] = CUSTOMER_STATUS_FALLBACK;
+    }
+  }
+
   return {
     headers: ['MSISDN', 'customer_status'],
     rows,
@@ -549,6 +557,7 @@ export function buildCustomerSourceDataset(
 /**
  * Converts a deduplicated `CustomerSourceDataset` into an O(1) lookup map
  * from normalized 10-digit integer `MSISDN` to `customer_status`.
+ * Preserves every MSISDN using `CUSTOMER_STATUS_FALLBACK` (`'created = 0'`) for blanks.
  */
 export function buildCustomerStatusLookup(
   dataset: CustomerSourceDataset
@@ -557,11 +566,29 @@ export function buildCustomerStatusLookup(
   for (let i = 0; i < dataset.rows.length; i++) {
     const [msisdn, status] = dataset.rows[i];
     const clean = normalizeWhitespace(status);
-    if (!map.has(msisdn) && clean) {
-      map.set(msisdn, clean);
+    if (!map.has(msisdn)) {
+      map.set(msisdn, clean || CUSTOMER_STATUS_FALLBACK);
     }
   }
   return map;
+}
+
+/**
+ * Single shared resolver for looking up a normalized MSISDN against the
+ * unified Customer Mapping Data lookup, falling back to `'created = 0'`.
+ */
+export function resolveCustomerStatusFromLookup(
+  rawMsisdn: string | number | null | undefined,
+  lookup: Map<number, string> | null | undefined,
+  fallback = CUSTOMER_STATUS_FALLBACK
+): string {
+  if (!lookup || lookup.size === 0) return fallback;
+  const mInt = normalizeValidMsisdn(rawMsisdn === null || rawMsisdn === undefined ? '' : String(rawMsisdn));
+  if (mInt === null) return fallback;
+  const mapped = lookup.get(mInt);
+  if (mapped === undefined) return fallback;
+  const clean = normalizeWhitespace(mapped);
+  return clean || fallback;
 }
 
 /**

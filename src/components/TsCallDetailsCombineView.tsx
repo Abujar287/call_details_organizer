@@ -20,14 +20,17 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatProgressPct, getTodayYmd, roundProgressPct } from '../utils/formatters';
 import {
+  CUSTOMER_STATUS_FALLBACK,
   buildCustomerSourceDataset,
   buildCustomerStatusLookup,
   detectCustomerSourceRoleFromFileName,
   discoverCustomerSourceFiles,
   parseCustomerSourceFile,
   type CustomerSourceFileEntry,
+  type CustomerSourceRow,
   type DiscoveredCustomerSourceFile,
 } from '../utils/customerSource';
+import { computeFinalCustomerStatusCategory } from '../utils/leadStatusMapping';
 import {
   computeTsExportDefaultNames,
   countFileDataRowsFastOnly,
@@ -62,12 +65,22 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   after_end_date: 'After End',
 };
 
+interface SharedCustomerStatusLookupPayload {
+  entries: Array<[number, string]>;
+  allCityColdCount: number;
+  mainCohortCount: number;
+  sourceLabel: string;
+}
+
 interface TsCallDetailsCombineViewProps {
   resetSignal?: number;
   onShowToast?: (message: string) => void;
   onExportProgress?: (
     state: { phase: string; percent: number; done?: boolean } | null
   ) => void;
+  sharedReferenceLoaded?: boolean;
+  sharedReferenceSummary?: string;
+  onRequestSharedCustomerStatusLookup?: () => Promise<SharedCustomerStatusLookupPayload>;
 }
 
 type TsSubTab = 'files' | 'combine';
@@ -102,6 +115,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   resetSignal = 0,
   onShowToast,
   onExportProgress,
+  sharedReferenceLoaded = false,
+  sharedReferenceSummary = '',
+  onRequestSharedCustomerStatusLookup,
 }) => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,7 +247,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   // Strictly filtered list: ONLY pattern-matched files inside Start Date–End Date range
   const inRangeFiles = discoverySummary.matchedFiles;
   const hasBothExtraFiles = selectedMainCohort !== null && selectedAllCityCold !== null;
-  const canProcess = inRangeFiles.length > 0 || hasBothExtraFiles;
+  const canProcess = inRangeFiles.length > 0 || hasBothExtraFiles || sharedReferenceLoaded;
 
   // Lightweight dry-run row counting (CSV LF / XLSX dimension metadata only; never full parse)
   useEffect(() => {
@@ -493,7 +509,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
   // Processing / Parsing / Cross-Checking / Pipeline starts ONLY here when user clicks Process
   const handleProcess = async () => {
     setError(null);
-    if (rawFiles.length === 0) {
+    const hasSharedSource = Boolean(sharedReferenceLoaded && onRequestSharedCustomerStatusLookup);
+    if (rawFiles.length === 0 && !hasSharedSource) {
       setError('Please select Call Details & Required Data Folder or files first.');
       return;
     }
@@ -501,7 +518,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       setError(discoverySummary.rangeError);
       return;
     }
-    if (inRangeFiles.length === 0 && !hasBothExtraFiles) {
+    if (inRangeFiles.length === 0 && !hasBothExtraFiles && !hasSharedSource) {
       return;
     }
 
@@ -517,7 +534,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     let acState: TsFileProcessStatus = { percent: 0, status: 'pending' };
     setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
 
-    const totalSteps = 2 + inRangeFiles.length;
+    const totalSteps =
+      (selectedMainCohort ? 1 : 0) + (selectedAllCityCold ? 1 : 0) + Math.max(1, inRangeFiles.length);
     setProcessProgress({
       phase: 'Preparing files…',
       fileIndex: 0,
@@ -528,7 +546,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
     });
 
     try {
-      // 1. Resolve exact Main Cohort.xlsx & All City Cold.csv from staged selection or rawFiles
+      // 1. Resolve local Main Cohort.xlsx & All City Cold.csv (if staged)
       let targetAllCity = selectedAllCityCold;
       let targetMainCohort = selectedMainCohort;
       if (!targetAllCity || !targetMainCohort) {
@@ -543,7 +561,9 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         }
       }
 
-      if (!targetAllCity || !targetMainCohort) {
+      const useSharedFallback = (!targetAllCity || !targetMainCohort) && hasSharedSource;
+
+      if (!targetAllCity && !targetMainCohort && !useSharedFallback) {
         mcState = { percent: 0, status: targetMainCohort ? 'pending' : 'error' };
         acState = { percent: 0, status: targetAllCity ? 'pending' : 'error' };
         setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
@@ -557,8 +577,8 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       }
 
       // Continuous overall byte-weighted progress model across Main Cohort + All City Cold + Call Details + Merge
-      const wMain = Math.max(100_000, targetMainCohort.fileSize);
-      const wAllCity = Math.max(100_000, targetAllCity.fileSize);
+      const wMain = targetMainCohort ? Math.max(100_000, targetMainCohort.fileSize) : 0;
+      const wAllCity = targetAllCity ? Math.max(100_000, targetAllCity.fileSize) : 0;
       const callWeightMap = new Map<string, number>();
       let wCallsTotal = 0;
       for (const f of inRangeFiles) {
@@ -569,113 +589,148 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       const wMerge =
         inRangeFiles.length > 0
           ? Math.max(100_000, Math.round((wMain + wAllCity + wCallsTotal) * 0.06))
-          : Math.max(50_000, Math.round((wMain + wAllCity) * 0.04));
+          : Math.max(50_000, Math.round((wMain + wAllCity + 100_000) * 0.04));
       const totalWeight = Math.max(1, wMain + wAllCity + wCallsTotal + wMerge);
 
-      // Step 1: Parse Main Cohort.xlsx FIRST with live row & overall percentage
-      mcState = { percent: 2, status: 'processing' };
-      setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-      let mainCohortEntry: CustomerSourceFileEntry;
-      try {
-        mainCohortEntry = await parseCustomerSourceFile(
-          targetMainCohort.file,
-          'mainCohort',
-          ({ percent, rowsLoaded }) => {
-            const p = Math.max(2, Math.min(99, percent));
-            mcState = {
-              percent: p,
-              status: 'processing',
-              rows: rowsLoaded > 0 ? rowsLoaded : undefined,
-            };
-            setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-            if (rowsLoaded > 0) {
-              setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: rowsLoaded }));
+      let mainCohortEntry: CustomerSourceFileEntry | null = null;
+      let allCityEntry: CustomerSourceFileEntry | null = null;
+      let stepIdx = 0;
+
+      // Step 1: Parse local Main Cohort.xlsx if staged
+      if (targetMainCohort) {
+        stepIdx++;
+        mcState = { percent: 2, status: 'processing' };
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        try {
+          mainCohortEntry = await parseCustomerSourceFile(
+            targetMainCohort.file,
+            'mainCohort',
+            ({ percent, rowsLoaded }) => {
+              const p = Math.max(2, Math.min(99, percent));
+              mcState = {
+                percent: p,
+                status: 'processing',
+                rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+              };
+              setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+              if (rowsLoaded > 0) {
+                setExtraFileRowCounts((prev) => ({ ...prev, mainCohort: rowsLoaded }));
+              }
+              const overallPct = roundProgressPct(
+                (((p / 100) * wMain) / totalWeight) * 100,
+                98,
+                1
+              );
+              setProcessProgress({
+                phase: `Reading ${targetMainCohort!.fileName}…`,
+                fileIndex: stepIdx,
+                totalFiles: totalSteps,
+                fileName: targetMainCohort!.fileName,
+                percent: overallPct,
+                rowsLoaded,
+              });
             }
-            const overallPct = roundProgressPct(
-              (((p / 100) * wMain) / totalWeight) * 100,
-              98,
-              1
-            );
-            setProcessProgress({
-              phase: `Reading ${targetMainCohort!.fileName}…`,
-              fileIndex: 1,
-              totalFiles: totalSteps,
-              fileName: targetMainCohort!.fileName,
-              percent: overallPct,
-              rowsLoaded,
-            });
-          }
-        );
-        mcState = {
-          percent: 100,
-          status: 'done',
-          rows: mainCohortEntry.validRowCount,
-        };
-        setExtraFileRowCounts((prev) => ({
-          ...prev,
-          mainCohort: mainCohortEntry.validRowCount,
-        }));
-        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-      } catch (err) {
-        mcState = { ...mcState, status: 'error' };
-        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-        throw err;
+          );
+          mcState = {
+            percent: 100,
+            status: 'done',
+            rows: mainCohortEntry.validRowCount,
+          };
+          setExtraFileRowCounts((prev) => ({
+            ...prev,
+            mainCohort: mainCohortEntry!.validRowCount,
+          }));
+          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        } catch (err) {
+          mcState = { ...mcState, status: 'error' };
+          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+          throw err;
+        }
       }
 
-      // Step 2: Parse All City Cold.csv SECOND (Lead_Source only) with live row & overall percentage
-      acState = { percent: 2, status: 'processing' };
-      setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-      let allCityEntry: CustomerSourceFileEntry;
-      try {
-        allCityEntry = await parseCustomerSourceFile(
-          targetAllCity.file,
-          'allCityCold',
-          ({ percent, rowsLoaded }) => {
-            const p = Math.max(2, Math.min(99, percent));
-            acState = {
-              percent: p,
-              status: 'processing',
-              rows: rowsLoaded > 0 ? rowsLoaded : undefined,
-            };
-            setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-            if (rowsLoaded > 0) {
-              setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: rowsLoaded }));
+      // Step 2: Parse local All City Cold.csv if staged (Lead_Source only)
+      if (targetAllCity) {
+        stepIdx++;
+        acState = { percent: 2, status: 'processing' };
+        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        try {
+          allCityEntry = await parseCustomerSourceFile(
+            targetAllCity.file,
+            'allCityCold',
+            ({ percent, rowsLoaded }) => {
+              const p = Math.max(2, Math.min(99, percent));
+              acState = {
+                percent: p,
+                status: 'processing',
+                rows: rowsLoaded > 0 ? rowsLoaded : undefined,
+              };
+              setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+              if (rowsLoaded > 0) {
+                setExtraFileRowCounts((prev) => ({ ...prev, allCityCold: rowsLoaded }));
+              }
+              const overallPct = roundProgressPct(
+                ((wMain + (p / 100) * wAllCity) / totalWeight) * 100,
+                98,
+                1
+              );
+              setProcessProgress({
+                phase: `Reading ${targetAllCity!.fileName}…`,
+                fileIndex: stepIdx,
+                totalFiles: totalSteps,
+                fileName: targetAllCity!.fileName,
+                percent: overallPct,
+                rowsLoaded: (mainCohortEntry?.validRowCount ?? 0) + rowsLoaded,
+              });
             }
-            const overallPct = roundProgressPct(
-              ((wMain + (p / 100) * wAllCity) / totalWeight) * 100,
-              98,
-              1
-            );
-            setProcessProgress({
-              phase: `Reading ${targetAllCity!.fileName}…`,
-              fileIndex: 2,
-              totalFiles: totalSteps,
-              fileName: targetAllCity!.fileName,
-              percent: overallPct,
-              rowsLoaded: mainCohortEntry.validRowCount + rowsLoaded,
-            });
-          }
-        );
-        acState = {
-          percent: 100,
-          status: 'done',
-          rows: allCityEntry.validRowCount,
-        };
-        setExtraFileRowCounts({
-          mainCohort: mainCohortEntry.validRowCount,
-          allCityCold: allCityEntry.validRowCount,
+          );
+          acState = {
+            percent: 100,
+            status: 'done',
+            rows: allCityEntry.validRowCount,
+          };
+          setExtraFileRowCounts((prev) => ({
+            ...prev,
+            allCityCold: allCityEntry!.validRowCount,
+          }));
+          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+        } catch (err) {
+          acState = { ...acState, status: 'error' };
+          setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
+          throw err;
+        }
+      }
+
+      // Step 2b: Load shared Customer Mapping Data lookup if local pair is incomplete
+      let sharedPayload: SharedCustomerStatusLookupPayload | null = null;
+      if (useSharedFallback && onRequestSharedCustomerStatusLookup) {
+        setProcessProgress({
+          phase: 'Loading shared Customer Mapping Data…',
+          fileIndex: Math.max(1, stepIdx),
+          totalFiles: totalSteps,
+          fileName: sharedReferenceSummary || 'Customer Mapping Data',
+          percent: roundProgressPct(((wMain + wAllCity) / totalWeight) * 100, 99, 1),
+          rowsLoaded: (mainCohortEntry?.validRowCount ?? 0) + (allCityEntry?.validRowCount ?? 0),
         });
-        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-      } catch (err) {
-        acState = { ...acState, status: 'error' };
-        setExtraFileStatus({ mainCohort: mcState, allCityCold: acState });
-        throw err;
+        sharedPayload = await onRequestSharedCustomerStatusLookup();
       }
 
-      const baseExtraRows = mainCohortEntry.validRowCount + allCityEntry.validRowCount;
+      if (!allCityEntry && !mainCohortEntry && (!sharedPayload || sharedPayload.entries.length === 0)) {
+        const missing: string[] = [];
+        if (!targetMainCohort) missing.push('Main Cohort.xlsx');
+        if (!targetAllCity) missing.push('All City Cold.csv');
+        setError(
+          `Missing required mapping file(s): ${missing.join(', ')}. Load them here or in Combined & Organized File.`
+        );
+        return;
+      }
+
+      const baseExtraRows =
+        (mainCohortEntry?.validRowCount ?? 0) +
+        (allCityEntry?.validRowCount ?? 0) +
+        (sharedPayload?.entries.length ?? 0);
       setProcessProgress({
         phase: 'Building merged customer_status table…',
-        fileIndex: 2,
+        fileIndex: stepIdx,
         totalFiles: totalSteps,
         fileName: '',
         percent: roundProgressPct(((wMain + wAllCity) / totalWeight) * 100, 99, 1),
@@ -683,27 +738,98 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
       });
       await new Promise((r) => setTimeout(r, 0));
 
-      const csDataset = buildCustomerSourceDataset(allCityEntry.rows, mainCohortEntry.rows);
-      const csLookup = buildCustomerStatusLookup(csDataset);
+      let csDataset: {
+        rows: Array<[number, string]>;
+        totalInputRows: number;
+        allCityCount: number;
+        mainCohortCount: number;
+        sourceNames: string[];
+      };
+      let csLookup: Map<number, string>;
 
-      // Unified customer_status table (All City Cold Lead_Source priority over Main Cohort Customer_Status_Details)
-      const csRows: string[][] = csDataset.rows.map(([msisdn, status]) => [
-        String(msisdn),
-        status,
-      ]);
+      if (allCityEntry && mainCohortEntry) {
+        const built = buildCustomerSourceDataset(allCityEntry.rows, mainCohortEntry.rows);
+        csLookup = buildCustomerStatusLookup(built);
+        csDataset = {
+          rows: built.rows,
+          totalInputRows: built.totalInputRows,
+          allCityCount: built.allCityCount,
+          mainCohortCount: built.mainCohortCount,
+          sourceNames: [allCityEntry.fileName, mainCohortEntry.fileName],
+        };
+      } else {
+        const sharedAllCityRows: CustomerSourceRow[] = [];
+        if (allCityEntry) {
+          for (let i = 0; i < allCityEntry.rows.length; i++) {
+            sharedAllCityRows.push(allCityEntry.rows[i]);
+          }
+        }
+        const sharedFallbackRows: CustomerSourceRow[] = [];
+        if (sharedPayload) {
+          for (let i = 0; i < sharedPayload.entries.length; i++) {
+            const [m, s] = sharedPayload.entries[i];
+            sharedFallbackRows.push({ msisdn: m, sourceValue: s });
+          }
+        }
+        if (mainCohortEntry) {
+          for (let i = 0; i < mainCohortEntry.rows.length; i++) {
+            sharedFallbackRows.push(mainCohortEntry.rows[i]);
+          }
+        }
+        const built = buildCustomerSourceDataset(sharedAllCityRows, sharedFallbackRows);
+        csLookup = buildCustomerStatusLookup(built);
+        const names: string[] = [];
+        if (allCityEntry) names.push(allCityEntry.fileName);
+        if (mainCohortEntry) names.push(mainCohortEntry.fileName);
+        if (sharedPayload?.sourceLabel) names.push(`Shared: ${sharedPayload.sourceLabel}`);
+        csDataset = {
+          rows: built.rows,
+          totalInputRows: built.totalInputRows,
+          allCityCount: allCityEntry ? built.allCityCount : (sharedPayload?.allCityColdCount ?? 0),
+          mainCohortCount: allCityEntry ? built.mainCohortCount : (sharedPayload?.mainCohortCount ?? built.mainCohortCount),
+          sourceNames: names.length > 0 ? names : ['Customer Mapping Data'],
+        };
+      }
+
+      // Unified customer_status table:
+      // Col 0: Final ('Old Customer' vs 'Acquisition Customer')
+      // Col 1: Customer Status Details (immediately after Final, 'created = 0' fallback)
+      // Col 2: MSISDN
+      // Col 3: customer_status
+      const csRows: string[][] = csDataset.rows.map(([msisdn, rawStatus]) => {
+        const status = rawStatus && rawStatus.trim() ? rawStatus.trim() : CUSTOMER_STATUS_FALLBACK;
+        return [
+          computeFinalCustomerStatusCategory(status),
+          status,
+          String(msisdn),
+          status,
+        ];
+      });
       const customerStatusSheet: CombinedSheetData = {
         name: 'customer_status',
         normalizedKey: 'customerstatus',
-        headers: ['MSISDN', 'customer_status'],
+        headers: ['Final', 'Customer Status Details', 'MSISDN', 'customer_status'],
         rows: csRows,
         rawRowCount: csDataset.totalInputRows,
         skippedEmptyRows: 0,
         parsedRowCount: csRows.length,
         separatorRowCount: 0,
-        sourceFileCount: 2,
-        sourceFileNames: [allCityEntry.fileName, mainCohortEntry.fileName],
+        sourceFileCount: csDataset.sourceNames.length,
+        sourceFileNames: csDataset.sourceNames,
         sourceFiles: [],
         columns: [
+          {
+            name: 'Final',
+            normalizedKey: 'final',
+            inferredFormat: 'str',
+            overrideFormat: null,
+          },
+          {
+            name: 'Customer Status Details',
+            normalizedKey: 'customerstatusdetails',
+            inferredFormat: 'str',
+            overrideFormat: null,
+          },
           {
             name: 'MSISDN',
             normalizedKey: 'msisdn',
@@ -718,8 +844,10 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
           },
         ],
         sampleValues: [
-          csRows.slice(0, 300).map((r) => r[0]),
+          ['Old Customer', 'Acquisition Customer'],
           csRows.slice(0, 300).map((r) => r[1]),
+          csRows.slice(0, 300).map((r) => r[2]),
+          csRows.slice(0, 300).map((r) => r[3]),
         ],
       };
 
@@ -782,7 +910,7 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
         (prog) =>
           setProcessProgress({
             phase: prog.phase,
-            fileIndex: Math.min(totalSteps, 2 + prog.fileIndex),
+            fileIndex: Math.min(totalSteps, stepIdx + prog.fileIndex),
             totalFiles: totalSteps,
             fileName: prog.fileName,
             percent: computeCallOverallPct(prog.percent),
@@ -1326,6 +1454,16 @@ export const TsCallDetailsCombineView: React.FC<TsCallDetailsCombineViewProps> =
             </div>
 
             {/* Progress Bar */}
+            {sharedReferenceLoaded && !hasBothExtraFiles && !isProcessing && (
+              <div className="mt-2 pt-2 border-t border-[#e2e8f0] text-[11px] text-[#475569] flex items-center gap-1.5">
+                <CheckCircle2 className="h-3.5 w-3.5 text-[#15803d] shrink-0" />
+                <span>
+                  Shared Customer Mapping Data active
+                  {sharedReferenceSummary ? ` (${sharedReferenceSummary})` : ''} — will be applied first to Customer Status Details &amp; Final classification.
+                </span>
+              </div>
+            )}
+
             {isProcessing && processProgress && (
               <div className="mt-2.5 pt-2.5 border-t border-[#e2e8f0]">
                 <div className="flex items-center justify-between text-xs mb-1">
