@@ -2241,19 +2241,43 @@ export default function App() {
     [ensureWorker]
   );
 
+  const performExplicitResetAndReload = async () => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.clear();
+      }
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.clear();
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        for (const reg of regs) {
+          await reg.unregister();
+        }
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        for (const k of keys) {
+          await caches.delete(k);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      const sep = window.location.href.includes('?') ? '&' : '?';
+      window.location.replace(`${window.location.href}${sep}_r=${Date.now()}`);
+    }
+  };
+
   const handleReset = useCallback(() => {
     terminateAllWorkersAndPools();
     clearOrganizerOnlyState();
     clearReferenceAndCustomerMappingState();
-    setWrapupModal((prev) => ({ ...prev, isOpen: false, isLoading: false, progress: null }));
-    showCompactExportToast(null);
-    showToast('File removed');
+    void performExplicitResetAndReload();
   }, [
     terminateAllWorkersAndPools,
     clearOrganizerOnlyState,
     clearReferenceAndCustomerMappingState,
-    showCompactExportToast,
-    showToast,
   ]);
 
   const handleUpdateColumn = useCallback(
@@ -3445,15 +3469,11 @@ export default function App() {
     terminateAllWorkersAndPools();
     clearCombinerOnlyState();
     clearReferenceAndCustomerMappingState();
-    setWrapupModal((prev) => ({ ...prev, isOpen: false, isLoading: false, progress: null }));
-    showCompactExportToast(null);
-    showToast('All files removed');
+    void performExplicitResetAndReload();
   }, [
     terminateAllWorkersAndPools,
     clearCombinerOnlyState,
     clearReferenceAndCustomerMappingState,
-    showCompactExportToast,
-    showToast,
   ]);
 
   const handleClearAllTabs = useCallback(() => {
@@ -3461,44 +3481,33 @@ export default function App() {
     clearOrganizerOnlyState();
     clearCombinerOnlyState();
     clearReferenceAndCustomerMappingState();
-    setWrapupModal({
-      isOpen: false,
-      scope: 'organizer',
-      columnName: 'Disposition',
-      totalRows: 0,
-      items: [],
-      isLoading: false,
-      progress: null,
-    });
-    showCompactExportToast(null);
-    setOpenErrorsSignal(0);
-    setTsCombineResetSignal((s) => s + 1);
-    setTsCombineHasWork(false);
-    setSwitchedWithActiveWork(false);
-    setResetConfirmOpen(false);
-    showToast('All tabs cleared');
+    void performExplicitResetAndReload();
   }, [
     terminateAllWorkersAndPools,
     clearOrganizerOnlyState,
     clearCombinerOnlyState,
     clearReferenceAndCustomerMappingState,
-    showCompactExportToast,
-    showToast,
   ]);
 
   const handleConfirmResetCurrentTab = useCallback(() => {
     const cur = activeTabRef.current;
+    terminateAllWorkersAndPools();
     if (cur === 'tsCallCombine') {
-      setTsCombineResetSignal((s) => s + 1);
-      setTsCombineHasWork(false);
-      showToast('Telesales Daily Call Details Organizer reset');
+      clearCombinerOnlyState();
     } else if (cur === 'organizer') {
-      handleReset();
+      clearOrganizerOnlyState();
     } else {
-      handleClearCombinerFiles();
+      clearOrganizerOnlyState();
+      clearCombinerOnlyState();
     }
-    setResetConfirmOpen(false);
-  }, [handleReset, handleClearCombinerFiles, showToast]);
+    clearReferenceAndCustomerMappingState();
+    void performExplicitResetAndReload();
+  }, [
+    terminateAllWorkersAndPools,
+    clearOrganizerOnlyState,
+    clearCombinerOnlyState,
+    clearReferenceAndCustomerMappingState,
+  ]);
 
   const hasStagedSelections =
     Object.values(pendingRequiredFiles).some(Boolean) || pendingCallDetailsFiles.length > 0;

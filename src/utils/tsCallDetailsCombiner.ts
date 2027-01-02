@@ -541,13 +541,19 @@ export function normalizeAqnNewRegLabel(raw: string): string {
   const normalized = normalizeWhitespace(stripped);
   const low = normalized.toLowerCase().replace(/\s+/g, ' ').trim();
 
-  if (
-    low.includes('80+ s aqn 45+ s aqn new reg') ||
-    low.includes('80+ s aqn') ||
-    low.includes('45+ s aqn') ||
+  const has80 = low.includes('80+ s aqn');
+  const has45 = low.includes('45+ s aqn');
+  const hasNewReg = low.includes('new reg') || low.includes('new registration') || low === 'new reg';
+
+  const isTargetMatch =
+    (has80 && has45) ||
+    (has45 && hasNewReg) ||
+    (has80 && hasNewReg) ||
     low === 'new reg' ||
-    (low.includes('80+') && low.includes('aqn') && low.includes('45+') && low.includes('new reg'))
-  ) {
+    low === 'new registration' ||
+    low.includes('80+ s aqn 45+ s aqn new reg');
+
+  if (isTargetMatch) {
     return '80+ S AQN New Reg';
   }
   return stripped;
@@ -698,7 +704,7 @@ function aggregateStatusWiseSummaryRows(headers: string[], rows: string[][]): st
     const rawDate = row[dateColIdx] ?? '';
     const rawStatus = row[statusColIdx] ?? '';
     const normDate = normalizeGroupDate(rawDate);
-    const normStatus = stripMonthNamesFromStatusLabel(rawStatus).toLowerCase().replace(/\s+/g, ' ').trim();
+    const normStatus = normalizeAqnNewRegLabel(rawStatus).toLowerCase().replace(/\s+/g, ' ').trim();
 
     const groupKey = `${normDate}__${normStatus}`;
 
@@ -731,6 +737,9 @@ function aggregateStatusWiseSummaryRows(headers: string[], rows: string[][]): st
 
   for (const grp of groupMap.values()) {
     const outRow = [...grp.firstRow];
+    if (statusColIdx >= 0) {
+      outRow[statusColIdx] = normalizeAqnNewRegLabel(outRow[statusColIdx] ?? '');
+    }
 
     for (const [c, sumVal] of grp.sums.entries()) {
       const orig = outRow[c] ?? '';
