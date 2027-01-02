@@ -1,4 +1,5 @@
 import { escapeCsvCell, normalizeWhitespace } from './formatters';
+import { canonicalizeCohortOrCreateZeroStatus } from './leadStatusMapping';
 import { normalizeValidMsisdn } from './msisdn';
 import {
   cleanCustomerSourceHeader,
@@ -19,7 +20,7 @@ export const ALL_CITY_COLD_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Extra_File\\All City Cold.csv';
 export const MAIN_COHORT_PATH =
   'H:\\My Drive\\Python\\Telesales_Lead\\Main Cohort.xlsx';
-export const CUSTOMER_STATUS_FALLBACK = 'created = 0';
+export const CUSTOMER_STATUS_FALLBACK = 'Created=0';
 
 export interface CustomerSourceSpec {
   role: CustomerSourceRole;
@@ -496,7 +497,7 @@ export function buildCustomerSourceDataset(
     const item = allCityColdRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
-    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const cleanVal = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(item.sourceValue));
     const existing = seenMap.get(mInt);
     if (existing) {
       duplicatesRemoved++;
@@ -518,7 +519,7 @@ export function buildCustomerSourceDataset(
     const item = mainCohortRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
-    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const cleanVal = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(item.sourceValue));
     const existing = seenMap.get(mInt);
     if (existing) {
       duplicatesRemoved++;
@@ -538,7 +539,7 @@ export function buildCustomerSourceDataset(
     mainCohortCount++;
   }
 
-  // Finalize blanks strictly to CUSTOMER_STATUS_FALLBACK ('created = 0')
+  // Finalize blanks strictly to CUSTOMER_STATUS_FALLBACK ('Created=0')
   // (All City Cold blanks stayed isolated from Main Cohort via allCitySeen.)
   for (let i = 0; i < rows.length; i++) {
     if (!rows[i][1]) {
@@ -560,7 +561,7 @@ export function buildCustomerSourceDataset(
 /**
  * Converts a deduplicated `CustomerSourceDataset` into an O(1) lookup map
  * from normalized 10-digit integer `MSISDN` to `customer_status`.
- * Preserves every MSISDN using `CUSTOMER_STATUS_FALLBACK` (`'created = 0'`) for blanks.
+ * Preserves every MSISDN using `CUSTOMER_STATUS_FALLBACK` (`'Created=0'`) for blanks.
  */
 export function buildCustomerStatusLookup(
   dataset: CustomerSourceDataset
@@ -568,7 +569,7 @@ export function buildCustomerStatusLookup(
   const map = new Map<number, string>();
   for (let i = 0; i < dataset.rows.length; i++) {
     const [msisdn, status] = dataset.rows[i];
-    const clean = normalizeWhitespace(status);
+    const clean = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(status));
     if (!map.has(msisdn)) {
       map.set(msisdn, clean || CUSTOMER_STATUS_FALLBACK);
     }
@@ -578,7 +579,7 @@ export function buildCustomerStatusLookup(
 
 /**
  * High-speed single-pass lookup builder constructing both unified `csLookup`
- * (`All City Cold` > `Main Cohort` > `'created = 0'`) and `allCityColdLookup`
+ * (`All City Cold` > `Main Cohort` > `'Created=0'`) and `allCityColdLookup`
  * directly without intermediate dataset array allocations.
  */
 export function buildCustomerSourceLookupsFast(
@@ -596,7 +597,7 @@ export function buildCustomerSourceLookupsFast(
     const item = allCityColdRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
-    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const cleanVal = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(item.sourceValue));
     const existing = allCityColdLookup.get(mInt);
     if (existing === undefined) {
       allCityColdLookup.set(mInt, cleanVal);
@@ -612,9 +613,9 @@ export function buildCustomerSourceLookupsFast(
     const item = mainCohortRows[i];
     const mInt = normalizeValidMsisdn(item.msisdn);
     if (mInt === null) continue;
-    // All City Cold claims MSISDN (even when blank, which isolates to 'created = 0')
+    // All City Cold claims MSISDN (even when blank, which isolates to 'Created=0')
     if (allCityColdLookup.has(mInt)) continue;
-    const cleanVal = normalizeWhitespace(item.sourceValue);
+    const cleanVal = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(item.sourceValue));
     const existing = csLookup.get(mInt);
     if (existing === undefined) {
       csLookup.set(mInt, cleanVal);
@@ -623,7 +624,7 @@ export function buildCustomerSourceLookupsFast(
     }
   }
 
-  // Finalize empty values strictly to CUSTOMER_STATUS_FALLBACK ('created = 0')
+  // Finalize empty values strictly to CUSTOMER_STATUS_FALLBACK ('Created=0')
   allCityColdLookup.forEach((val, key) => {
     if (!val) {
       allCityColdLookup.set(key, CUSTOMER_STATUS_FALLBACK);
@@ -640,7 +641,7 @@ export function buildCustomerSourceLookupsFast(
 
 /**
  * Single shared resolver for looking up a normalized MSISDN against the
- * unified Customer Mapping Data lookup, falling back to `'created = 0'`.
+ * unified Customer Mapping Data lookup, falling back to `'Created=0'`.
  */
 export function resolveCustomerStatusFromLookup(
   rawMsisdn: string | number | null | undefined,
@@ -652,7 +653,7 @@ export function resolveCustomerStatusFromLookup(
   if (mInt === null) return fallback;
   const mapped = lookup.get(mInt);
   if (mapped === undefined) return fallback;
-  const clean = normalizeWhitespace(mapped);
+  const clean = canonicalizeCohortOrCreateZeroStatus(normalizeWhitespace(mapped));
   return clean || fallback;
 }
 

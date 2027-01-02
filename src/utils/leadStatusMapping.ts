@@ -81,8 +81,8 @@ export function isInternalCreateZeroStatus(raw: string | null | undefined): bool
 
 /**
  * Derives the strict Category suffix from the resolved Customer / Lead Status:
- * - 'Regular Lead': records within the "0 Surv Gold" to "20+ Surv" range (and app variants)
- * - 'Internal Acquisition Lead': ONLY when status/fallback is "created = 0" (or empty/legacy Create Zero)
+ * - 'Regular Lead': records within the "0 Served cold" to "20+ Served" range (and app variants)
+ * - 'Internal Acquisition Lead': ONLY when status/fallback is "Created=0" (or empty/legacy Create Zero)
  * - 'External Acquisition Lead': all remaining records/statuses
  */
 export function deriveCustomerCategorySuffix(
@@ -172,7 +172,7 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   '45+S AQN DHK H&C': 'Acquisition',
   '45+S AQN DHK Pathao': 'Acquisition',
   'BAR': 'Acquisition',
-  'created=0': 'Acquisition',
+  'Created=0': 'Acquisition',
   'CTG': 'Acquisition',
   'CTG Pathao': 'Acquisition',
   'DHK': 'Acquisition',
@@ -255,22 +255,22 @@ export const DEFAULT_LEAD_STATUS_MAP: LeadStatusMapping = {
   'CTG Lead (30k Order Amount From Fahim Bhai3)': 'Acquisition',
 
   // Old Customer (ONLY the 6 cohorts matching exact app naming/variants)
+  '0 Served cold': 'Old Customer',
+  '1 Served': 'Old Customer',
+  '2-5 Served': 'Old Customer',
+  '6-10 Served': 'Old Customer',
+  '11-20 Served': 'Old Customer',
+  '20+ Served': 'Old Customer',
   '0 Surv Gold': 'Old Customer',
   '0 Served Gold': 'Old Customer',
   '0 Serve Gold': 'Old Customer',
-  '0 Served cold': 'Old Customer',
   '0 Surv cold': 'Old Customer',
   '0 Serve cold': 'Old Customer',
   '1 Surv': 'Old Customer',
-  '1 Served': 'Old Customer',
   '2-5 Surv': 'Old Customer',
-  '2-5 Served': 'Old Customer',
   '6-10 Surv': 'Old Customer',
-  '6-10 Served': 'Old Customer',
   '11-20 Surv': 'Old Customer',
-  '11-20 Served': 'Old Customer',
   '20+ Surv': 'Old Customer',
-  '20+ Served': 'Old Customer',
 
   // All other statuses classify as Acquisition Customer
   '0 Served': 'Acquisition',
@@ -368,13 +368,12 @@ export const OLD_CUSTOMER_STATUS_SET = new Set<string>([
 ]);
 
 const OLD_CUSTOMER_COHORT_RE =
-  /^(?:(?:0|zero)\s+s(?:u|e)rv(?:e|ed)?\s+(?:gold|cold)|(?:1|one)\s+s(?:u|e)rv(?:e|ed)?|2\s*(?:-|to)\s*5\s+s(?:u|e)rv(?:e|ed)?|6\s*(?:-|to)\s*10\s+s(?:u|e)rv(?:e|ed)?|11\s*(?:-|to)\s*20\s+s(?:u|e)rv(?:e|ed)?|20\s*(?:\+|plus)\s+s(?:u|e)rv(?:e|ed)?)$/i;
+  /^(?:(?:0|zero)\s+s(?:u|e)rv(?:e|ed)?\s+(?:gold|cold)|(?:1|one)\s+s(?:u|e)rv(?:e|ed)?|2\s*(?:[-–—]|to)\s*5\s+s(?:u|e)rv(?:e|ed)?|6\s*(?:[-–—]|to)\s*10\s+s(?:u|e)rv(?:e|ed)?|11\s*(?:[-–—]|to)\s*20\s+s(?:u|e)rv(?:e|ed)?|20\s*(?:\+|plus)\s+s(?:u|e)rv(?:e|ed)?)$/i;
 
 /**
  * Strict Old Customer classification:
- * ONLY "0 Surv Gold" (and app's "0 Served cold"/"0 Serve Gold" variants),
- * "1 Surv", "2-5 Surv", "6-10 Surv", "11-20 Surv", and "20+ Surv"
- * (including app's Serve/Served variants) return true.
+ * ONLY "0 Served cold", "1 Served", "2-5 Served", "6-10 Served",
+ * "11-20 Served", and "20+ Served" (plus legacy Surv/Serve/Gold variants) return true.
  */
 export function isOldCustomerStatus(rawStatus: string | null | undefined): boolean {
   if (!rawStatus) return false;
@@ -384,6 +383,26 @@ export function isOldCustomerStatus(rawStatus: string | null | undefined): boole
   const normalized = cleaned.replace(/[–—_]+/g, ' ').replace(/\s*-\s*/g, '-').replace(/\s+/g, ' ').trim();
   if (OLD_CUSTOMER_STATUS_SET.has(normalized)) return true;
   return OLD_CUSTOMER_COHORT_RE.test(normalized);
+}
+
+/**
+ * Canonicalizes exact casing/spacing for the 6 Served cohorts and "Created=0":
+ * - "0 Served cold", "1 Served", "2-5 Served", "6-10 Served", "11-20 Served", "20+ Served"
+ * - "Created=0"
+ * Leaves all other labels (including custom Lead Source names) trimmed and unchanged.
+ */
+export function canonicalizeCohortOrCreateZeroStatus(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!trimmed) return '';
+  if (isExplicitCreateZeroStatus(trimmed)) return 'Created=0';
+  const normDash = trimmed.toLowerCase().replace(/[–—]/g, '-').replace(/\s*-\s*/g, '-');
+  if (normDash === '0 served cold') return '0 Served cold';
+  if (normDash === '1 served') return '1 Served';
+  if (normDash === '2-5 served') return '2-5 Served';
+  if (normDash === '6-10 served') return '6-10 Served';
+  if (normDash === '11-20 served') return '11-20 Served';
+  if (normDash === '20+ served') return '20+ Served';
+  return trimmed;
 }
 
 /**
@@ -405,7 +424,7 @@ const INTERNAL_CREATE_ZERO_RE = /^(?:create|created)\s*=?\s*(?:0|zero)$/i;
  * Classifies a raw Final Lead Mapping source label into:
  * - 'Regular Lead': Zero Serve, 1/One Serve, 2-5 / 2 to 5, 6-10 / 6 to 10, 11-20 / 11 to 20, 20+ / 20 Plus Serve
  * - 'External Lead': any label containing "AQN" (case-insensitive) or matching the 15 AQN source labels
- * - 'Internal Lead': empty / "created = 0" / "Created=0" / "Create Zero"
+ * - 'Internal Lead': empty / "Created=0" / "created = 0" / "Create Zero"
  * Returns trimmed raw string for any other unrecognized non-empty value.
  */
 export function classifyFinalLeadMapping(raw: string | null | undefined): string {
@@ -450,7 +469,7 @@ export function normalizeCustomerStatusCompareKey(raw: string | null | undefined
 /**
  * Returns true if `raw` represents a known valid active status or segment:
  * - Explicit "Created=0" / "created = 0" / "Create Zero"
- * - Any of the 6 Old Customer cohorts ("0 Surv Gold", "1 Surv", "2-5 Surv", "6-10 Surv", "11-20 Surv", "20+ Surv" + Serve/Served variants)
+ * - Any of the 6 Old Customer cohorts ("0 Served cold", "1 Served", "2-5 Served", "6-10 Served", "11-20 Served", "20+ Served" + Surv/Serve variants)
  * - Any status in the active DEFAULT_LEAD_STATUS_MAP or user customMap
  * - Any known AQN Lead Source label (or 'AQN')
  */
@@ -485,16 +504,15 @@ export interface PreservedCustomerStatusOutcome {
 }
 
 /**
- * Unified "Final Customer Status" resolver applied consistently across
- * Daily Call Details Organizer, File Organizer, and Combine & Organize:
- * 1. Inspect the existing status already present in the uploaded file/tab first.
- * 2. Direct valid cohort match: if the file has an unambiguous valid cohort/surv value
- *    (0 Surv Gold, 1 Surv, 2-5 Surv, 6-10 Surv, 11-20 Surv, 20+ Surv / Serve variants)
- *    and it matches the current mapping identically, keep it directly.
- * 3. Legacy/non-cohort or conflicting status fallback: if the input has legacy/city-cold
- *    values (e.g. Dhaka Cold), values outside the valid cohort set, conflicts across columns/rows,
- *    or conflicts with current mapping, cross-check MSISDN against All City Cold first and return
- *    its Lead Source, falling back to Main Cohort / mapped lookup, then 'created = 0'.
+ * Deterministic "Final Customer Status" resolver:
+ * 1. Direct cohort / default pass-through: if the input file already has any of
+ *    "0 Served cold", "1 Served", "2-5 Served", "6-10 Served", "11-20 Served",
+ *    "20+ Served" (plus legacy Surv/Serve variants) or "Created=0", output that
+ *    value directly without overwriting it from Main Cohort / All City Cold.
+ * 2. All City Cold Lead Source fallback (then Main Cohort / mapped lookup):
+ *    for any other status outside that list (or empty/conflicting), cross-check MSISDN
+ *    against All City Cold first and return its Lead Source, falling back to Main Cohort.
+ * 3. Ultimate fallback: if no status or match is found anywhere, output "Created=0".
  */
 export function resolveSharedFinalCustomerStatus(params: {
   existingStatuses?: readonly (string | null | undefined)[];
@@ -513,9 +531,10 @@ export function resolveSharedFinalCustomerStatus(params: {
     lookupAllCityCold,
     lookupMainCohort,
     lookupMapped,
-    fallback = 'created = 0',
+    fallback = 'Created=0',
     normalizeStatus,
   } = params;
+  const canonicalFallback = canonicalizeCohortOrCreateZeroStatus(fallback) || 'Created=0';
 
   let firstVal = '';
   let firstKey = '';
@@ -537,67 +556,61 @@ export function resolveSharedFinalCustomerStatus(params: {
     }
   }
 
-  if (!hasMappedLookup) {
-    if (!multiDistinct && firstVal) {
-      return { status: firstVal, origin: 'preservedKnown' };
+  // Step 1: Direct pass-through for valid cohorts ("0 Served cold".."20+ Served") and "Created=0"
+  if (!multiDistinct && firstVal) {
+    if (isExplicitCreateZeroStatus(firstVal)) {
+      return { status: 'Created=0', origin: 'preservedCreateZero' };
     }
-    return { status: fallback, origin: 'fallback' };
+    if (isOldCustomerStatus(firstVal)) {
+      return {
+        status: canonicalizeCohortOrCreateZeroStatus(firstVal),
+        origin: 'preservedKnown',
+      };
+    }
   }
 
-  // Resolve current mapping with strict priority: All City Cold (Lead Source) > Main Cohort / unified lookup
-  let coldFound = false;
-  let coldStatus = '';
+  if (!hasMappedLookup) {
+    if (!multiDistinct && firstVal) {
+      return {
+        status: canonicalizeCohortOrCreateZeroStatus(firstVal),
+        origin: 'preservedKnown',
+      };
+    }
+    return { status: canonicalFallback, origin: 'fallback' };
+  }
+
+  // Step 2: Cross-check MSISDN against All City Cold (Lead Source) first, then Main Cohort / unified lookup
   if (lookupAllCityCold) {
     const coldRes = lookupAllCityCold();
     if (coldRes.found) {
-      coldFound = true;
       const coldNorm = coldRes.status
         ? (normalizeStatus ? normalizeStatus(coldRes.status) : coldRes.status).trim()
         : '';
-      coldStatus = coldNorm && !isNullLikeValue(coldNorm) ? coldNorm : fallback;
+      const coldOut =
+        coldNorm && !isNullLikeValue(coldNorm)
+          ? canonicalizeCohortOrCreateZeroStatus(coldNorm)
+          : canonicalFallback;
+      return { status: coldOut, origin: 'allCityCold' };
     }
   }
 
-  let refFound = false;
-  let refStatus = '';
-  if (!coldFound) {
-    const secondary = lookupMainCohort ?? lookupMapped;
-    if (secondary) {
-      const refRes = secondary();
-      const refNorm =
-        refRes.found && refRes.status
-          ? (normalizeStatus ? normalizeStatus(refRes.status) : refRes.status).trim()
-          : '';
-      if (refRes.found && refNorm && !isNullLikeValue(refNorm)) {
-        refFound = true;
-        refStatus = refNorm;
-      }
+  const secondary = lookupMainCohort ?? lookupMapped;
+  if (secondary) {
+    const refRes = secondary();
+    const refNorm =
+      refRes.found && refRes.status
+        ? (normalizeStatus ? normalizeStatus(refRes.status) : refRes.status).trim()
+        : '';
+    if (refRes.found && refNorm && !isNullLikeValue(refNorm)) {
+      return {
+        status: canonicalizeCohortOrCreateZeroStatus(refNorm),
+        origin: 'reference',
+      };
     }
   }
 
-  const priorityStatus = coldFound ? coldStatus : refFound ? refStatus : '';
-  const priorityKey = priorityStatus ? normalizeCustomerStatusCompareKey(priorityStatus) : '';
-
-  // 2. Direct valid cohort match: valid cohort/surv value matching current mapping identically
-  if (
-    !multiDistinct &&
-    firstVal &&
-    isOldCustomerStatus(firstVal) &&
-    priorityKey &&
-    firstKey === priorityKey
-  ) {
-    return { status: firstVal, origin: 'preservedKnown' };
-  }
-
-  // 3. Legacy/non-cohort or conflicting status fallback:
-  //    Cross-check MSISDN against All City Cold first (Lead Source), then Main Cohort / unified lookup, then fallback
-  if (coldFound) {
-    return { status: coldStatus, origin: 'allCityCold' };
-  }
-  if (refFound) {
-    return { status: refStatus, origin: 'reference' };
-  }
-  return { status: fallback, origin: 'fallback' };
+  // Step 3: Ultimate fallback
+  return { status: canonicalFallback, origin: 'fallback' };
 }
 
 export function resolveDailyCallDetailsFinalCustomerStatus(params: {

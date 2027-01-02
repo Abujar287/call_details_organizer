@@ -13,8 +13,11 @@ import {
 import { MSISDN_HEADER_KEYS, getSheetDenseRows } from './customerSourceShared';
 import {
   OLD_CUSTOMER_STATUS_SET,
+  canonicalizeCohortOrCreateZeroStatus,
   computeFinalCustomerStatusCategory,
+  isExplicitCreateZeroStatus,
   isInternalCreateZeroStatus,
+  isOldCustomerStatus,
   resolveSharedFinalCustomerStatus,
 } from './leadStatusMapping';
 import { normalizeValidMsisdn, normalizeValidMsisdnString } from './msisdn';
@@ -212,12 +215,18 @@ export function renameCustomerStatusDetailsHeader(rawHeader: string): string {
     norm === 'finalcustomerstatus' ||
     norm === 'customerstatus' ||
     norm === 'customerstatusdetails' ||
+    norm === 'customerstatusdetail' ||
+    norm === 'customerstatuswise' ||
     lower === 'final_customer_status' ||
     lower === 'final customer status' ||
     lower === 'customer_status' ||
     lower === 'customer status' ||
     lower === 'customer_status_details' ||
-    lower === 'customer status details'
+    lower === 'customer status details' ||
+    lower === 'customer_status_detail' ||
+    lower === 'customer status detail' ||
+    lower === 'customer_status_wise' ||
+    lower === 'customer status wise'
   ) {
     return 'Final Customer Status';
   }
@@ -399,13 +408,24 @@ function isCustomerOrLeadStatusHeader(rawHeader: string): boolean {
     norm === 'customerstatus' ||
     norm === 'finalcustomerstatus' ||
     norm === 'customerstatusdetails' ||
+    norm === 'customerstatusdetail' ||
+    norm === 'customerstatuswise' ||
+    norm === 'statusdetails' ||
     norm === 'leadstatus' ||
+    norm === 'leadstatusfinal' ||
+    norm === 'latestleadstatus' ||
     lower === 'customer_status' ||
     lower === 'final_customer_status' ||
     lower === 'customer status' ||
     lower === 'final customer status' ||
     lower === 'customer_status_details' ||
     lower === 'customer status details' ||
+    lower === 'customer_status_detail' ||
+    lower === 'customer status detail' ||
+    lower === 'customer_status_wise' ||
+    lower === 'customer status wise' ||
+    lower === 'status_details' ||
+    lower === 'status details' ||
     lower === 'lead_status' ||
     lower === 'lead status'
   );
@@ -454,7 +474,7 @@ const statusMonthStripCache = new Map<string, string>();
 /**
  * Removes embedded English or Bangla month names (and optional attached years)
  * from status-wise labels/categories while preserving clean normalized text,
- * fallback `'created = 0'`, and exact cohort/classification names.
+ * fallback `'Created=0'`, and exact cohort/classification names.
  */
 export function stripMonthNamesFromStatusLabel(raw: string): string {
   if (!raw) return '';
@@ -469,16 +489,27 @@ export function stripMonthNamesFromStatusLabel(raw: string): string {
     return '';
   }
   const lower = normalized.toLowerCase();
+  if (isInternalCreateZeroStatus(normalized)) {
+    const out = 'Created=0';
+    if (statusMonthStripCache.size < STATUS_MONTH_STRIP_CACHE_MAX) {
+      statusMonthStripCache.set(raw, out);
+    }
+    return out;
+  }
   if (
-    isInternalCreateZeroStatus(normalized) ||
     lower === 'old customer' ||
     lower === 'acquisition customer' ||
-    OLD_CUSTOMER_STATUS_SET.has(lower)
+    OLD_CUSTOMER_STATUS_SET.has(lower) ||
+    isOldCustomerStatus(normalized)
   ) {
+    const out =
+      lower === 'old customer' || lower === 'acquisition customer'
+        ? normalized
+        : canonicalizeCohortOrCreateZeroStatus(normalized);
     if (statusMonthStripCache.size < STATUS_MONTH_STRIP_CACHE_MAX) {
-      statusMonthStripCache.set(raw, normalized);
+      statusMonthStripCache.set(raw, out);
     }
-    return normalized;
+    return out;
   }
 
   let cleaned = normalized;
@@ -505,6 +536,8 @@ function isDuplicateCustomerStatusHeader(rawHeader: string): boolean {
   return (
     norm === 'customerstatus' ||
     norm === 'customerstatusdetails' ||
+    norm === 'customerstatusdetail' ||
+    norm === 'customerstatuswise' ||
     norm === 'finalcustomerstatus'
   );
 }
@@ -629,7 +662,7 @@ function syncFinalClassificationColumns(
  * Cross-checks every row's MSISDN against the shared Customer Mapping Data lookup
  * (All City Cold priority > Main Cohort fallback) and populates ALL matching
  * customer/lead status columns plus any final classification columns.
- * Unmatched MSISDNs receive fallback `'created = 0'`.
+ * Unmatched MSISDNs receive fallback `'Created=0'`.
  */
 export function applyCustomerStatusCrossCheck(
   headers: string[],
@@ -725,7 +758,9 @@ export function applyCustomerStatusCrossCheck(
       fallback,
       normalizeStatus: stripMonthNamesFromStatusLabel,
     });
-    const nextStatus = stripMonthNamesFromStatusLabel(outcome.status) || fallback;
+    const nextStatus =
+      canonicalizeCohortOrCreateZeroStatus(stripMonthNamesFromStatusLabel(outcome.status)) ||
+      fallback;
     for (let i = 0; i < statusColIdxs.length; i++) {
       row[statusColIdxs[i]] = nextStatus;
     }
@@ -751,7 +786,7 @@ export function applyCustomerStatusCrossCheck(
 /**
  * Ensures column 0 is `'Final'` (`'Old Customer'` vs `'Acquisition Customer'`)
  * and column 1 (immediately after `'Final'`) is the single `'Final Customer Status'` column,
- * populated from the shared Customer Mapping Data lookup (`All City Cold` > `Main Cohort` > `'created = 0'`),
+ * populated from the shared Customer Mapping Data lookup (`All City Cold` > `Main Cohort` > `'Created=0'`),
  * removing any duplicate `'Customer Status Details'`, `'Customer Status'`, or extra `'Final Customer Status'` columns.
  */
 export function ensureFinalColumnFirstInCustomerStatusDetails(
@@ -2957,18 +2992,59 @@ export async function parseSingleTsWorkbookFile(
       };
 
       // Probe for best header row in the first 4 rows to skip any title or banner metadata
+      // without letting a populated data row override a known header row.
       let startR = rng.s.r;
       let bestHeaderRow = startR;
-      let bestHeaderCount = 0;
+      let bestHeaderScore = -1;
+      const HEADER_PROBE_TOKENS = new Set([
+        'msisdn',
+        'phonenumber',
+        'mobile',
+        'mobileno',
+        'customernumber',
+        'date',
+        'datetime',
+        'dateandtime',
+        'agentid',
+        'agentname',
+        'final',
+        'finalcustomerstatus',
+        'customerstatus',
+        'customerstatusdetails',
+        'customerstatusdetail',
+        'customerstatuswise',
+        'leadstatus',
+        'callstatus',
+        'talktime',
+        'talktimetosec',
+        'ringtime',
+        'disposition',
+        'status',
+        'shift',
+        'team',
+        'skillname',
+        'sbu',
+        'campaign',
+        'mastercity',
+        'order',
+      ]);
       for (let testR = startR; testR <= Math.min(startR + 3, rng.e.r); testR++) {
         const denseRow = denseTable ? denseTable[testR] : undefined;
-        let count = 0;
+        let nonEmpty = 0;
+        let keywordHits = 0;
         for (let c = 0; c < colCount; c++) {
-          const rawStr = cellRawText(readCell(denseRow, testR, rng.s.c + c));
-          if (rawStr.trim()) count++;
+          const rawStr = cellRawText(readCell(denseRow, testR, rng.s.c + c)).trim();
+          if (rawStr) {
+            nonEmpty++;
+            const hk = normalizeHeaderKey(rawStr);
+            if (hk && HEADER_PROBE_TOKENS.has(hk)) {
+              keywordHits++;
+            }
+          }
         }
-        if (count > bestHeaderCount) {
-          bestHeaderCount = count;
+        const score = keywordHits * 100 + nonEmpty;
+        if (score > bestHeaderScore) {
+          bestHeaderScore = score;
           bestHeaderRow = testR;
         }
       }
@@ -3284,10 +3360,10 @@ export async function processAndCombineTsWorkbooks(
         continue;
       }
       const isDetailsTab = isCustomerStatusWiseDetailsSheet(sheetName, sheetKey);
-      const fileHeaders = (grid[0] ?? []).map((h, idx) => {
-        const raw = normalizeWhitespace(h) || `Column ${idx + 1}`;
-        return isDetailsTab ? renameCustomerStatusDetailsHeader(raw) : raw;
-      });
+      const rawFileHeaders = (grid[0] ?? []).map((h, idx) => normalizeWhitespace(h) || `Column ${idx + 1}`);
+      const fileHeaders = rawFileHeaders.map((raw) =>
+        isDetailsTab ? renameCustomerStatusDetailsHeader(raw) : raw
+      );
       if (fileHeaders.length === 0) continue;
 
       let acc = sheetMap.get(sheetKey);
@@ -3328,8 +3404,21 @@ export async function processAndCombineTsWorkbooks(
         colMapping[c] = targetIdx;
       }
 
+      // Detect whether multiple source columns in this file collide onto the same target index
+      // (e.g. 'Customer Status' and 'Customer Status Details' both mapping to 'Final Customer Status').
+      const colIsStatus = fileHeaders.map((h) => isCustomerOrLeadStatusHeader(h));
+      const destUsedCount = new Map<number, number>();
+      let hasDestCollision = false;
+      for (let c = 0; c < colMapping.length; c++) {
+        const d = colMapping[c];
+        const nextCount = (destUsedCount.get(d) ?? 0) + 1;
+        destUsedCount.set(d, nextCount);
+        if (nextCount > 1) hasDestCollision = true;
+      }
+
       const targetWidth = acc.headers.length;
       const exactMatch =
+        !hasDestCollision &&
         fileHeaders.length === targetWidth &&
         colMapping.every((targetIdx, srcIdx) => targetIdx === srcIdx);
 
@@ -3378,7 +3467,27 @@ export async function processAndCombineTsWorkbooks(
             const v = srcRow[c] ?? '';
             const dest = colMapping[c];
             if (dest === undefined) continue;
-            outRow[dest] = v;
+            if (outRow[dest] === '') {
+              outRow[dest] = v;
+            } else if (v !== '') {
+              if (colIsStatus[c]) {
+                // On colliding status columns, preserve cohort / Created=0 over non-cohort values,
+                // otherwise prefer Final Customer Status over earlier columns.
+                const curIsProtected =
+                  isOldCustomerStatus(outRow[dest]) || isExplicitCreateZeroStatus(outRow[dest]);
+                const nextIsProtected = isOldCustomerStatus(v) || isExplicitCreateZeroStatus(v);
+                if (!curIsProtected && nextIsProtected) {
+                  outRow[dest] = v;
+                } else if (
+                  normalizeHeaderKey(rawFileHeaders[c] ?? '') === 'finalcustomerstatus' &&
+                  curIsProtected === nextIsProtected
+                ) {
+                  outRow[dest] = v;
+                }
+              } else {
+                outRow[dest] = v;
+              }
+            }
             if (v !== '') {
               hasAnyValue = true;
               if (acc.sampleValues[dest].length < 300) acc.sampleValues[dest].push(v);
@@ -3844,14 +3953,28 @@ export async function processAndCombineTsWorkbooks(
       );
     } else {
       const statusCols = findAllCustomerStatusColIndices(acc.headers);
-      if (statusCols.length > 0 && acc.headers.some(isFinalClassificationHeader)) {
-        syncFinalClassificationColumns(
-          acc.headers,
-          finalRows,
-          sampleValues,
-          statusCols[0],
-          CUSTOMER_STATUS_FALLBACK
-        );
+      if (statusCols.length > 0) {
+        for (let r = 0; r < finalRows.length; r++) {
+          const row = finalRows[r];
+          if (!row || isBlankRow(row)) continue;
+          for (let i = 0; i < statusCols.length; i++) {
+            const sc = statusCols[i];
+            const cur = normalizeWhitespace(row[sc] ?? '');
+            if (cur) {
+              const canon = canonicalizeCohortOrCreateZeroStatus(cur);
+              if (canon !== row[sc]) row[sc] = canon;
+            }
+          }
+        }
+        if (acc.headers.some(isFinalClassificationHeader)) {
+          syncFinalClassificationColumns(
+            acc.headers,
+            finalRows,
+            sampleValues,
+            statusCols[0],
+            CUSTOMER_STATUS_FALLBACK
+          );
+        }
       }
     }
 
